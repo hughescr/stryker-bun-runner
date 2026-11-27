@@ -4,7 +4,7 @@
  */
 
 import path from 'node:path';
-import { stripAnsi } from '../process-runner.js';
+import { stripAnsi } from '../utils/strip-ansi.js';
 import { TEST_FILE_SUFFIX_PATTERN } from '../utils/test-name-pattern.js';
 
 export interface TestResult {

@@ -28,9 +28,10 @@ import { DryRunStatus, MutantRunStatus, type MutantRunOptions, type MutantRunRes
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { BunTestRunner, ZERO_MATCH_TEST_PATTERN_RE } from '../../src/bun-test-runner.js';
 import { parseBunTestOutput } from '../../src/parsers/console-parser.js';
-import { killAllLiveChildren, removeSignalCleanup, runBunTests, stripAnsi, type BunProcessResult } from '../../src/process-runner.js';
+import { killAllLiveChildren, removeSignalCleanup, runBunTests, type BunProcessResult } from '../../src/process-runner.js';
 import { generateSanitizedBunfig, mutantRunBunfigPath } from '../../src/utils/bunfig-sanitizer.js';
 import { resolveRunTempDir } from '../../src/utils/private-temp-dir.js';
+import { stripAnsi } from '../../src/utils/strip-ansi.js';
 import { rememberEnv } from '../helpers/env.js';
 import { allowRealTimersFromSource } from '../real-clock-guard.js';
 import { resetAllMocks } from '../test-preload.js';

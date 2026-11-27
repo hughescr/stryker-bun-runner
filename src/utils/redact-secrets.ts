@@ -23,7 +23,7 @@ const ANSI_RE = /\u001B\[[0-9:;<=>?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u00
  * output file, the redacted tail of stderr): it also takes the colon form of a colour (`ESC[38:2::255:0:0m`),
  * whose trailing `m` would otherwise sit before an inspector address and keep {@link redactSecrets} from matching it.
  *
- * Not the stripper the console parser and mutant-run scoring use (`stripAnsi` in src/process-runner.ts): what
+ * Not the stripper the console parser and mutant-run scoring use (`stripAnsi` in src/utils/strip-ansi.ts): what
  * that one takes out and leaves in decides test names and results, and must not change with this one.
  */
 export function stripAnsiForDiagnostics(text: string): string {

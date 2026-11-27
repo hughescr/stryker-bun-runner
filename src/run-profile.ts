@@ -27,7 +27,8 @@ import type { Logger } from '@stryker-mutator/api/logging';
 import { HIT_LIMIT_SENTINEL } from './coverage/preload-logic.js';
 import type { InspectorEventHandlers } from './inspector/inspector-client.js';
 import { fileHeaderRe, RAN_LINE } from './parsers/console-parser.js';
-import { PROFILE_ENV, stripAnsi } from './process-runner.js';
+import { PROFILE_ENV } from './process-runner.js';
+import { stripAnsi } from './utils/strip-ansi.js';
 
 export { PROFILE_ENV } from './process-runner.js';
 
