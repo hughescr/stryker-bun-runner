@@ -218,6 +218,19 @@ describe('BunTestRunner run profile', () => {
         expect(Object.keys(summary.groups)).toEqual(['all', 'dry', 'dry/complete', 'mutant', 'mutant/*/static', 'mutant/survived', 'mutant/survived/static']);
     });
 
+    it('counts the one launch of a dry run with coverageAnalysis \'off\'', async () => {
+        process.env[processRunner.PROFILE_ENV] = file;
+        const runner = new BunTestRunner(mockLogger, { coverageAnalysis: 'off' } as unknown as StrykerOptions);
+        await runner.init();
+
+        const result = await runner.dryRun();
+        await runner.dispose();
+
+        expect(result.status).toBe(DryRunStatus.Complete);
+        const records = await runRecords();
+        expect(records.find(record => record.kind === 'dry')).toMatchObject({ kind: 'dry', status: 'complete', launches: 1, spawns: 1 });
+    });
+
     it('still stops the in-flight child and cleans up at dispose when the profile summary throws', async () => {
         process.env[processRunner.PROFILE_ENV] = file;
         spyOn(WorkerProfiler.prototype, 'writeSummary').mockImplementation(() => {

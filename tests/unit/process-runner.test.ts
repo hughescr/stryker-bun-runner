@@ -6,7 +6,7 @@
 import type { ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn } from 'bun:test';
-import { DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, WATCH_LIST_ENV } from '../../src/coverage/preload-logic.js';
+import { COVERAGE_KEYS_ONLY_ENV, DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, WATCH_LIST_ENV } from '../../src/coverage/preload-logic.js';
 import { runBunTests, readSpawnDepth, killAllLiveChildren, ensureSignalCleanup, removeSignalCleanup, stripAnsi, SPAWN_DEPTH_ENV, DEFAULT_MAX_SPAWN_DEPTH } from '../../src/process-runner.js';
 import * as processRss from '../../src/utils/process-rss.js';
 import { PROJECT_DIR_ENV } from '../../src/utils/project-dir.js';
@@ -1279,6 +1279,7 @@ describe('runBunTests', () => {
             ['__STRYKER_SYNC_PORT__', '41234'],
             [DRY_RUN_PLAN_ENV, '/tmp/outer-run/plan.json'],
             [WATCH_LIST_ENV, '/tmp/outer-run/watch.json'],
+            [COVERAGE_KEYS_ONLY_ENV, '1'],
         ])('should never pass on an inherited %s when this run does not set it', async (name, inheritedValue) => {
             const resultPromise = runBunTests({
                 bunPath: 'bun',
@@ -1343,6 +1344,24 @@ describe('runBunTests', () => {
                 __STRYKER_DRY_RUN_PLAN__:  '/tmp/this-run/plan.json',
                 __STRYKER_WATCH_LIST__:    '/tmp/this-run/watch.json',
             });
+        });
+
+        it.each([
+            [true, '1'],
+            [false, undefined],
+            [undefined, undefined],
+        ])('sets the keys-only variable to \'1\' only when coverageKeysOnly is true (given %s), whatever was inherited', async (coverageKeysOnly, expected) => {
+            const resultPromise = runBunTests({
+                bunPath: 'bun',
+                timeout: 5000,
+                coverageKeysOnly,
+                env:     { [COVERAGE_KEYS_ONLY_ENV]: 'inherited' },
+            });
+
+            mockChildProcess.closeHandler?.(0);
+            await resultPromise;
+
+            expect(mockSpawn.mock.calls[0][2].env![COVERAGE_KEYS_ONLY_ENV]).toBe(expected);
         });
     });
 

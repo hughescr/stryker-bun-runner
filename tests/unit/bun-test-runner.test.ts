@@ -4450,27 +4450,77 @@ tests/example.test.ts:
                 expect(result.status).toBe(DryRunStatus.Error);
             });
 
-            it('only warns, and still completes, when coverageAnalysis is "all" and coverage is missing', async () => {
+            it('fails the dry run when coverageAnalysis is "all" and coverage is missing, as for perTest: Stryker would otherwise plan as for \'off\'', async () => {
                 childReturns({ stderr: `${PRELOAD_WRITE_FAILURE}\n` });
                 mockCollectCoverage.mockResolvedValue(undefined);
 
                 const result = await dryRunWith({ coverageAnalysis: 'all', timeout: 300_000, disableBail: false });
 
-                expect(result.status).toBe(DryRunStatus.Complete);
-                const warning = warnTexts().find(text => text.includes('no mutant coverage'));
-                expect(warning).toBeDefined();
-                expect(warning).toContain('full test suite for every mutant');
-                expect(warning).toContain(PRELOAD_WRITE_FAILURE);
+                expect(result.status).toBe(DryRunStatus.Error);
+                const message = result.status === DryRunStatus.Error ? result.errorMessage : '';
+                expect(message).toContain('full test suite for every mutant');
+                expect(message).toContain('Failing the dry run because coverageAnalysis is \'all\'; set coverageAnalysis to \'off\' to run without coverage instead.');
+                expect(message).toContain(PRELOAD_WRITE_FAILURE);
+                expect(mockLogger.error).toHaveBeenCalledWith('%s', message);
             });
 
-            it('says nothing about missing coverage when coverageAnalysis is "off"', async () => {
+            it('completes when coverageAnalysis is "all" and the coverage is present but empty', async () => {
                 childReturns({});
+                mockCollectCoverage.mockResolvedValue({ perTest: {}, 'static': {} });
+
+                const result = await dryRunWith({ coverageAnalysis: 'all', timeout: 300_000, disableBail: false });
+
+                expect(result.status).toBe(DryRunStatus.Complete);
+                expect(result.status === DryRunStatus.Complete && result.mutantCoverage).toEqual({ perTest: {}, 'static': {} });
+            });
+
+            it('only warns, and still completes, when coverageAnalysis is unknown and coverage is missing', async () => {
+                childReturns({});
+                mockCollectCoverage.mockResolvedValue(undefined);
+
+                const result = await dryRunWith({ timeout: 300_000, disableBail: false });
+
+                expect(result.status).toBe(DryRunStatus.Complete);
+                const warning = warnTexts().find(text => text.includes('no mutant coverage'));
+                expect(warning).toContain('full test suite for every mutant');
+                // Nothing after the causes: no failing sentence, and no diagnostics without preload lines.
+                expect(warning).toEndWith('wrote the file (e.g. a test calls process.exit).');
+            });
+
+            it('with coverageAnalysis "off" and no preload lines, ends the warning with the causes', async () => {
+                childReturns({});
+                mockCollectCoverage.mockResolvedValue(undefined);
+
+                await dryRunWith({ coverageAnalysis: 'off', timeout: 300_000, disableBail: false });
+
+                const warning = warnTexts().find(text => text.includes('record of which test file ran each test'));
+                expect(warning).toEndWith('wrote the file (e.g. a test calls process.exit).');
+            });
+
+            it('with coverageAnalysis "off", warns that a missing test-file record names tests after the file bun reports, and completes', async () => {
+                childReturns({ stderr: `${PRELOAD_WRITE_FAILURE}\n` });
                 mockCollectCoverage.mockResolvedValue(undefined);
 
                 const result = await dryRunWith({ coverageAnalysis: 'off', timeout: 300_000, disableBail: false });
 
                 expect(result.status).toBe(DryRunStatus.Complete);
-                expect(warnTexts().filter(text => text.includes('coverage'))).toEqual([]);
+                expect('mutantCoverage' in result).toBe(false);
+                const warnings = warnTexts().filter(text => text.includes('stryker-bun-runner:'));
+                expect(warnings).toHaveLength(1);
+                expect(warnings[0]).toMatch(/^%s stryker-bun-runner: the dry run's record of which test file ran each test, \/\S+\/coverage-\d+-[0-9a-f]{16}\.json, was missing, unreadable or empty, so each test is named after the file bun reports for it: a test that a shared helper file defines is credited to that file, not to the test file that ran it\. Likely causes: the coverage preload never ran \(check for a \[test\]\.preload in bunfig\.toml or bun\.bunArgs that replaces or bypasses it\), \/\S+ is not writable, or the bun test child exited before its final afterAll hook wrote the file \(e\.g\. a test calls process\.exit\)\. Coverage preload diagnostics from the child's stderr:\n/);
+                expect(warnings[0]).toEndWith(PRELOAD_WRITE_FAILURE);
+                expect(mockLogger.error).not.toHaveBeenCalled();
+            });
+
+            it('with coverageAnalysis "off", does not warn that no mutant is covered: its record holds no hit', async () => {
+                childReturns({});
+                mockCollectCoverage.mockResolvedValue({ perTest: { 'tests/alpha.test.ts@@test-1': {} }, 'static': {} });
+
+                const result = await dryRunWith({ coverageAnalysis: 'off', timeout: 300_000, disableBail: false });
+
+                expect(result.status).toBe(DryRunStatus.Complete);
+                expect('mutantCoverage' in result).toBe(false);
+                expect(warnTexts().filter(text => text.includes('NoCoverage'))).toEqual([]);
             });
 
             it('leaves a dry run with failed tests to Stryker\'s own failed-test report instead of a coverage error', async () => {

@@ -30,7 +30,8 @@ coverage so that each mutant runs only the tests that reach it.
 - [Requirements and compatibility](#requirements-and-compatibility)
 - [Configuration](#configuration)
   - [Example with every option](#example-with-every-option) · [bun.bunArgs](#bunbunargs) ·
-    [Choosing the test files](#choosing-the-test-files) · [Your bunfig.toml](#your-bunfigtoml)
+    [Choosing the test files](#choosing-the-test-files) · [Your bunfig.toml](#your-bunfigtoml) ·
+    [coverageAnalysis](#coverageanalysis)
 - [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports)
   - [Tests run twice](#if-the-dry-run-runs-your-tests-twice) ·
     [A file fails when imported first](#if-a-mutated-file-fails-when-it-is-imported-before-the-tests) ·
@@ -210,6 +211,14 @@ What can change after you upgrade:
 - **A file that only a package, a worker or a child process loads** is not seen by the runner.
   List it in `bun.alwaysImport`. If a mutant run later finds that a package loaded such a file, it
   stops the Stryker run and names the file ([what to do](#if-a-mutant-run-stops-the-campaign)).
+- **`coverageAnalysis: 'all'` and `'off'` now do what Stryker says they do**
+  ([coverageAnalysis](#coverageanalysis)). Before, the runner gave Stryker per-test coverage
+  whatever the value, so they behaved like `'perTest'`. Now, with `'all'`, each mutant that some
+  test reaches runs your whole suite; with `'off'`, every mutant does, and a mutant no test reaches
+  is Survived instead of NoCoverage. If you set either one, the mutant runs get slower; to keep the
+  earlier speed, set `'perTest'` (or remove the setting: it is Stryker's default). With
+  `incremental`, run once with `--force` after upgrading; after that, see
+  [coverageAnalysis](#coverageanalysis) for when to use it again.
 
 ## Upgrading from 1.5
 
@@ -424,6 +433,52 @@ warning; anything else is dropped. Mutant runs never randomize the test order, a
 lists only failing tests. Your `[test].preload` files run before the runner's own
 [preload](#terms). Details:
 [the sanitized config](docs/internals.md#your-bunfigtoml-the-sanitized-config).
+
+### coverageAnalysis
+
+**Leave it at `'perTest'`, Stryker's default, unless you have a reason not to.** Stryker's
+`coverageAnalysis` option decides how much the dry run tells Stryker about which tests reach which
+mutants, and so how many tests each mutant runs:
+
+| Value | What the runner records in the dry run | What each mutant runs |
+|---|---|---|
+| `'perTest'` (default) | which tests reach each mutant | only the tests that reach it ([static mutants](#terms): every test); a mutant no test reaches is NoCoverage |
+| `'all'` | only whether some test reaches each mutant | every test, for each mutant that some test reaches; a mutant no test reaches is NoCoverage |
+| `'off'` | nothing about mutants | every test, for every mutant; no mutant is NoCoverage (one no test reaches is Survived) |
+
+What differs between the three values is which tests each mutant runs. With `'all'` and `'off'`
+each mutant that some test reaches runs your whole suite, so the mutant runs take longer, often
+much longer, and `'off'` runs the whole suite for the mutants no test reaches too. Some results
+differ with `'off'` as well:
+
+- No mutant is NoCoverage: one that no test reaches is run against every test, and is Survived.
+- Stryker sets no hit limit, so a mutant that loops forever is stopped by its timeout instead of
+  after a number of hits. It is still Timeout, but each one takes the whole timeout to find.
+
+**With `incremental`, use `--force` whenever you need fresh results.** With `'all'` or `'off'`
+Stryker cannot see that a new or changed test now reaches a mutant, so it keeps the earlier result
+of a mutant that was Survived or NoCoverage. With these values, run with `--force` (or set
+`incremental: false`) each time you need results that reflect your current tests, not only once.
+
+With `'all'`, Stryker may warn that static mutants take most of the time and suggest
+`ignoreStatic`. With `'all'` every mutant that some test reaches is a [static mutant](#terms) to
+Stryker, and Stryker itself rejects `ignoreStatic` with any value but `'perTest'`, so the
+suggestion does not apply. Set `warnings: { slow: false }` in your Stryker config to silence it.
+
+`'off'` is also the simplest dry run: one run of your tests, with no mutated file imported first and
+no coverage recorded, so `bun.alwaysImport` and `bun.importDiscovery` have no effect with it. Use it
+as the way out if per-test tracking ever gets a result wrong, or the dry run fails one of its
+coverage checks and you cannot fix the cause; please also
+[open an issue](https://github.com/hughescr/stryker-bun-runner/issues). Details:
+[coverageAnalysis](docs/internals.md#coverageanalysis).
+
+```javascript
+export default {
+  appendPlugins: ['@hughescr/stryker-bun-runner'],
+  testRunner: 'bun',
+  coverageAnalysis: 'off', // every mutant runs every test
+};
+```
 
 ## Which mutated files the dry run imports
 
@@ -992,7 +1047,9 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `Dry run timed out: bun.timeout is <N>ms` (and Stryker reports a timeout) | The dry run outgrew `bun.timeout` plus the 30 s drain handshake allowance. | Raise `bun.timeout` above your full suite's run time. |
 | `Bun test process failed with exit code <N>` or `Bun test process terminated by signal <SIGNAL>` | Bun exited abnormally with no failing test (a missing module, a crash). The message includes stderr. | Fix what the stderr shows. |
 | `stryker-bun-runner: dry run data-completeness check failed — <problems>` | Usually something in your suite: a test or hook that calls `process.exit`, an error raised outside any test (the message then shows bun's `Unhandled error between tests` blocks), or a test file that fails to load (an unresolvable import, say); the problems listed name it. Otherwise test events were lost on a heavily loaded machine. | The message is bounded; its last line says which option to set (`bun.dryRunOutputFile`) to save everything bun printed on the next run, or, if you set it, names the file it was saved to: open that first. Fix the cause in your suite; otherwise re-run, and report it if it recurs. If the message names a module of yours from a stack frame in one of bun's error blocks, the runner imported that module before any test ran: see [If a mutated file fails when it is imported before the tests](#if-a-mutated-file-fails-when-it-is-imported-before-the-tests). A named module alone does not prove that it caused the error: the message names it only because a stack frame points at it. `Cannot call test() after the test run has completed` (or the same for a hook) means bun had already ended that test file's run when the call was made, so tests registered from that point were not run. See [the completeness gate](docs/internals.md#the-completeness-gate). |
-| `stryker-bun-runner: the dry run produced no mutant coverage data` | The coverage preload never ran, could not write, or the process exited before its final `afterAll` (a test calls `process.exit`). An error with `coverageAnalysis: 'perTest'`, a warning with `'all'`. | Fix the cause the message names, or set `coverageAnalysis` to `'all'` or `'off'` to run without per-test coverage. |
+| `stryker-bun-runner: the dry run produced no mutant coverage data` | The coverage preload never ran, could not write, or the process exited before its final `afterAll` (a test calls `process.exit`). An error with `coverageAnalysis: 'perTest'` or `'all'`. | Fix the cause the message names, or set `coverageAnalysis` to `'off'` to run without coverage. |
+| `stryker-bun-runner: the dry run's record of which test file ran each test, <file>, was missing, unreadable or empty` (a warning, with `coverageAnalysis: 'off'`) | The same causes as the row above. Each test is then named after the file bun reports for it, so a test that a shared helper file defines is credited to that file. | Fix the cause the message names. |
+| `stryker-bun-runner: cannot write <file> (<error>), so <registry> still holds an earlier dry run's test names, ...` | The dry run could not replace the file that hands its test names to the other workers, and an earlier run's copy is still there. | Check the temporary directory (space, permissions; see [Temporary files](docs/internals.md#temporary-files)), or remove the file it names, and re-run. |
 | `stryker-bun-runner: the first run of the dry run (a plain run of the tests, with no mutated file imported first) did not complete cleanly: <reasons>. The second run was not made.` (or the second and third run, after a discarded one), followed by bun's own output | The [plain run](#terms) of your tests failed. A test that passed only because earlier versions imported a file before the tests fails here. | See [If the first, plain run of the tests fails](#if-the-first-plain-run-of-the-tests-fails). |
 | `stryker-bun-runner: <file> was loaded during the second run of the dry run (<where>) but not during the first, so the runner had not imported it before the tests. Add it to bun.alwaysImport. No mutant was scored.` | The plain run did not load the file, but the dry run proper loaded it after the runner's imports, so the two runs did not run the same code. | See [If a test loads a mutated file late](#if-a-test-loads-a-mutated-file-late). |
 | `stryker-bun-runner: <n> mutants in <files> (ids <ids>) were reached when the tests ran on their own, and not reached when the <m> files the tests load were imported first, in the second run.` (the message goes on to list the files left out) | The plain run reached mutants that the dry run proper, with the tests' files imported first, did not. Either module-level code depends on a file that was left out of the imports, or the tests do not run the same code every time. | Add the left-out file that the message names to `bun.alwaysImport`, or set `bun.alwaysImport: 'all'`. If you use `--randomize`, also give a `--seed`. |
@@ -1048,7 +1105,7 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
 | `A mutant run could not use its watch list (<problem>), so it could not check for files the dry run missed; its result stands.` | The runner could not read the list of mutated files that the dry run left out, so this mutant run could not check whether a test loaded one of them. | Check the temporary directory; re-run if it recurs. |
 | `Could not write the abort marker in <dir> (<error>)` | A mutant run found a file that the dry run missed (the message above it), but the runner could not save the note that stops the rest of the Stryker run, so the run may go on. | Treat the run's results as incomplete; fix the temporary directory and act on the message above it. |
 | Many mutants Timeout | Stryker's timeout is tight for your suite, or many mutants loop forever. Infinite loops stopped by the hit limit carry the reason `Hit limit reached (count/limit)`: open the mutant in the HTML report, or read `statusReason` in Stryker's JSON report. | For the others, raise `timeoutMS` or `timeoutFactor`. |
-| Every mutant runs the whole suite | No per-test coverage: `coverageAnalysis` is not `'perTest'`, or coverage was missing. | Use `'perTest'` and check the dry-run warnings. |
+| Every mutant runs the whole suite | No per-test coverage: `coverageAnalysis` is `'all'` or `'off'` ([coverageAnalysis](#coverageanalysis)). | Use `'perTest'`. |
 | The score changed after upgrading this plugin | Scoring has changed over time (for example, a crash without a matching failing test is now Error, and a test file that a mutant stops from loading is Killed). | Expected. See [Upgrading: the dry run imports only what your tests load](#upgrading-the-dry-run-imports-only-what-your-tests-load), [Upgrading from 1.5](#upgrading-from-15), [Upgrading from 1.4](#upgrading-from-14), [How results are scored](#how-results-are-scored), and the [commit history](https://github.com/hughescr/stryker-bun-runner/commits/main) for what changed. |
 
 ## Limitations

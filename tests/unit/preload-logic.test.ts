@@ -13,6 +13,8 @@ import {
     initializeStrykerNamespace,
     setActiveMutant,
     serializeCoverageData,
+    testKeysOnly,
+    COVERAGE_KEYS_ONLY_ENV,
     StaticGapTracker,
     writeCoverageToFile,
     formatPreloadTimings,
@@ -166,7 +168,18 @@ describe('preload-logic', () => {
                 activeMutant:  '123',
                 hitLimit:      undefined,
                 hitLimitToken: undefined,
+                keysOnly:      false,
             });
+        });
+
+        it('reads keysOnly from __STRYKER_COVERAGE_KEYS_ONLY__, true only for \'1\'', () => {
+            expect(COVERAGE_KEYS_ONLY_ENV).toBe('__STRYKER_COVERAGE_KEYS_ONLY__');
+            process.env.__STRYKER_COVERAGE_KEYS_ONLY__ = '1';
+            expect(getPreloadConfig().keysOnly).toBe(true);
+            process.env.__STRYKER_COVERAGE_KEYS_ONLY__ = 'true';
+            expect(getPreloadConfig().keysOnly).toBe(false);
+            delete process.env.__STRYKER_COVERAGE_KEYS_ONLY__;
+            expect(getPreloadConfig().keysOnly).toBe(false);
         });
 
         it('returns correct property names (not typos)', () => {
@@ -622,6 +635,20 @@ describe('preload-logic', () => {
 
             expect(result.static).toEqual({ '1': 1, '2': 1 });
             expect(tracker.close()).toEqual([]);
+        });
+
+        it('writes the test keys alone, in start order and with no hit, from testKeysOnly (coverageAnalysis \'off\')', () => {
+            const coverage: MutantCoverage = { 'static': { '1': 2 }, perTest: { 'b@@test-1': { '2': 3 }, 'a@@test-1': {} } };
+
+            expect(serializeCoverageData(testKeysOnly(coverage))).toBe('{"perTest":{"b@@test-1":{},"a@@test-1":{}},"static":{}}');
+            expect(testKeysOnly(undefined)).toEqual({ perTest: {}, 'static': {} });
+            expect(coverage).toEqual({ 'static': { '1': 2 }, perTest: { 'b@@test-1': { '2': 3 }, 'a@@test-1': {} } });
+        });
+
+        it('has the template write the test keys alone, with no bleed observation, when keysOnly', async () => {
+            const template = await Bun.file(new URL('../../src/templates/coverage-preload.ts', import.meta.url)).text();
+            expect(template).toContain('const recorded = keysOnly ? testKeysOnly(strykerGlobal.mutantCoverage) : strykerGlobal.mutantCoverage;');
+            expect(template).toContain('serializeCoverageData(recorded, keysOnly ? [] : lateHits, gapTracker)');
         });
 
         it('is handed the preload\'s gap tracker by the template\'s coverage write', async () => {

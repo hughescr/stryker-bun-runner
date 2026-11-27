@@ -96,6 +96,8 @@ interface SpawnOptions {
     hitLimitToken?:         string
     watchList?:             string
     dryRunPlan?:            string
+    coverageFile?:          string
+    coverageKeysOnly?:      boolean
     timeout?:               number
     testFiles?:             string[]
     bunArgs?:               string[]
@@ -937,8 +939,8 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
 
         it.each([
             ['perTest', 'stryker-bun-runner: the dry run produced no mutant coverage data'],
-            ['all', 'stryker-bun-runner: cannot tell which mutated files the tests load: the run that publishes left no coverage data, so the runner cannot check that it reached every mutant the plain run of the tests reached. '],
-            ['off', 'stryker-bun-runner: cannot tell which mutated files the tests load: the run that publishes left no coverage data, so the runner cannot check that it reached every mutant the plain run of the tests reached. '],
+            ['all', 'stryker-bun-runner: the dry run produced no mutant coverage data'],
+            [undefined, 'stryker-bun-runner: cannot tell which mutated files the tests load: the run that publishes left no coverage data, so the runner cannot check that it reached every mutant the plain run of the tests reached. '],
         ] as const)('does not publish a shortened list unchecked when the published run left no coverage, with coverageAnalysis %s', async (mode, start) => {
             scanReturns(scanResult('dynamic', [], [], ['r']));
             launches.push({ kind: 'discovery', record: { observed: [seen(A, 'later')], reached: ['1'] } }, { kind: 'inspected', noCoverage: true });
@@ -1787,6 +1789,254 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
                   + 'neither imported before the tests nor saw load, so the dry run stops here. No mutant was scored. '
                   + 'Make the run\'s temporary directory writable, or set bun.alwaysImport to \'all\' to import every mutated file first, as earlier versions did.',
             });
+        });
+    });
+
+    describe('coverageAnalysis \'all\' and \'off\'', () => {
+        /** A dry run with Stryker's coverageAnalysis `mode`, given both in the options and in DryRunOptions, as Stryker gives it. */
+        async function dryRunIn(mode: 'perTest' | 'all' | 'off', options: Record<string, unknown> = {}): Promise<DryRunResult> {
+            const created = await runner({ coverageAnalysis: mode, ...options });
+            return created.dryRun({ coverageAnalysis: mode, timeout: 300_000 } as Parameters<BunTestRunner['dryRun']>[0]);
+        }
+        /** Raw coverage in which mutants are hit statically and by several tests, and one only with a count of 0. */
+        const MIXED = { 'static': { '1': 2 }, perTest: { [`${ALPHA}@@test-1`]: { '1': 3, '2': 1 }, [`${BETA}@@test-1`]: { '2': 4, '3': 0 } } };
+        const BLEED = [{ testId: `${ALPHA}@@test-1`, mutantIds: ['2'] }];
+
+        /** The test keys a keys-only coverage file holds for the two default tests. */
+        const KEYS_ONLY = { 'static': {}, perTest: { [`${ALPHA}@@test-1`]: {}, [`${BETA}@@test-1`]: {} } };
+
+        it('off: one inspected run with nothing imported first, a coverage file of test keys only, and a result without mutantCoverage', async () => {
+            launches.push({ kind: 'inspected', coverage: KEYS_ONLY });
+
+            const result = await dryRunIn('off');
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(result.status === DryRunStatus.Complete && result.tests.map(test => test.id)).toEqual(['tests/alpha.test.ts > alpha', 'tests/beta.test.ts > beta']);
+            expect('mutantCoverage' in result).toBe(false);
+            expect(scanSpy).not.toHaveBeenCalled();
+            expect(plans).toEqual([]);
+            expect(spawned()).toHaveLength(1);
+            expect(spawned()[0].dryRunPlan).toBeUndefined();
+            expect(spawned()[0].coverageFile).toEqual(expect.stringMatching(/\/coverage-[^/]+\.json$/));
+            expect(spawned()[0].coverageKeysOnly).toBe(true);
+            expect(logger.debug).toHaveBeenCalledWith('Dry run: coverageAnalysis is \'off\', so the runner imports nothing before the tests, records no mutant coverage and runs the tests once');
+            expect(logged('info')).toEqual([]);
+            expect(logged('warn').filter(line => line.includes('coverage'))).toEqual([]);
+        });
+
+        it('off: names each test after the test file its key pairs it with, as perTest does, not after the file bun reports', async () => {
+            // A test a shared helper defines: bun's inspector reports the helper's file.
+            const helperTests = (): TestInfo[] => [
+                { id: 1, name: 'same', fullName: 'same', bunName: 'same', type: 'test', status: 'pass', url: path.join(CWD, 'tests/helper.js'), elapsed: 5_000_000 },
+                { id: 2, name: 'same', fullName: 'same', bunName: 'same', type: 'test', status: 'pass', url: path.join(CWD, 'tests/helper.js'), elapsed: 7_000_000 },
+            ];
+            (coverageMapper.mapCoverageToInspectorIds as unknown as ReturnType<typeof mock>).mockImplementation(
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- intentional pass-through mock
+                (coverage: any) => ({ coverage, inspectorIdToProjectFile: new Map([[1, ALPHA], [2, BETA]]), counterKeyToTestName: new Map(), rawKeyCount: 2, orphanedKeyCount: 0 })
+            );
+            launches.push({ kind: 'inspected', coverage: KEYS_ONLY, tests: helperTests() }, { kind: 'inspected', coverage: KEYS_ONLY, tests: helperTests() });
+
+            const off = await dryRunIn('off');
+            const perTest = await dryRunIn('perTest');
+
+            const named = (result: DryRunResult): unknown => result.status === DryRunStatus.Complete && result.tests.map(test => [test.id, test.fileName, test.timeSpentMs]);
+            expect(named(off)).toEqual([['tests/alpha.test.ts > same', ALPHA, 5], ['tests/beta.test.ts > same', BETA, 7]]);
+            expect(named(off)).toEqual(named(perTest));
+            expect(spawned().map(options => options.coverageKeysOnly)).toEqual([true, false]);
+        });
+
+        it('off: no coverage-bleed warning, since its record holds no hit', async () => {
+            spyOn(coverageCollector, 'collectLateHits').mockResolvedValue(BLEED);
+            launches.push({ kind: 'inspected', coverage: KEYS_ONLY });
+
+            await dryRunIn('off');
+
+            expect(logged('warn').filter(line => line.startsWith('mutant coverage was recorded between tests'))).toEqual([]);
+        });
+
+        it.each([
+            [{ alwaysImport: ['nothing/**'] }, 'bun.alwaysImport has'],
+            [{ importDiscovery: 'run' }, 'bun.importDiscovery has'],
+            [{ alwaysImport: 'all', importDiscovery: 'scan' }, 'bun.alwaysImport and bun.importDiscovery have'],
+        ])('off: does not evaluate bun.alwaysImport, and says once at info that %o has no effect', async (bun, named) => {
+            launches.push({ kind: 'inspected', coverage: KEYS_ONLY });
+
+            await dryRunIn('off', { bun });
+
+            expect(logger.info).toHaveBeenCalledWith('%s %s no effect with coverageAnalysis \'off\': its dry run imports no mutated file before the tests', ...named.split(/ (?=has$|have$)/));
+            expect(logged('info')).toHaveLength(1);
+            expect(logged('warn').filter(line => line.startsWith('bun.alwaysImport pattern'))).toEqual([]);
+        });
+
+        it('perTest: an unmatched bun.alwaysImport pattern is still warned about, and nothing is said at info', async () => {
+            scanReturns(scanResult('full', E));
+            launches.push({ kind: 'inspected' });
+
+            await dryRunIn('perTest', { bun: { alwaysImport: ['nothing/**'] } });
+
+            expect(logger.warn).toHaveBeenCalledWith('bun.alwaysImport pattern %s matches none of the %d files matched by mutate', '"nothing/**"', 3);
+            expect(logged('info').filter(line => line.includes('no effect'))).toEqual([]);
+        });
+
+        it('off: a stack frame naming a file is not taken for a file the preload imported (no file is imported first)', async () => {
+            const rule = '-------------------------------';
+            launches.push({
+                kind:     'inspected',
+                coverage: KEYS_ONLY,
+                stdout:   ' 2 pass\n 1 fail\n',
+                stderr:   ['# Unhandled error between tests', rule, 'error: Stryker was here', '      at <anonymous> (Stryker was here:1:16)', rule].join('\n'),
+            });
+
+            const result = await dryRunIn('off');
+
+            const message = (result as { errorMessage: string }).errorMessage;
+            expect(result.status).toBe(DryRunStatus.Error);
+            expect(message).toContain('  Unhandled error block 1 of 1:\n    error: Stryker was here\n          at <anonymous> (Stryker was here:1:16). Completing this dry run');
+            expect(message).not.toContain('Stack frames point at');
+        });
+
+        it('off: a worker ignores an abort marker, and a registry\'s watch list and timeout correction, of an earlier campaign', async () => {
+            // An earlier perTest campaign in the same run directory, with a watch list and a correction.
+            scanReturns(scanResult('dynamic', [], [], ['r']));
+            launches.push({ kind: 'discovery', record: { observed: [seen(A, 'later')] }, ms: 2000 }, { kind: 'inspected', ms: 1000 });
+            await dryRun(await runner());
+            expect(registry()).toMatchObject({ timeoutCorrectionMs: 2030 });
+            expect((registry()!.campaign as { watchList: string[] }).watchList).not.toEqual([]);
+            mockReadFile.mockImplementation(((file: string) => (file === REGISTRY ? Promise.resolve(written.get(`${REGISTRY}.tmp`)!) : Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })))) as never);
+            const markerSpy = spyOn(dryRunFiles, 'readAbortMarker').mockResolvedValue({ generation: 'g1', message: 'stopped: the witness' });
+            spyOn(dryRunFiles, 'readRegistryCampaign').mockResolvedValue({ generation: 'g1', watchList: [C], watchListFile: 'watch-list-g1.json', fingerprint: null });
+            await expect(runner()).rejects.toThrow('stopped: the witness');
+            markerSpy.mockClear();
+
+            const off = await runner({ coverageAnalysis: 'off' });
+            await off.mutantRun({ activeMutant: { id: '1' }, testFilter: [], timeout: 10_000, sandboxFileName: 'x' } as never);
+
+            expect(markerSpy).not.toHaveBeenCalled();
+            // Stryker's timeout less only the margin, max(750, 5%), and no watch list.
+            expect(spawned().at(-1)!.timeout).toBe(9250);
+            expect(spawned().at(-1)!.watchList).toBeUndefined();
+        });
+
+        it.each(['perTest', 'all', 'off'] as const)('%s: a green dry run that cannot replace an earlier registry is an Error naming both files and the cause', async (mode) => {
+            const lstat = spyOn(fsPromises, 'lstat').mockResolvedValue({} as never);
+            (privateTempDir.writePrivateFile as unknown as ReturnType<typeof mock>).mockImplementation((file: string) => (file.endsWith('registry.json.tmp') ? Promise.reject(new Error('ENOSPC')) : Promise.resolve()));
+            scanReturns(scanResult('full', E));
+            launches.push({ kind: 'inspected', coverage: mode === 'off' ? KEYS_ONLY : COVERAGE });
+
+            const result = await dryRunIn(mode);
+
+            const expected = `stryker-bun-runner: cannot write ${REGISTRY}.tmp (ENOSPC), so ${REGISTRY} still holds an earlier dry run's test names, `
+              + 'test file selection, durations and coverage by test file. The mutant runs of the other workers would use them for this run, so the dry run stops here. No mutant was scored. '
+              + `Make the run's temporary directory writable, or remove ${REGISTRY}.`;
+            expect(result).toEqual({ status: DryRunStatus.Error, errorMessage: expected });
+            expect(lstat).toHaveBeenCalledWith(REGISTRY);
+            expect(logger.error).toHaveBeenCalledWith('%s', expected);
+        });
+
+        it('a dry run with failing tests that cannot replace an earlier registry only warns, as earlier versions did', async () => {
+            spyOn(fsPromises, 'lstat').mockResolvedValue({} as never);
+            mockRename.mockRejectedValue(new Error('EXDEV'));
+            scanReturns(scanResult('full', E));
+            launches.push({ kind: 'inspected', exitCode: 1, stdout: FAIL_OUT, tests: failingTests() });
+
+            const result = await dryRunIn('perTest');
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(logger.warn).toHaveBeenCalledWith('Failed to write dryRun registry file: %s', 'EXDEV');
+        });
+
+        it('a green dry run whose run directory cannot be resolved for the registry only warns when no watch list is at stake', async () => {
+            let runDirGone = false;
+            spyOn(privateTempDir, 'resolveRunTempDir').mockImplementation(() => (runDirGone ? Promise.reject(new Error('EACCES')) : Promise.resolve(RUN_DIR)));
+            spyOn(coverageCollector, 'collectCoverage').mockImplementation(() => {
+                runDirGone = true;
+                return Promise.resolve(KEYS_ONLY);
+            });
+            launches.push({ kind: 'inspected' });
+
+            const result = await dryRunIn('off');
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(logger.warn).toHaveBeenCalledWith('Failed to write dryRun registry file: %s', 'EACCES');
+        });
+
+        it('off: the campaign watches no file, takes nothing off the timeouts and records no per-file coverage', async () => {
+            launches.push({ kind: 'inspected', ms: 400 });
+
+            await dryRunIn('off');
+
+            const stored = registry();
+            expect(stored).toMatchObject({ timeoutCorrectionMs: 0, campaign: { watchList: [], watchListFile: null, fingerprint: null } });
+            expect(stored?.mutantTestFiles).toBeUndefined();
+        });
+
+        it('off: bun.alwaysImport imports nothing either, \'all\' included', async () => {
+            launches.push({ kind: 'inspected' });
+
+            const result = await dryRunIn('off', { bun: { alwaysImport: 'all' } });
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(plans).toEqual([]);
+            expect(spawned()[0].dryRunPlan).toBeUndefined();
+            expect(logged('debug')).not.toContain('Dry run: %s, so the runner imports all of them before the tests, with no import scan');
+        });
+
+        it('off: a run with failing tests is returned as it is, for Stryker to report', async () => {
+            launches.push({ kind: 'inspected', exitCode: 1, stdout: FAIL_OUT, tests: failingTests() });
+
+            const result = await dryRunIn('off');
+
+            expect(result.status === DryRunStatus.Complete && result.tests.map(test => test.status)).toEqual([TestStatus.Failed]);
+            expect(registry()).not.toHaveProperty('campaign');
+        });
+
+        it('all: every mutant\'s hits, static and per test, summed into static, an empty perTest, and a mutant with no hit left out', async () => {
+            launches.push({ kind: 'inspected', coverage: MIXED });
+
+            const result = await dryRunIn('all');
+
+            expect(result.status === DryRunStatus.Complete && result.mutantCoverage).toEqual({ 'static': { '1': 5, '2': 5 }, perTest: {} });
+        });
+
+        it('perTest: the same coverage is handed over per test', async () => {
+            launches.push({ kind: 'inspected', coverage: MIXED });
+
+            const result = await dryRunIn('perTest');
+
+            expect(result.status === DryRunStatus.Complete && result.mutantCoverage).toEqual(MIXED);
+        });
+
+        it('all: the same import plan as perTest, and the same campaign: the files left out are watched, and per-file coverage orders the mutant runs', async () => {
+            launches.push({ kind: 'inspected', coverage: MIXED });
+
+            const result = await dryRunIn('all');
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(scanSpy).toHaveBeenCalledTimes(1);
+            expect(plans).toEqual([{ mode: 'publish', eager: [A], candidates: [B, C], recordFile: expect.stringContaining(path.join(RUN_DIR, 'dry-run-record-')), nonce: NONCE }]);
+            expect(spawned()[0].coverageFile).toEqual(expect.stringMatching(/\/coverage-[^/]+\.json$/));
+            expect(spawned()[0].coverageKeysOnly).toBe(false);
+            const stored = registry();
+            expect(stored).toMatchObject({ campaign: { watchList: [B, C] } });
+            expect(stored?.mutantTestFiles).toEqual({ files: [ALPHA, BETA], mutants: { '1': [0], '2': [0, 1], '3': [1] } });
+        });
+
+        it('all: no coverage-bleed warning, since Stryker gets no per-test attribution for a bleed to get wrong', async () => {
+            spyOn(coverageCollector, 'collectLateHits').mockResolvedValue(BLEED);
+            launches.push({ kind: 'inspected', coverage: MIXED });
+
+            await dryRunIn('all');
+
+            expect(logged('warn').filter(line => line.startsWith('mutant coverage was recorded between tests'))).toEqual([]);
+        });
+
+        it('perTest: the coverage-bleed warning', async () => {
+            spyOn(coverageCollector, 'collectLateHits').mockResolvedValue(BLEED);
+            launches.push({ kind: 'inspected', coverage: MIXED });
+
+            await dryRunIn('perTest');
+
+            expect(logged('warn').filter(line => line.startsWith('mutant coverage was recorded between tests'))).toHaveLength(1);
         });
     });
 });

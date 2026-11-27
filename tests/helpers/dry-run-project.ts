@@ -12,7 +12,7 @@
 import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import type { StrykerOptions } from '@stryker-mutator/api/core';
+import type { CoverageAnalysis, StrykerOptions } from '@stryker-mutator/api/core';
 import type { Logger } from '@stryker-mutator/api/logging';
 import { DryRunStatus, type DryRunResult } from '@stryker-mutator/api/test-runner';
 import type { afterAll, afterEach, beforeAll } from 'bun:test';
@@ -68,11 +68,12 @@ export function recordingLogger(): { logger: Logger, logged: Logged } {
     return { logger, logged };
 }
 
-/** The runner's options besides `bun`: the mutate globs, and Stryker's `inPlace`. */
+/** The runner's options besides `bun`: the mutate globs, Stryker's `inPlace`, and Stryker's `coverageAnalysis` ('perTest' by default). */
 export interface RunnerSetup {
-    readonly bun?:     Readonly<Record<string, unknown>>
-    readonly mutate?:  readonly string[]
-    readonly inPlace?: boolean
+    readonly bun?:              Readonly<Record<string, unknown>>
+    readonly mutate?:           readonly string[]
+    readonly inPlace?:          boolean
+    readonly coverageAnalysis?: CoverageAnalysis
 }
 
 /** A runner for the project in the working directory. */
@@ -87,7 +88,7 @@ export function newRunner(logger: Logger, setup: RunnerSetup = {}): BunTestRunne
         },
         mutate:           setup.mutate ?? ['src/**/*.js'],
         inPlace:          setup.inPlace === true,
-        coverageAnalysis: 'perTest',
+        coverageAnalysis: setup.coverageAnalysis ?? 'perTest',
         testRunner:       { name: 'bun' },
     } as unknown as StrykerOptions);
 }
@@ -101,7 +102,7 @@ export async function dryRunOnce(setup: RunnerSetup = {}): Promise<{ result: Dry
     const runner = newRunner(logger, setup);
     try {
         await runner.init();
-        const result = await runner.dryRun(DRY_RUN_OPTIONS);
+        const result = await runner.dryRun({ ...DRY_RUN_OPTIONS, coverageAnalysis: setup.coverageAnalysis ?? 'perTest' } as Parameters<BunTestRunner['dryRun']>[0]);
         return { result, logged };
     } finally {
         await runner.dispose();

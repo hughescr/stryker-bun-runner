@@ -253,10 +253,12 @@ export class SyncServer {
 
     /**
    * Handle an inbound 'drain-request' message from a client. Re-entrant: a
-   * second 'drain-request' (e.g. a retry) while one is already in flight
-   * shares the same in-flight promise rather than invoking the handler
-   * again. Before a handler is registered the request is queued for
-   * {@link setDrainHandler} to serve.
+   * second 'drain-request' (e.g. a retry, or another test file's) while one is
+   * already in flight shares the same in-flight promise rather than invoking the
+   * handler again. Once it settles it is forgotten, so a later request (under
+   * --isolate each test file sends one) gets a round trip of its own, and its
+   * 'drained' shows that the events before it arrived. Before a handler is
+   * registered the request is queued for {@link setDrainHandler} to serve.
    */
     private handleDrainRequest(ws: WebSocket): void {
         if(!this.drainHandler) {
@@ -264,7 +266,14 @@ export class SyncServer {
             return;
         }
 
-        this.drainInFlight ??= this.drainHandler();
+        if(this.drainInFlight === null) {
+            const started = this.drainHandler();
+            this.drainInFlight = started;
+            const settled = (): void => {
+                this.drainInFlight = null;
+            };
+            started.then(settled).catch(settled);
+        }
         const inFlight = this.drainInFlight;
 
         void (async () => {

@@ -114,7 +114,9 @@ treats as paths and runs in order (logged once at debug). If even those do not f
 
 ## Mutant runs
 
-For each mutant, Stryker tells the runner which tests covered it in the dry run. The runner then:
+For each mutant, Stryker tells the runner which tests covered it in the dry run, or, for a static
+mutant and with `coverageAnalysis` `'all'` or `'off'` (see [coverageAnalysis](#coverageanalysis)),
+none, which means every test. The runner then:
 
 1. **Selects the covering tests** with a `--test-name-pattern` built from their exact bun names
    (from the dry-run registry), and passes bun only the files those tests live in. A pattern over
@@ -223,7 +225,8 @@ run stopped at the deadline as a normal Timeout.
 
 When the dry run left some mutated files out of its import list and did not see them load (W, the
 watch list; see [Which mutated files are imported first](#which-mutated-files-are-imported-first)),
-every mutant run checks that the tests do not load one of them on their own. A mutant run imports
+every mutant run checks that the tests do not load one of them on their own (with `coverageAnalysis:
+'off'` the dry run leaves no coverage plan to check, so W is empty). A mutant run imports
 nothing first, so until the active mutant's code first executes it is a plain run of the tests it
 selects.
 
@@ -292,6 +295,14 @@ selects.
     [When the directory is removed](#when-the-directory-is-removed)).
   - A result with failing tests starts no campaign: its registry is the one earlier versions wrote,
     with no generation, no watch list and no timeout correction.
+  - With `coverageAnalysis: 'off'` no mutant run watches anything, so a worker reads no marker at
+    `init()`, and takes no watch list and no timeout correction from the registry: any it finds are
+    an earlier campaign's.
+- **A registry that cannot be replaced.** A green dry run whose registry write fails while an
+  earlier run's registry is still in place is an Error naming both files and the cause, whatever
+  `coverageAnalysis` is: other workers would load that registry's test names, test file selection,
+  durations and coverage by test file for this campaign. With no earlier registry, the failure is
+  only warned about, as in earlier versions.
 - **Incremental.** Stryker reuses a result that is not Killed for a mutant that only runs while its
   file loads, even once that file is on the list. So the stop saves nothing, and every message that
   names `bun.alwaysImport` as a remedy adds, when `incremental` is set, to run once with `--force`
@@ -469,6 +480,53 @@ Your `[test].preload` files run first, then the runner's coverage preload.
 
 ## The dry run in detail
 
+### coverageAnalysis
+
+Stryker's `coverageAnalysis` option decides what the dry run hands Stryker, and so which tests each
+mutant run gets. Stryker's default, and the recommended setting, is `'perTest'`. What Stryker core
+does with each shape is read from core 10.0.0 (`TestCoverage.from` in
+`dist/src/mutants/test-coverage.js`, `MutantTestPlanner.planMutant` in
+`dist/src/mutants/mutant-test-planner.js`, `executeNoCoverage` in
+`dist/src/process/4-mutation-test-executor.js`):
+
+| Value | What the dry run returns | What Stryker does with it |
+|---|---|---|
+| `'perTest'` | each test's hits under its id in `perTest`, hits outside any test in `static` | a mutant reached only by tests runs those tests; a mutant with a `static` hit (a static mutant) runs every test; a mutant reached by nothing is NoCoverage |
+| `'all'` | every reached mutant's hits, static and per test summed, in `static`; `perTest` empty | every reached mutant is a static mutant to Stryker and runs every test; a mutant reached by nothing is NoCoverage |
+| `'off'` | no `mutantCoverage` at all (not an empty one) | every mutant runs every test, with no hit limit; none is NoCoverage |
+
+"Every test" is every test of Stryker's `testFiles` selection when that is set (see
+[Mutant runs](#mutant-runs)).
+
+Stryker rejects `ignoreStatic` with any value but `'perTest'`, so a static mutant is always run
+with `'all'`.
+
+**`'all'`** takes the same steps as `'perTest'`: the same import list and procedure (below), the
+same checks, and the same [witness](#the-witness-in-mutant-runs) in the mutant runs, since a mutant
+the dry run missed would be NoCoverage here too. Only the shape it hands over differs. The summed
+hits are the totals Stryker computes from per-test coverage, so the [hit limit](#infinite-loops-the-hit-limit)
+is the same. The registry keeps which test files reached which mutants, so a mutant run still puts
+the files likeliest to kill its mutant first. The coverage-bleed warning is not given: Stryker gets
+no per-test attribution for it to be wrong about.
+
+**`'off'`** uses nothing the dry run learns about coverage, so the dry run is one inspected run of
+the tests: nothing imported first, no import scan, no plain run. `bun.alwaysImport` is not
+evaluated (an unmatched pattern is not warned about); if it or `bun.importDiscovery` is set, one
+info line says it has no effect. The preload still records one key per test start, as with
+`'perTest'`, but writes the keys with no hit (the child gets `__STRYKER_COVERAGE_KEYS_ONLY__=1`):
+the key names the test file that ran the test, which is how a test a shared helper defines is
+credited to that test file rather than to the helper bun's inspector reports, so the test ids, file
+names and per-file durations are those of `'perTest'`. Stryker gets no coverage. The
+[completeness gate](#the-completeness-gate) compares the keys too. If the keys file is missing, the
+dry run warns that tests are named after the file bun reports, and completes. The campaign watches
+no file, since there is no coverage plan for a missed file to leave incomplete, and takes nothing
+off the mutant runs' timeouts. Mutant runs order their files cheapest first, with only the file
+named after the source moved ahead.
+
+Both are slower than `'perTest'` in the mutant runs, `'off'` the most, as every mutant runs every
+test. `'off'` is the way out when per-test tracking gives a wrong result, or a dry-run check about
+coverage cannot be made to pass.
+
 ### Which mutated files are imported first
 
 The dry run's preload imports a list of mutated files before any test file runs, one after another,
@@ -487,8 +545,8 @@ tests load. Terms used below:
   walker), every `[test].preload` file, and every `--preload` in `bun.bunArgs`.
 - **L**: the list the run that publishes results imports first, E's own strings in E's order.
 
-**The procedure** (with `coverageAnalysis` `'perTest'`, and likewise `'all'` and `'off'`, which
-choose their list the same way):
+**The procedure** (with `coverageAnalysis` `'perTest'` or `'all'`; with `'off'` nothing is imported
+first, see [coverageAnalysis](#coverageanalysis)):
 
 1. **Shortcut.** E is empty, or K covers E: earlier versions' dry run, L = E, no scan. One run.
 2. **The import scan** reads the roots' imports (below) and answers `full`, `static` or `dynamic`.
@@ -679,7 +737,10 @@ answers only after a `TestReporter.enable` round trip on the same, ordered inspe
 the test events arrive on succeeds, which proves it has received and processed every event the
 child sent. Without this, a runner that fell behind on a busy machine would lose whatever it had
 not processed when the child exited. A `drain-request` that arrives before the runner's drain
-handler is registered is queued and answered once the handler is in place.
+handler is registered is queued and answered once the handler is in place. Requests that arrive
+while a round trip is in flight share it; once it is over, the next request gets a round trip of
+its own. Under `--isolate` each test file sends one, so the last file's `drained` follows a round
+trip made after its events.
 
 The runner's wait is progress-based: it keeps waiting while the inspector connection is still
 receiving frames of any kind, and gives up only after 4 s of complete silence, or at an absolute
@@ -702,7 +763,8 @@ drop it, and Stryker would then score those mutants wrongly without saying so. A
 difference fails the dry run with `stryker-bun-runner: dry run data-completeness check failed — `
 followed by every problem found, joined by `; `. The test registry is not persisted, so other
 workers cannot load a corrupted one. The gate only runs when no test failed; a dry run with
-failing tests is reported as such, and Stryker stops on it.
+failing tests is reported as such, and Stryker stops on it. With `coverageAnalysis: 'off'` the
+per-test keys carry no hits, and are compared all the same.
 
 | Problem in the message | What was lost | Likely cause |
 |---|---|---|
@@ -800,8 +862,11 @@ Without coverage data from the dry run, Stryker runs the full test suite for eve
 can turn minutes into hours, and it does not say why. So the runner checks what it collected:
 
 - **No coverage data** (the file the preload writes at the end of every dry run was missing,
-  unreadable or empty): with `coverageAnalysis: 'perTest'` this fails the dry run; with `'all'` it
-  is a warning; with `'off'` nothing is checked. Likely causes: the coverage preload never ran
+  unreadable or empty): with `coverageAnalysis: 'perTest'` or `'all'` this fails the dry run (with
+  `'all'`, Stryker would otherwise plan the mutants as for `'off'`), and the message names `'off'` as
+  the way to run without coverage; a present but empty coverage is not missing. With `'off'` the
+  file holds only the test keys, and a missing one is a warning (see
+  [coverageAnalysis](#coverageanalysis)); the other checks do not apply. Likely causes: the coverage preload never ran
   (something in `[test].preload` or `bun.bunArgs` replaces or bypasses it), the temporary
   directory is not writable, or the child exited before its final `afterAll` (a test calls
   `process.exit`). A dry run with failing tests skips this check.
@@ -819,7 +884,9 @@ likely cause is a fire-and-forget promise chain (or other async work) started by
 still running after it ended. A same-file `beforeAll` or fixture running in that gap looks the
 same and triggers it too, so check for one before assuming a leak. The warning never changes a
 result; the fix, when it is a real leak, is to `await` the work before the test ends. At most 25
-are logged, then `...and <N> more coverage-bleed warning(s) suppressed`.
+are logged, then `...and <N> more coverage-bleed warning(s) suppressed`. Only `coverageAnalysis:
+'perTest'` gives it: with `'all'` and `'off'` Stryker gets no per-test attribution for it to be
+wrong about.
 
 ### Inspector diagnostics
 

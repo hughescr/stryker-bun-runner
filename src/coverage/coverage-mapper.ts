@@ -185,6 +185,27 @@ function sumHitsByMutant(coverage: MutantCoverage): Map<string, number> {
 }
 
 /**
+ * The coverage Stryker's coverageAnalysis 'all' asks for: which mutants the tests
+ * reached, not which test reached them. Every mutant's hits, static and per test,
+ * are summed into `static`, and `perTest` is empty. Stryker's planner then runs the
+ * whole suite against each mutant in `static` (a static mutant) and reports every
+ * other mutant NoCoverage; its hit limit is 100 × the same total as with the
+ * per-test coverage. A mutant whose hits sum to 0 is left out: Stryker counts
+ * only `count > 0`, so it was not reached.
+ *
+ * @returns A new object; `coverage` is not modified.
+ */
+export function reachedOnly(coverage: MutantCoverage): MutantCoverage {
+    const reached: Record<string, number> = {};
+    for(const [mutantId, total] of sumHitsByMutant(coverage)) {
+        if(total > 0) {
+            reached[mutantId] = total;
+        }
+    }
+    return { 'static': reached, perTest: {} };
+}
+
+/**
  * Give every mutant in the mapped coverage back the hit total it had in the raw
  * coverage, without changing which buckets it appears in.
  *

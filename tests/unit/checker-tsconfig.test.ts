@@ -440,6 +440,20 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
             expect(warnings()[0]).not.toContain('src/b.ts(1,');
         });
 
+        it('builds the programs with the project\'s own compiler options, so a file reached only through a `paths` alias is kept', async () => {
+            dir = await makeProject({
+                ...BASE_FILES,
+                'tsconfig.json': JSON.stringify({ compilerOptions: { ...COMPILER_OPTIONS, paths: { '@lib/*': ['./src/lib/*'] } }, include: ['src', 'tests', 'other'] }),
+                'src/uses.ts':   'import { x } from \'@lib/x.js\';\nexport const uses: number = x;\n',
+                'src/lib/x.ts':  'export const x = 5;\n',
+            });
+
+            // Not matched by mutate, and imported, so src/lib/x.ts is no entry point: only the alias brings it in.
+            expect(await withTestFilesExcludedFromTypeCheck({ mutate: ['src/*.ts'], ...CHECKED }, { cwd: dir })).toEqual({ mutate: ['src/*.ts'], ...CHECKED, tsconfigFile: 'tsconfig.stryker-checker.json' });
+            expect(infos()).toEqual([`${PREFIX}using tsconfig.stryker-checker.json, 4 test/helper files excluded, 7 files kept`]);
+            expect(warnings()).toEqual([]);
+        });
+
         it('checks the program as the checker does, with composite off, so a pulled-in file missing from `files` is no error', async () => {
             dir = await makeProject({
                 ...BASE_FILES,

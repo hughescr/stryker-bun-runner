@@ -29,6 +29,7 @@ import {
     scanMessage,
     scanUnusableMessage,
     shownPath,
+    staleRegistryMessage,
     unpublishedCampaignMessage,
     witnessMessage
 } from '../../src/coverage/dry-run-messages.js';
@@ -454,6 +455,22 @@ describe('unpublishedCampaignMessage (M-publish)', () => {
         expect(unpublishedCampaignMessage('/run/a\nb.json', '\u001B[31mEACCES\u001B[0m at ws://127.0.0.1:1/secret\r\n', 2)).toStartWith(
             String.raw`stryker-bun-runner: cannot write /run/a\x0ab.json (EACCES at ws://127.0.0.1:1/[redacted]\x0d\x0a). The mutant runs need it to watch the 2 files`
         );
+    });
+});
+
+describe('staleRegistryMessage (M-stale)', () => {
+    it('names the file, the cause and the registry left in place, with the remedies', () => {
+        expect(staleRegistryMessage('/run/registry.json.tmp', 'ENOSPC: no space left', '/run/registry.json')).toBe(
+            'stryker-bun-runner: cannot write /run/registry.json.tmp (ENOSPC: no space left), so /run/registry.json still holds an earlier dry run\'s test names, '
+            + 'test file selection, durations and coverage by test file. The mutant runs of the other workers would use them for this run, so the dry run stops here. No mutant was scored. '
+            + 'Make the run\'s temporary directory writable, or remove /run/registry.json.'
+        );
+    });
+
+    it('escapes the control characters of both paths and the cause, and takes colours and inspector addresses out of the cause', () => {
+        const message = staleRegistryMessage('/run/a\nb.tmp', '\u001B[31mEACCES\u001B[0m at ws://127.0.0.1:1/secret\r\n', '/run/c\td.json');
+        expect(message).toStartWith(String.raw`stryker-bun-runner: cannot write /run/a\x0ab.tmp (EACCES at ws://127.0.0.1:1/[redacted]\x0d\x0a), so /run/c\x09d.json still holds`);
+        expect(message).toEndWith(String.raw`or remove /run/c\x09d.json.`);
     });
 });
 

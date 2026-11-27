@@ -74,7 +74,16 @@ export interface PreloadConfig {
     hitLimit?:      number
     /** This run's secret for signing the hit-limit sentinel, see {@link formatHitLimitSentinel}. */
     hitLimitToken?: string
+    /** Write only the test keys to the coverage file, no hit (see {@link COVERAGE_KEYS_ONLY_ENV}). */
+    keysOnly?:      boolean
 }
+
+/**
+ * Env var set to '1' for a dry run with coverageAnalysis 'off': its coverage file
+ * gets only the test keys ({@link testKeysOnly}), which say which test file ran
+ * each test, and no hit, since Stryker is given no coverage.
+ */
+export const COVERAGE_KEYS_ONLY_ENV = '__STRYKER_COVERAGE_KEYS_ONLY__';
 
 /** Env var carrying the per-run token the hit-limit sentinel must include. */
 export const HIT_LIMIT_TOKEN_ENV = '__STRYKER_HIT_LIMIT_TOKEN__';
@@ -90,6 +99,7 @@ export function getPreloadConfig(): PreloadConfig {
         activeMutant:  process.env.__STRYKER_ACTIVE_MUTANT__,
         hitLimit:      parseHitLimit(process.env.__STRYKER_HIT_LIMIT__),
         hitLimitToken: process.env[HIT_LIMIT_TOKEN_ENV],
+        keysOnly:      process.env[COVERAGE_KEYS_ONLY_ENV] === '1',
     };
 }
 
@@ -498,6 +508,21 @@ export function serializeCoverageData(
         ...(lateHits.length > 0 ? { lateHits: lateHits as LateHitEntry[] } : {}),
     };
     return JSON.stringify(data);
+}
+
+/**
+ * The test keys of `mutantCoverage` without a single hit: every perTest key, in
+ * the order the tests started, with an empty record, and an empty static bucket.
+ * A dry run with coverageAnalysis 'off' (see {@link COVERAGE_KEYS_ONLY_ENV})
+ * writes this in place of the coverage: the runner pairs each key with a test
+ * start to learn which test file ran each test, and uses no hit.
+ */
+export function testKeysOnly(mutantCoverage: PartialMutantCoverage | undefined): CoverageFileData {
+    const perTest: Record<string, Record<string, number>> = {};
+    for(const key of Object.keys(mutantCoverage?.perTest ?? {})) {
+        perTest[key] = {};
+    }
+    return { perTest, 'static': {} };
 }
 
 // ============================================================================

@@ -105,6 +105,24 @@ file are byte for byte unchanged. It prints `PASS` or `FAIL` with each check and
 about 2 s. It is a script, not a test, because it needs the built plugin, which the mutation run's
 sandbox does not copy. See [The witness in mutant runs](docs/internals.md#the-witness-in-mutant-runs).
 
+## Checking that the three coverageAnalysis values agree
+
+```bash
+bun run build && bun scripts/release-gates/coverage-analysis-through-core.ts
+```
+
+A release gate for Stryker's `coverageAnalysis`, run against the installed `@stryker-mutator/core`
+and the built plugin in `dist/`. It runs the same small campaign (a file the tests call, with one
+surviving mutant; a file whose module-level code the tests read; a file no test loads) three times,
+with `'perTest'`, `'all'` and `'off'`, each in a fresh temporary project. It passes when every
+campaign exits 0 and every mutant has the same status in all three, except the mutants of the file
+no test loads: NoCoverage with `'perTest'` and `'all'`, Survived with `'off'`; and when the
+surviving mutant, which one test reaches, ran that one test with `'perTest'` and the whole suite
+with `'all'` and `'off'` (the JSON report's `testsCompleted`), which is what tells `'all'` from
+`'perTest'`. It prints `PASS` or
+`FAIL` with each check and exits 0 or 1, in about 3 s. See
+[coverageAnalysis](docs/internals.md#coverageanalysis).
+
 ## `// Stryker disable` comments
 
 A `// Stryker disable` comment in `src/` is only for a genuinely equivalent mutant, with an

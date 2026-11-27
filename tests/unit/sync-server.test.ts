@@ -955,7 +955,7 @@ describe('SyncServer', () => {
             expect(client.send).toHaveBeenCalledWith('drained');
         });
 
-        it('does not re-invoke the drain handler for a repeat request after a prior one resolved (until close() resets state)', async () => {
+        it('gives a request that arrives after an earlier one settled a round trip of its own', async () => {
             const server = createServer();
             await server.start();
 
@@ -972,15 +972,101 @@ describe('SyncServer', () => {
             await Promise.resolve();
             expect(drainHandler).toHaveBeenCalledTimes(1);
 
-            // NOTE: without a close() in between, drainInFlight is only reset by
-            // close() — see 'resets drain handler/in-flight state on close' below.
-            // A second request while no NEW in-flight promise has been created
-            // reuses the (already-resolved) prior one rather than re-invoking.
             messageHandler(Buffer.from('drain-request'));
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(drainHandler).toHaveBeenCalledTimes(2);
+            expect(client.send.mock.calls).toEqual([['drained'], ['drained']]);
+        });
+
+        it('two sockets one after the other (--isolate: one per test file) get two round trips, and the second drained waits for the second', async () => {
+            const server = createServer();
+            await server.start();
+            const resolvers: (() => void)[] = [];
+            const drainHandler = mock(() => new Promise<void>((resolve) => {
+                resolvers.push(resolve);
+            }));
+            server.setDrainHandler(drainHandler);
+            const flush = async (): Promise<void> => {
+                for(let i = 0; i < 4; i++) {
+                    // eslint-disable-next-line no-await-in-loop -- microtask turns, one after another
+                    await Promise.resolve();
+                }
+            };
+
+            const first = createMockClient(1);
+            const firstMessage = captureHandler(first, 'message');
+            mockWss.triggerConnection(first);
+            firstMessage(Buffer.from('drain-request'));
+            resolvers[0]();
+            await flush();
+            expect(first.send).toHaveBeenCalledWith('drained');
+
+            const second = createMockClient(1);
+            const secondMessage = captureHandler(second, 'message');
+            mockWss.triggerConnection(second);
+            secondMessage(Buffer.from('drain-request'));
+            await flush();
+
+            expect(drainHandler).toHaveBeenCalledTimes(2);
+            expect(second.send).not.toHaveBeenCalledWith('drained');
+            resolvers[1]();
+            await flush();
+            expect(second.send).toHaveBeenCalledWith('drained');
+        });
+
+        it('two sockets at the same time share one round trip', async () => {
+            const server = createServer();
+            await server.start();
+            let resolveDrain: () => void = () => undefined;
+            const drainHandler = mock(() => new Promise<void>((resolve) => {
+                resolveDrain = resolve;
+            }));
+            server.setDrainHandler(drainHandler);
+
+            const first = createMockClient(1);
+            const firstMessage = captureHandler(first, 'message');
+            mockWss.triggerConnection(first);
+            const second = createMockClient(1);
+            const secondMessage = captureHandler(second, 'message');
+            mockWss.triggerConnection(second);
+            firstMessage(Buffer.from('drain-request'));
+            secondMessage(Buffer.from('drain-request'));
+            resolveDrain();
+            await Promise.resolve();
             await Promise.resolve();
             await Promise.resolve();
 
             expect(drainHandler).toHaveBeenCalledTimes(1);
+            expect(first.send).toHaveBeenCalledWith('drained');
+            expect(second.send).toHaveBeenCalledWith('drained');
+        });
+
+        it('gives a request after a rejected round trip a round trip of its own', async () => {
+            const server = createServer();
+            await server.start();
+
+            const client = createMockClient(1);
+            const messageHandler = captureHandler(client, 'message');
+            mockWss.triggerConnection(client);
+
+            const drainHandler = mock((): Promise<void> => Promise.reject(new Error('inspector round-trip timed out')));
+            server.setDrainHandler(drainHandler);
+
+            messageHandler(Buffer.from('drain-request'));
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+            drainHandler.mockImplementation(() => Promise.resolve());
+            messageHandler(Buffer.from('drain-request'));
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(drainHandler).toHaveBeenCalledTimes(2);
+            expect(client.send.mock.calls).toEqual([['drained']]);
         });
 
         it('resets drain handler and in-flight state on close, so a reused server does not auto-reply on the next request', async () => {

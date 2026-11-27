@@ -898,23 +898,23 @@ describe('BunTestRunner mutation kill tests (first half of the runner)', () => {
             }
         });
 
-        it('warns with the %s format and the full message when coverage is missing but coverageAnalysis is not perTest', async () => {
+        it('warns with the %s format and the full message when coverage is missing and coverageAnalysis is unknown', async () => {
             mockChild();
             mockCollectCoverage.mockResolvedValue(undefined);
             mockInspectorClient.getExecutionOrder.mockReturnValue([1]);
             mockInspectorClient.getTests.mockReturnValue([{ id: 1, name: 'test', fullName: 'test', status: 'pass', url: '/project/tests/test.ts' }]);
 
-            const result = await dryRunOnce({}, { coverageAnalysis: 'all' });
+            const result = await dryRunOnce({}, {});
 
             expect(result.status).toBe(DryRunStatus.Complete);
             expect(mockLogger.warn).toHaveBeenCalledWith('%s', expect.stringContaining('the dry run produced no mutant coverage data'));
             const [[, message]] = missingCoverageWarnings();
-            // Not perTest, so the run is not failed; no preload lines, so no diagnostics section.
+            // Neither perTest nor all, so the run is not failed; no preload lines, so no diagnostics section.
             expect(message).not.toContain('Failing the dry run');
             expect(message).not.toContain('Coverage preload diagnostics');
         });
 
-        it('says nothing about missing coverage when coverageAnalysis is off', async () => {
+        it('gives no missing-coverage warning when coverageAnalysis is off, which hands Stryker no coverage', async () => {
             mockChild();
             mockCollectCoverage.mockResolvedValue(undefined);
             mockInspectorClient.getExecutionOrder.mockReturnValue([1]);
@@ -982,7 +982,7 @@ describe('BunTestRunner mutation kill tests (first half of the runner)', () => {
             if(result.status === DryRunStatus.Error) {
                 expect(result.errorMessage).toContain(
                     'process.exit). Failing the dry run because coverageAnalysis is \'perTest\'; '
-                    + 'set coverageAnalysis to \'all\' or \'off\' to run without per-test coverage instead. '
+                    + 'set coverageAnalysis to \'off\' to run without coverage instead. '
                     + `Coverage preload diagnostics from the child's stderr:\n${preloadLine(1)}\n${preloadLine(2)}`
                 );
             }

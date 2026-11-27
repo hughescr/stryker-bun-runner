@@ -27,6 +27,7 @@ import {
     instrumentedCodeHasRun,
     setUpWitness,
     serializeCoverageData,
+    testKeysOnly,
     StaticGapTracker,
     writeCoverageToFile,
     guardAgainstOrphaning,
@@ -101,7 +102,7 @@ interface StrykerGlobal {
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
 const config = getPreloadConfig();
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Config from placeholder import
-const { syncPort, syncToken, coverageFile, activeMutant, hitLimit, hitLimitToken } = config;
+const { syncPort, syncToken, coverageFile, activeMutant, hitLimit, hitLimitToken, keysOnly } = config;
 // Hide the hit-limit token from the test files, so that their output cannot carry a
 // sentinel the runner accepts by accident. See formatHitLimitSentinel. This is no
 // defence against project code set on forging one (a project preload that runs
@@ -251,7 +252,8 @@ let currentFilePrefix = '';
 // tests unobserved; the message reaches the user in the dry run's error.
 // All of that is awaitRunnerReady's (preload-logic); keep this a bare call, with
 // no timer, sleep or race of its own (tests/unit/preload-logic.test.ts checks).
-// The socket is kept open for the drain handshake only when collecting coverage.
+// The socket is kept open for the drain handshake only when collecting coverage
+// (every dry run does: with coverageAnalysis 'off' it records the test keys only).
 // A discovery run has no runner to wait for (it is started without the sync server).
 if(syncPort && !discovering) {
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
@@ -390,8 +392,12 @@ const writeCoverageData = () => {
     }
 
     // Test names are resolved by coverage-mapper from the inspector data, not here.
+    // With coverageAnalysis 'off' (keysOnly) only the test keys are written: they tell the
+    // runner which test file ran each test; no hit is written, since Stryker gets no coverage.
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- Placeholder import replaced at runtime
-    const data: string = serializeCoverageData(strykerGlobal.mutantCoverage, lateHits, gapTracker);
+    const recorded = keysOnly ? testKeysOnly(strykerGlobal.mutantCoverage) : strykerGlobal.mutantCoverage;
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
+    const data: string = serializeCoverageData(recorded, keysOnly ? [] : lateHits, gapTracker);
     if(timings) {
         timings['at.coverageFormatted'] = nowEpoch();
         timings['bytes.coverage'] = data.length;
@@ -409,6 +415,73 @@ const writeCoverageData = () => {
         // frame on this line and the actual ENOENT/EACCES text several lines below it.
         console.error(`[Stryker Coverage] Failed to write coverage to ${coverageFile}: ${error instanceof Error ? error.message : String(error)}`);
     }
+};
+
+// ============================================================================
+// Inspector-stream drain handshake
+// ============================================================================
+// Block (bounded) on a drain acknowledgment from the runner BEFORE closing the
+// sync socket / allowing this process to exit. Without this, nothing
+// synchronizes "the runner has received and processed every inspector event"
+// with "this child process is allowed to exit" — a contended CPU (e.g. a
+// 2-core CI box) can leave the runner's InspectorClient with an unprocessed
+// backlog at the moment this process exits, silently truncating the inspector
+// stream that dry run's completeness gate depends on.
+//
+// This IS a single bounded `await`, and an `await` genuinely yields this
+// process's event loop for up to DRAIN_ACK_TIMEOUT_MS — it is not a no-op with
+// respect to timer/microtask starvation, and does not pretend to be. What makes
+// it safe is ordering, not avoidance: the final afterAll below writes the
+// coverage snapshot to disk before calling this, so anything that executes
+// during the wait cannot alter what was persisted. It must stay the LAST
+// coverage-adjacent step before ws.close() — no coverage-relevant work should
+// be added after it starts. Separately, it does NOT drain THIS process's own
+// microtask/timer queue on purpose (that risk is documented in the LIMITATION
+// comment in that afterAll); it only waits on a message sent FROM the parent
+// runner process.
+const drainAndClose = async (): Promise<void> => {
+    if(ws && ws.readyState === WebSocket.OPEN) {
+        try {
+            await new Promise<void>((resolve) => {
+                const wsForDrain = ws!;
+                const timeout = setTimeout(() => {
+                    console.warn('[Stryker] Timeout waiting for drain acknowledgment');
+                    resolve();
+                }, DRAIN_ACK_TIMEOUT_MS);
+
+                wsForDrain.onmessage = (event) => {
+                    if(event.data === 'drained') {
+                        clearTimeout(timeout);
+                        resolve();
+                    }
+                };
+
+                wsForDrain.onerror = () => {
+                    clearTimeout(timeout);
+                    resolve();
+                };
+
+                try {
+                    if(timings) {
+                        timings['at.drainRequested'] = nowEpoch();
+                    }
+                    wsForDrain.send('drain-request');
+                } catch {
+                    clearTimeout(timeout);
+                    resolve();
+                }
+            });
+        } catch (error) {
+            console.warn('[Stryker] Error during drain handshake:', error);
+        }
+    }
+    if(timings) {
+        timings['at.drained'] = nowEpoch();
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- from placeholder import
+        preloadFs.writeSync(2, formatPreloadTimings(timings));
+    }
+
+    ws?.close();
 };
 
 // ============================================================================
@@ -544,71 +617,7 @@ if(shouldCollectCoverage) {
         // stray timer does during that wait. In a discovery run this is the only output.
         writeDryRunRecord();
 
-        // ====================================================================
-        // Inspector-stream drain handshake
-        // ====================================================================
-        // Block (bounded) on a drain acknowledgment from the runner BEFORE
-        // closing this socket / allowing this process to exit. Without this,
-        // nothing synchronizes "the runner has received and processed every
-        // inspector event" with "this child process is allowed to exit" — a
-        // contended CPU (e.g. a 2-core CI box) can leave the runner's
-        // InspectorClient with an unprocessed backlog at the moment this
-        // process exits, silently truncating the inspector stream that dry
-        // run's completeness gate depends on.
-        //
-        // This IS a single bounded `await`, and an `await` genuinely yields
-        // this process's event loop for up to DRAIN_ACK_TIMEOUT_MS — it is not
-        // a no-op with respect to timer/microtask starvation, and does not
-        // pretend to be. What makes it safe here is ordering, not avoidance:
-        // writeCoverageData() above already ran and the coverage snapshot is
-        // already on disk by the time this wait starts, so anything that
-        // executes during the wait cannot alter what was persisted. This must
-        // stay the LAST coverage-adjacent step before ws.close() — no
-        // coverage-relevant work should be added after it starts. Separately,
-        // it does NOT drain THIS process's own microtask/timer queue on
-        // purpose (that risk is documented in the LIMITATION comment above); it
-        // only waits on a message sent FROM the parent runner process.
-        if(ws && ws.readyState === WebSocket.OPEN) {
-            try {
-                await new Promise<void>((resolve) => {
-                    const wsForDrain = ws!;
-                    const timeout = setTimeout(() => {
-                        console.warn('[Stryker] Timeout waiting for drain acknowledgment');
-                        resolve();
-                    }, DRAIN_ACK_TIMEOUT_MS);
-
-                    wsForDrain.onmessage = (event) => {
-                        if(event.data === 'drained') {
-                            clearTimeout(timeout);
-                            resolve();
-                        }
-                    };
-
-                    wsForDrain.onerror = () => {
-                        clearTimeout(timeout);
-                        resolve();
-                    };
-
-                    try {
-                        if(timings) {
-                            timings['at.drainRequested'] = nowEpoch();
-                        }
-                        wsForDrain.send('drain-request');
-                    } catch {
-                        clearTimeout(timeout);
-                        resolve();
-                    }
-                });
-            } catch (error) {
-                console.warn('[Stryker] Error during drain handshake:', error);
-            }
-        }
-        if(timings) {
-            timings['at.drained'] = nowEpoch();
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- from placeholder import
-            preloadFs.writeSync(2, formatPreloadTimings(timings));
-        }
-
-        ws?.close();
+        // Last: the drain handshake (see drainAndClose), once the snapshot is on disk.
+        await drainAndClose();
     });
 }

@@ -405,6 +405,20 @@ export function unpublishedCampaignMessage(file: string, cause: string, watched:
       + 'Make the run\'s temporary directory writable, or set bun.alwaysImport to \'all\' to import every mutated file first, as earlier versions did.';
 }
 
+/**
+ * M-stale (Error): a green dry run could not write its registry, and an earlier run's
+ * registry is still in place, which other workers would load for this campaign.
+ *
+ * @param file - The file that could not be written; shown with its control characters escaped
+ * @param cause - Why, as the error said; shown as {@link displayError} shows it
+ * @param registry - The registry left in place; shown with its control characters escaped
+ */
+export function staleRegistryMessage(file: string, cause: string, registry: string): string {
+    return `stryker-bun-runner: cannot write ${escapeControlCharacters(file)} (${displayError(cause)}), so ${escapeControlCharacters(registry)} still holds an earlier dry run's test names, `
+      + 'test file selection, durations and coverage by test file. The mutant runs of the other workers would use them for this run, so the dry run stops here. No mutant was scored. '
+      + `Make the run's temporary directory writable, or remove ${escapeControlCharacters(registry)}.`;
+}
+
 /** Seconds, to one decimal place. */
 function seconds(ms: number): string {
     return (ms / 1000).toFixed(1);

@@ -5,7 +5,7 @@
 
 import type { MutantCoverage } from '@stryker-mutator/api/core';
 import { describe, it, expect, mock } from 'bun:test';
-import { mapCoverageToInspectorIds, buildInspectorIdToProjectFile } from '../../src/coverage/coverage-mapper.js';
+import { mapCoverageToInspectorIds, buildInspectorIdToProjectFile, reachedOnly } from '../../src/coverage/coverage-mapper.js';
 import type { TestInfo } from '../../src/inspector/types.js';
 
 describe('mapCoverageToInspectorIds', () => {
@@ -2280,5 +2280,32 @@ describe('hit totals (what Stryker sizes each mutant\'s hitLimit from)', () => {
 
         expect(coverage!.static).toEqual({ '99': 10 });
         expect(rawCoverage).toEqual(snapshot);
+    });
+});
+
+describe('reachedOnly (what coverageAnalysis \'all\' hands Stryker)', () => {
+    it('sums each mutant\'s static and per-test hits into static, and leaves perTest empty', () => {
+        const coverage: MutantCoverage = { 'static': { '1': 2, '4': 1 }, perTest: { a: { '1': 3, '2': 1 }, b: { '2': 4, '3': 7 } } };
+
+        expect(reachedOnly(coverage)).toEqual({ 'static': { '1': 5, '2': 5, '3': 7, '4': 1 }, perTest: {} });
+    });
+
+    it('leaves out a mutant whose hits sum to 0, as Stryker counts only hits above 0', () => {
+        const coverage: MutantCoverage = { 'static': { '1': 0 }, perTest: { a: { '1': 0, '2': 0 }, b: { '3': 1 } } };
+
+        expect(reachedOnly(coverage)).toEqual({ 'static': { '3': 1 }, perTest: {} });
+    });
+
+    it('gives empty coverage for empty coverage', () => {
+        expect(reachedOnly({ 'static': {}, perTest: {} })).toEqual({ 'static': {}, perTest: {} });
+    });
+
+    it('does not modify the coverage it is given', () => {
+        const coverage: MutantCoverage = { 'static': { '1': 1 }, perTest: { a: { '1': 2 } } };
+        const snapshot = structuredClone(coverage);
+
+        reachedOnly(coverage);
+
+        expect(coverage).toEqual(snapshot);
     });
 });

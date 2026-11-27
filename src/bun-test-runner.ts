@@ -17,6 +17,7 @@ import {
     determineHitLimitReached,
     toMutantRunResult,
     type TestRunner,
+    type CompleteDryRunResult,
     type DryRunOptions,
     type DryRunResult,
     type MutantRunOptions,
@@ -64,6 +65,7 @@ import {
     scanMessage,
     scanUnusableMessage,
     shownPath,
+    staleRegistryMessage,
     unpublishedCampaignMessage,
     witnessMessage,
     type RunOrdinal
@@ -116,6 +118,7 @@ import {
     cleanupCoverageFile,
     resolveEagerModulesFromGlobs,
     mapCoverageToInspectorIds,
+    reachedOnly,
     type LateHitEntry
 } from './coverage/index.js';
 import { HIT_LIMIT_SENTINEL, readPreloadTimings } from './coverage/preload-logic.js';
@@ -479,16 +482,17 @@ const REGISTRY_FILE = 'registry.json';
 /** Union of the per-test result shapes the runner produces for Stryker. */
 type RunnerTestResult = SuccessTestResult | FailedTestResult | SkippedTestResult;
 
-/** What one dry run's launches of the tests share (see BunTestRunner.executeDryRun). */
-interface DryRunContext {
+/**
+ * What one dry run's launches of the tests share (see BunTestRunner.executeDryRun), K
+ * apart: a dry run with coverageAnalysis 'off' has only this, as it imports nothing first.
+ */
+interface LaunchContext {
     readonly options:          DryRunOptions | undefined
     readonly coverageAnalysis: CoverageAnalysis | undefined
     /** The working directory when the dry run started: the project (or sandbox) directory. */
     readonly cwd:              string
     /** E: every file matched by mutate. */
     readonly eager:            readonly string[]
-    /** K: the files of E that bun.alwaysImport keeps. */
-    readonly always:           readonly string[]
     /** The run's private directory, where the launches' records go. */
     readonly runDir:           string
     /** performance.now() when Stryker called dryRun. */
@@ -498,6 +502,12 @@ interface DryRunContext {
     extraMs:                   number
     /** How many runs of the tests this dry run has launched. */
     launches:                  number
+}
+
+/** A dry run's {@link LaunchContext} with K, for every coverageAnalysis but 'off'. */
+interface DryRunContext extends LaunchContext {
+    /** K: the files of E that bun.alwaysImport keeps. */
+    readonly always: readonly string[]
 }
 
 /** What persisting a Complete published run needs (see BunTestRunner.publishDryRun). */
@@ -1717,8 +1727,12 @@ export class BunTestRunner implements TestRunner {
         }
 
         // A worker Stryker starts to replace one whose mutant run the witness stopped must not
-        // take the campaign's mutants up again: see rejectIfCampaignStopped.
-        await this.rejectIfCampaignStopped(tempDir, this.cachedEagerModules);
+        // take the campaign's mutants up again: see rejectIfCampaignStopped. With coverageAnalysis
+        // 'off' no mutant run watches anything, so no witness of this campaign can have stopped
+        // it, and a marker found is an earlier campaign's.
+        if(this.coverageAnalysis !== 'off') {
+            await this.rejectIfCampaignStopped(tempDir, this.cachedEagerModules);
+        }
 
         // No dry-run plan yet: the dry run writes one beside the preload for each of its runs.
         this.preloadScriptPath = await generatePreloadScript({
@@ -1903,9 +1917,13 @@ export class BunTestRunner implements TestRunner {
             this.testFileDurations = parseTestFileDurations(parsed.testFileDurations);
             this.setTestFileCoverage(TestFileCoverage.fromJson(parsed.mutantTestFiles));
             // Both optional and additive, like the fields above; correctStrykerTimeout checks the correction where it is used.
-            this.timeoutCorrectionMs = parsed.timeoutCorrectionMs;
-            const campaign = parseCampaignState(parsed.campaign);
-            this.campaign = campaign === undefined ? undefined : { ...campaign, dir: path.dirname(registryPath), watched: new Set(campaign.watchList) };
+            // With coverageAnalysis 'off' neither is read: its dry run does no extra work to take off
+            // the timeouts and leaves no file to watch, so any found are an earlier campaign's.
+            if(this.coverageAnalysis !== 'off') {
+                this.timeoutCorrectionMs = parsed.timeoutCorrectionMs;
+                const campaign = parseCampaignState(parsed.campaign);
+                this.campaign = campaign === undefined ? undefined : { ...campaign, dir: path.dirname(registryPath), watched: new Set(campaign.watchList) };
+            }
             // Stryker disable next-line StringLiteral: diagnostic logging message
             this.logger.debug('Loaded dryRun registry from %s (%d entries)', registryPath, this.cachedTestNames.size);
         } catch (err) {
@@ -2145,8 +2163,8 @@ export class BunTestRunner implements TestRunner {
 
     /**
    * Run all tests (dry run). Stryker always passes `options`; its
-   * `coverageAnalysis` is read (to judge missing coverage, see
-   * checkCoverageData), falling back to the Stryker options' value, and its
+   * `coverageAnalysis` decides what coverage the dry run collects and returns
+   * (see executeDryRun), falling back to the Stryker options' value, and its
    * `timeout` (dryRunTimeoutMinutes) only to warn when another run of the tests
    * might not fit (M-budget). bun.timeout bounds each child.
    */
@@ -2174,6 +2192,11 @@ export class BunTestRunner implements TestRunner {
      *
      * Every published run is earlier versions' inspected run with its result held back
      * until the rules pass; nothing is persisted before that ({@link publishDryRun}).
+     *
+     * With coverageAnalysis 'off' none of that applies: Stryker gets no coverage, so one
+     * plain inspected run of the tests ({@link runWithoutCoverage}). 'all' takes the
+     * same steps as 'perTest' and hands Stryker only which mutants were reached
+     * ({@link reachedOnly}).
      */
     private async executeDryRun(options: DryRunOptions | undefined, profile: RunProfile | undefined): Promise<DryRunResult> {
         const startedAt = performance.now();
@@ -2186,13 +2209,11 @@ export class BunTestRunner implements TestRunner {
 
         const cwd = process.cwd();
         const eager = this.cachedEagerModules ?? [];
-        const always = this.selectAlwaysImported(eager, cwd);
-        const ctx: DryRunContext = {
+        const launchContext: LaunchContext = {
             options,
             coverageAnalysis,
             cwd,
             eager,
-            always,
             runDir:   this.tempDir ?? tmpdir(),
             startedAt,
             profile,
@@ -2204,6 +2225,12 @@ export class BunTestRunner implements TestRunner {
             // campaign may be there: once this campaign's dry run has started, it stops nothing.
             await removeQuietly(path.join(this.tempDir, ABORT_MARKER_FILE));
         }
+        if(coverageAnalysis === 'off') {
+            // Nothing is imported first, so bun.alwaysImport is not evaluated (see runWithoutCoverage).
+            return this.runWithoutCoverage(launchContext);
+        }
+        const always = this.selectAlwaysImported(eager, cwd);
+        const ctx: DryRunContext = { ...launchContext, always };
         const legacy = legacyReason(eager, always);
         if(legacy !== null) {
             this.logger.debug('Dry run: %s, so the runner imports all of them before the tests, with no import scan', legacy === 'empty' ? 'mutate matches no file' : 'bun.alwaysImport keeps every file mutate matches');
@@ -2219,6 +2246,40 @@ export class BunTestRunner implements TestRunner {
             return this.runStaticShape(ctx, decision, roots);
         }
         return this.runTwoRuns(ctx, { kind: 'scan' });
+    }
+
+    /**
+     * The dry run for coverageAnalysis 'off': Stryker then runs every test against every
+     * mutant and uses no coverage, so nothing the import list, the scan or the plain run
+     * would establish is used. One inspected run of the tests, with nothing imported first
+     * (bun.alwaysImport is not evaluated). The preload still records a key per test start,
+     * with no hit (coverageKeysOnly): that is how a test is credited to the test file that
+     * ran it, as with 'perTest', when bun's inspector reports the file of a shared helper
+     * that defined it; the completeness gate compares those keys too. Its campaign
+     * watches no file: with every test run for every mutant there is no coverage plan that
+     * a file the dry run missed could leave incomplete.
+     */
+    private async runWithoutCoverage(ctx: LaunchContext): Promise<DryRunResult> {
+        this.logger.debug('Dry run: coverageAnalysis is \'off\', so the runner imports nothing before the tests, records no mutant coverage and runs the tests once');
+        this.noteOptionsWithoutEffect();
+        this.beforeLaunch(ctx);
+        // L, empty: no file is imported first. It also reaches the completeness error, which names a
+        // stack frame's file as one the preload imported only when the file is on this list.
+        const imported: readonly string[] = [];
+        const pass = await this.runInspectedPass(ctx, imported, undefined);
+        // No plan and no record, so nothing to time either (elapsedMs only adds to the timeout correction's d).
+        return this.publishDryRun(ctx, { ...pass, list: imported, record: undefined, elapsedMs: 0 });
+    }
+
+    /** One info line naming bun.alwaysImport and bun.importDiscovery, when set: with coverageAnalysis 'off' neither has an effect. */
+    private noteOptionsWithoutEffect(): void {
+        const set = [
+            ...this.alwaysImport === undefined ? [] : ['bun.alwaysImport'],
+            ...this.importDiscovery === undefined ? [] : ['bun.importDiscovery'],
+        ];
+        if(set.length > 0) {
+            this.logger.info('%s %s no effect with coverageAnalysis \'off\': its dry run imports no mutated file before the tests', set.join(' and '), set.length === 1 ? 'has' : 'have');
+        }
     }
 
     /** K: the files of E that bun.alwaysImport keeps, with a warning for each pattern that keeps none. */
@@ -2347,7 +2408,7 @@ export class BunTestRunner implements TestRunner {
     }
 
     /** Before each run of the tests: count it, and warn (M-budget) before a second or third when the rest of Stryker's budget may not hold it. */
-    private beforeLaunch(ctx: DryRunContext): void {
+    private beforeLaunch(ctx: LaunchContext): void {
         const budgetMs = ctx.options?.timeout;
         const warning = ctx.launches === 0 ? undefined : budgetWarning(performance.now() - ctx.startedAt, budgetMs);
         if(warning !== undefined) {
@@ -2560,9 +2621,9 @@ export class BunTestRunner implements TestRunner {
             return this.lostError(ctx, outcome.ids, list, list.filter(file => !observed.has(file)).length, publishedOrdinal);
         }
         if(facts.watched && rawCoverage === undefined) {
-            // Rule 3.3 cannot be checked. Every coverageAnalysis mode gets the preload's coverage (as
-            // in earlier versions); 'perTest' without it is already an Error (checkCoverageData), and
-            // 'all' and 'off' must not publish a shortened list unchecked either.
+            // Rule 3.3 cannot be checked. 'perTest' without coverage is already an Error
+            // (checkCoverageData), and 'all' must not publish a shortened list unchecked either
+            // ('off' never gets here: see runWithoutCoverage).
             return this.refuseDryRun([MISSING_COVERAGE_FOR_RULE_3_3]);
         }
         const early = outcome.early.map(observation => observation.file);
@@ -2734,14 +2795,14 @@ export class BunTestRunner implements TestRunner {
     /**
      * Hand Stryker a published run's result: persist the registry (for a green run with the
      * timeout correction and the campaign: a new generation, the watch list W of the files E
-     * outside L and `seen`) and give the warnings of a completed run, then return it. Only
+     * outside L and `seen`, none with coverageAnalysis 'off') and give the warnings of a completed run, then return it. Only
      * a Complete result has anything to persist; any other is returned as it is. A run whose
      * watch list cannot be published with its registry is an Error instead.
      *
      * @param seen - Files of E outside L the run's sensors saw (and so loaded): not watched; none by default
      */
     // Stryker disable next-line ArrayDeclaration: equivalent — watchList only drops the files of E found in seen, and E holds absolute paths, never "Stryker was here"
-    private async publishDryRun(ctx: DryRunContext, launch: PublishedLaunch, seen: readonly string[] = []): Promise<DryRunResult> {
+    private async publishDryRun(ctx: LaunchContext, launch: PublishedLaunch, seen: readonly string[] = []): Promise<DryRunResult> {
         const { publication } = launch;
         if(publication === undefined) {
             return launch.result;
@@ -2750,8 +2811,10 @@ export class BunTestRunner implements TestRunner {
         const correction = timeoutCorrection(ctx.extraMs, performance.now() - ctx.startedAt, tests.map(test => test.timeSpentMs));
         ctx.profile?.at('coverageChecked');
         // A result with failing tests starts no campaign (Stryker stops on it): its registry is the one
-        // earlier versions wrote, with no correction, no generation and no watch list.
-        const campaign = isGreen(launch.result) ? { timeoutCorrectionMs: correction, watched: watchList(ctx.eager, launch.list, seen), eager: ctx.eager } : undefined;
+        // earlier versions wrote, with no correction, no generation and no watch list. With
+        // coverageAnalysis 'off' the campaign watches nothing (see runWithoutCoverage).
+        const watched = ctx.coverageAnalysis === 'off' ? [] : watchList(ctx.eager, launch.list, seen);
+        const campaign = isGreen(launch.result) ? { timeoutCorrectionMs: correction, watched, eager: ctx.eager } : undefined;
         const unpublished = await this.buildAndPersistTestRegistry(tests, testNameIndex, testFileCoverage, campaign);
         ctx.profile?.at('registryWritten');
         if(unpublished !== undefined) {
@@ -2768,7 +2831,7 @@ export class BunTestRunner implements TestRunner {
      * the inspector, the completeness gate and the mapper. It writes nothing that outlives
      * it: the result comes back with what persisting it needs (see {@link publishDryRun}).
      */
-    private async runInspectedPass(ctx: DryRunContext, list: readonly string[], planFile: string | undefined): Promise<PublishedPass> {
+    private async runInspectedPass(ctx: LaunchContext, list: readonly string[], planFile: string | undefined): Promise<PublishedPass> {
         // Create an AbortController so we can kill the child process if the inspector
         // connection fails before the test run completes.  Without this, a failed
         // inspector.connect() would leave the child process running until its own
@@ -2807,7 +2870,7 @@ export class BunTestRunner implements TestRunner {
      * @param launched - Where it puts the child's promise once the child is started
      */
     private async runInspectedChild(
-        ctx: DryRunContext,
+        ctx: LaunchContext,
         list: readonly string[],
         planFile: string | undefined,
         coverageFile: string | undefined,
@@ -2891,6 +2954,8 @@ export class BunTestRunner implements TestRunner {
                 preloadScript:         this.preloadScriptPath,
                 dryRunPlan:            planFile, // What the preload imports before the tests, and what it watches
                 coverageFile,
+                // 'off': the coverage file gets the test keys only, no hit (see runWithoutCoverage).
+                coverageKeysOnly:      coverageAnalysis === 'off',
                 inspect:               true,
                 sequentialMode:        true,  // Critical for correlation
                 syncPort, // Pass sync port to preload script via env var
@@ -3265,7 +3330,7 @@ export class BunTestRunner implements TestRunner {
         profile?:              RunProfile
     ): Promise<PublishedPass> {
         // 13. Collect and remap coverage data
-        const { coverage: mutantCoverage, inspectorIdToProjectFile, coverageKeys, testFileCoverage, rawCoverage, counterKeyToTestName } = await this.collectAndRemapCoverage(run.coverageFile, testHierarchy, executionOrder, profile);
+        const { coverage: mutantCoverage, inspectorIdToProjectFile, coverageKeys, testFileCoverage, rawCoverage, counterKeyToTestName } = await this.collectAndRemapCoverage(run.coverageFile, testHierarchy, executionOrder, run.coverageAnalysis, profile);
         profile?.at('coverageMapped');
 
         // 14. Build test results from inspector data: one result per test. A retried
@@ -3307,19 +3372,23 @@ export class BunTestRunner implements TestRunner {
             return { result: coverageResult };
         }
 
+        // 'off' had the preload record the test keys only: they named each test's file, and are not coverage.
+        const off = run.coverageAnalysis === 'off';
+        // No coverage is no mutantCoverage at all: Stryker reads its absence as "run every test".
+        const complete: CompleteDryRunResult = { status: DryRunStatus.Complete, tests };
+        if(mutantCoverage !== undefined && !off) {
+            // 'all' asks only whether each mutant was reached; Stryker then runs every test for each one reached.
+            complete.mutantCoverage = run.coverageAnalysis === 'all' ? reachedOnly(mutantCoverage) : mutantCoverage;
+        }
         return {
-            result: {
-                status: DryRunStatus.Complete,
-                tests,
-                mutantCoverage,
-            },
+            result:      complete,
             publication: {
                 tests,
                 testNameIndex,
-                testFileCoverage,
+                testFileCoverage: off ? undefined : testFileCoverage,
                 rawCoverage,
-                testNames:     counterKeyToTestName,
-                processResult: result,
+                testNames:        counterKeyToTestName,
+                processResult:    result,
                 parsed,
                 totalElapsedMs,
             },
@@ -3337,18 +3406,22 @@ export class BunTestRunner implements TestRunner {
    * means the preload never ran, could not write (it logs a `[Stryker Coverage]`
    * line on the child's stderr), or the child exited before that afterAll.
    *
-   * - coverageAnalysis 'perTest': the user asked for per-test coverage, and
+   * - coverageAnalysis 'perTest' or 'all': the user asked for coverage, and
    *   silently running the full suite per mutant can turn a run of minutes into
-   *   hours — fail the dry run (Error), naming the file and likely causes.
-   *   'all'/'off' remain available to run without it.
-   * - 'all' (or unknown): warn with the same explanation; the run is correct, only slower.
-   * - 'off': Stryker wants no coverage; say nothing.
+   *   hours (with 'all', Stryker would plan as for 'off') — fail the dry run
+   *   (Error), naming the file and likely causes. 'off' remains available to run
+   *   without it. A present but empty coverage is not missing.
+   * - unknown: warn with the same explanation; the run is correct, only slower.
+   * - 'off': the file holds only the test keys that say which test file ran each
+   *   test (see runWithoutCoverage); without it a test a shared helper defines is
+   *   credited to the helper's file, so warn, and go on.
    * A dry run with failed tests is left alone: Stryker stops on those anyway,
    * and its failed-test report is the more useful message.
    *
    * When coverage exists but covers no mutant at all, every mutant will be
    * NoCoverage (Stryker's executeNoCoverage) — warn, since that is a legitimate
-   * outcome only when the tests really never touch the mutated files.
+   * outcome only when the tests really never touch the mutated files ('off' records
+   * no hit, so it is not judged).
    *
    * `[Stryker Coverage]` diagnostics from the preload are otherwise dropped on a
    * green run (the child's stderr is only shown on failure), so they are
@@ -3362,8 +3435,7 @@ export class BunTestRunner implements TestRunner {
         coverageFile:     string | undefined
     ): DryRunResult | null {
         const preloadLines = extractPreloadCoverageDiagnostics(stderr);
-        const coverageMissing = coverage === undefined && coverageAnalysis !== 'off';
-        if(!coverageMissing || tests.some(t => t.status === TestStatus.Failed)) {
+        if(coverage !== undefined || tests.some(t => t.status === TestStatus.Failed)) {
             if(preloadLines.length > 0) {
                 this.logger.warn('The coverage preload reported problems on the dry-run child\'s stderr:\n%s', preloadLines.join('\n'));
             }
@@ -3376,23 +3448,33 @@ export class BunTestRunner implements TestRunner {
             }
             return null;
         }
+        return this.missingCoverageResult(coverageAnalysis, preloadLines, coverageFile);
+    }
 
+    /** {@link checkCoverageData} for a green dry run whose coverage file was missing, unreadable or empty. */
+    private missingCoverageResult(coverageAnalysis: CoverageAnalysis | undefined, preloadLines: readonly string[], coverageFile: string | undefined): DryRunResult | null {
+        const file = coverageFile ?? '(none configured)';
         const coverageDir = coverageFile === undefined ? tmpdir() : path.dirname(coverageFile);
-        const parts = [
-            `stryker-bun-runner: the dry run produced no mutant coverage data — the coverage file ${coverageFile ?? '(none configured)'} was missing, unreadable or empty. `
-            + 'Without it Stryker runs the full test suite for every mutant, which is far slower than running each mutant\'s covering tests. '
-            + 'Likely causes: the coverage preload never ran (check for a [test].preload in bunfig.toml or bun.bunArgs that replaces or bypasses it), '
-            + `${coverageDir} is not writable, or the bun test child exited before its final afterAll hook wrote the file (e.g. a test calls process.exit).`,
-        ];
-        if(coverageAnalysis === 'perTest') {
-            parts.push('Failing the dry run because coverageAnalysis is \'perTest\'; set coverageAnalysis to \'all\' or \'off\' to run without per-test coverage instead.');
+        const causes = 'Likely causes: the coverage preload never ran (check for a [test].preload in bunfig.toml or bun.bunArgs that replaces or bypasses it), '
+          + `${coverageDir} is not writable, or the bun test child exited before its final afterAll hook wrote the file (e.g. a test calls process.exit).`;
+        const diagnostics = preloadLines.length > 0 ? [`Coverage preload diagnostics from the child's stderr:\n${preloadLines.join('\n')}`] : [];
+        if(coverageAnalysis === 'off') {
+            const what = `stryker-bun-runner: the dry run's record of which test file ran each test, ${file}, was missing, unreadable or empty, `
+              + 'so each test is named after the file bun reports for it: a test that a shared helper file defines is credited to that file, not to the test file that ran it.';
+            this.logger.warn('%s', [what, causes, ...diagnostics].join(' '));
+            return null;
         }
-        if(preloadLines.length > 0) {
-            parts.push(`Coverage preload diagnostics from the child's stderr:\n${preloadLines.join('\n')}`);
-        }
-        const message = parts.join(' ');
+        const fails = coverageAnalysis === 'perTest' || coverageAnalysis === 'all';
+        const what = `stryker-bun-runner: the dry run produced no mutant coverage data — the coverage file ${file} was missing, unreadable or empty. `
+          + 'Without it Stryker runs the full test suite for every mutant, which is far slower than running each mutant\'s covering tests.';
+        const message = [
+            what,
+            causes,
+            ...fails ? [`Failing the dry run because coverageAnalysis is '${coverageAnalysis}'; set coverageAnalysis to 'off' to run without coverage instead.`] : [],
+            ...diagnostics,
+        ].join(' ');
 
-        if(coverageAnalysis === 'perTest') {
+        if(fails) {
             this.logger.error('%s', message);
             return { status: DryRunStatus.Error, errorMessage: message };
         }
@@ -3437,10 +3519,11 @@ export class BunTestRunner implements TestRunner {
    * earlier versions wrote.
    *
    * A registry that cannot be written is only warned about, as in earlier versions,
-   * unless the campaign has a watch list: its mutant runs would then not watch what the
-   * dry run left out, so the failure is returned, as the dry run's Error message.
+   * unless the campaign has a watch list (its mutant runs would then not watch what the
+   * dry run left out) or an earlier run's registry stays in place (other workers would
+   * load it for this campaign): the failure is then returned, as the dry run's Error message.
    *
-   * @returns Undefined, or the Error message when a campaign with a watch list could not be published
+   * @returns Undefined, or the Error message when a campaign could not be published (see registryWriteFailed)
    */
     private async buildAndPersistTestRegistry(
         tests: RunnerTestResult[],
@@ -3508,23 +3591,34 @@ export class BunTestRunner implements TestRunner {
             await this.writeRegistry(indexes, testFileCoverage, campaignInput);
             return undefined;
         } catch (error) {
-            return this.registryWriteFailed(error, campaignInput?.watched.length ?? 0);
+            return this.registryWriteFailed(error, campaignInput);
         }
     }
 
     /**
      * A registry write failed: the dry run's Error message (M-publish) when the campaign has a
-     * watch list, naming the file that could not be written; otherwise a warning, as in
-     * earlier versions (the worker that ran the dry run still has its in-memory copy; other
-     * workers fall back to raw names and log a warning), and undefined.
+     * watch list, naming the file that could not be written. For any other green run (a
+     * campaign) it is an Error too when an earlier run's registry is still in place: other
+     * workers would load its test names, test-file selection and the rest for this campaign.
+     * Otherwise a warning, as in earlier versions (the worker that ran the dry run still has
+     * its in-memory copy; other workers fall back to raw names and log a warning), and undefined.
      */
-    private registryWriteFailed(error: unknown, watched: number): string | undefined {
+    private async registryWriteFailed(failure: unknown, campaignInput: { readonly watched: readonly string[] } | undefined): Promise<string | undefined> {
+        const watched = campaignInput?.watched.length ?? 0;
         if(watched > 0) {
-            return error instanceof WriteFailure
-                ? unpublishedCampaignMessage(error.file, error.message, watched)
-                : unpublishedCampaignMessage('the run\'s temporary directory', errorText(error), watched);
+            return failure instanceof WriteFailure
+                ? unpublishedCampaignMessage(failure.file, failure.message, watched)
+                : unpublishedCampaignMessage('the run\'s temporary directory', errorText(failure), watched);
         }
-        this.warnRegistryWriteFailed(errorText(error));
+        if(campaignInput !== undefined && failure instanceof WriteFailure) {
+            // Every file the registry write makes is in the run directory, beside the registry.
+            const registryPath = path.join(path.dirname(failure.file), REGISTRY_FILE);
+            const earlier = await fsPromises.lstat(registryPath).catch(() => undefined);
+            if(earlier !== undefined) {
+                return staleRegistryMessage(failure.file, failure.message, registryPath);
+            }
+        }
+        this.warnRegistryWriteFailed(errorText(failure));
         return undefined;
     }
 
@@ -4685,14 +4779,16 @@ export class BunTestRunner implements TestRunner {
    *
    * Also collects any cross-test async coverage-bleed observations recorded
    * by the preload (see {@link emitCoverageBleedWarnings}) and warns about
-   * them. This method's sole call site is dryRun, so bleed detection is
-   * dry-run-only by construction — mutant runs never reach this code.
+   * them, except with coverageAnalysis 'all' and 'off', which hand Stryker no per-test
+   * attribution for a bleed to get wrong ('off' records no hit at all). This method's sole call site is dryRun,
+   * so bleed detection is dry-run-only by construction — mutant runs never reach this code.
    */
     private async collectAndRemapCoverage(
-        coverageFile:   string | undefined,
-        testHierarchy:  TestInfo[],
-        executionOrder: number[],
-        profile?:       RunProfile
+        coverageFile:     string | undefined,
+        testHierarchy:    TestInfo[],
+        executionOrder:   number[],
+        coverageAnalysis: CoverageAnalysis | undefined,
+        profile?:         RunProfile
     ): Promise<{
         coverage:                 MutantCoverage | undefined
         inspectorIdToProjectFile: Map<number, string>
@@ -4736,7 +4832,9 @@ export class BunTestRunner implements TestRunner {
         const { coverage, inspectorIdToProjectFile, counterKeyToTestName, rawKeyCount, orphanedKeyCount } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testMap, this.logger);
 
         // No length guard: with no lateHits, emitCoverageBleedWarnings logs nothing.
-        this.emitCoverageBleedWarnings(lateHits, counterKeyToTestName);
+        if(coverageAnalysis !== 'all' && coverageAnalysis !== 'off') {
+            this.emitCoverageBleedWarnings(lateHits, counterKeyToTestName);
+        }
 
         return {
             coverage,

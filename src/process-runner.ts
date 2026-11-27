@@ -4,7 +4,7 @@
  */
 
 import { type ChildProcess, type SpawnOptions, spawn } from 'node:child_process';
-import { DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, PRELOAD_TIMINGS_ENV, SYNC_TOKEN_ENV, WATCH_LIST_ENV } from './coverage/preload-logic.js';
+import { COVERAGE_KEYS_ONLY_ENV, DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, PRELOAD_TIMINGS_ENV, SYNC_TOKEN_ENV, WATCH_LIST_ENV } from './coverage/preload-logic.js';
 import type { RunProfile } from './run-profile.js';
 import { killProcessGroup } from './utils/process-group.js';
 import { getProcessRssBytes } from './utils/process-rss.js';
@@ -148,6 +148,13 @@ export interface BunTestRunOptions {
    * Path where coverage data should be written (set as __STRYKER_COVERAGE_FILE__ env var)
    */
     coverageFile?: string
+
+    /**
+   * Have the preload write only the test keys to `coverageFile`, no hit (sets
+   * COVERAGE_KEYS_ONLY_ENV to '1'): a dry run with coverageAnalysis 'off'. When
+   * not true the variable is removed, so a child never inherits another run's.
+   */
+    coverageKeysOnly?: boolean
 
     /**
    * The dry-run plan file the coverage preload follows (set as DRY_RUN_PLAN_ENV):
@@ -541,6 +548,7 @@ function buildChildEnv(options: BunTestRunOptions, spawnDepth: number): Record<s
         __STRYKER_HIT_LIMIT__:       options.hitLimit === undefined ? undefined : String(options.hitLimit),
         __STRYKER_HIT_LIMIT_TOKEN__: options.hitLimitToken,
         __STRYKER_COVERAGE_FILE__:   options.coverageFile === '' ? undefined : options.coverageFile,
+        [COVERAGE_KEYS_ONLY_ENV]:    options.coverageKeysOnly === true ? '1' : undefined,
         __STRYKER_SYNC_PORT__:       options.syncPort ? String(options.syncPort) : undefined,
         [SYNC_TOKEN_ENV]:            options.syncToken,
         [DRY_RUN_PLAN_ENV]:          options.dryRunPlan,
