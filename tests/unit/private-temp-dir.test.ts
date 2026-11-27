@@ -29,6 +29,7 @@ import {
     MAX_RUN_DIRS_EXAMINED,
     pidSpace,
     processExists,
+    readLinuxPidSpaceIds,
     removeFinishedRunTempDirs,
     removeRunTempDirsOnExit,
     resolveRunTempDir,
@@ -629,6 +630,36 @@ describe('private-temp-dir', () => {
                 throw new Error('must not be read');
             };
             expect(computePidSpace('darwin', read)).toEqual({ tag: tag(''), known: true });
+        });
+
+        // The /proc reads with the file system injected: runs on every platform, so the paths,
+        // the trim and the combination are checked where /proc does not exist as well.
+        it('reads the boot id (trimmed) from /proc/sys/kernel/random/boot_id and the pid namespace link from /proc/self/ns/pid', () => {
+            const reads: [string, string][] = [];
+            const ids = readLinuxPidSpaceIds(
+                (file, encoding) => {
+                    reads.push([file, encoding]);
+                    return '0a1b2c3d-0000-4000-8000-123456789abc\n';
+                },
+                (link) => {
+                    reads.push([link, 'link']);
+                    return 'pid:[4026531836]';
+                }
+            );
+
+            expect(reads).toEqual([
+                ['/proc/sys/kernel/random/boot_id', 'utf8'],
+                ['/proc/self/ns/pid', 'link'],
+            ]);
+            expect(ids).toBe('0a1b2c3d-0000-4000-8000-123456789abc:pid:[4026531836]');
+        });
+
+        it('lets a failed /proc read through, as the reason a Linux pid space is unknown', () => {
+            const failing = (): string => {
+                throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+            };
+            expect(() => readLinuxPidSpaceIds(failing, () => 'pid:[1]')).toThrow('ENOENT');
+            expect(() => readLinuxPidSpaceIds(() => 'boot\n', failing)).toThrow('ENOENT');
         });
 
         // Not memoized like pidSpace(), so this test itself runs the /proc reads.
