@@ -23,11 +23,32 @@ describe('SyncServer on a real socket', () => {
         await server.start();
         try {
             const client = new WebSocket(`ws://127.0.0.1:${server.port}/sync/${'0'.repeat(32)}`);
+            let opened = false;
+            client.on('open', () => {
+                opened = true;
+            });
             const [, response] = await once(client, 'unexpected-response') as [unknown, { statusCode: number }];
 
             expect(response.statusCode).toBe(401);
+            expect(opened).toBe(false);
             expect(server.clientCount).toBe(0);
+
+            // Dropping a client whose handshake is still pending: the `ws` package
+            // reports that as an 'error' ("closed before the connection was
+            // established") followed by 'close', while Bun's built-in `ws` just
+            // closes. Which implementation `ws` resolves to depends on the Bun
+            // version, so absorb that one cleanup error rather than let it escape
+            // as an unhandled 'error' event. Everything asserted above was
+            // established before this point.
+            client.on('error', () => undefined);
+            const closed = new Promise<void>((resolve) => {
+                client.on('close', () => {
+                    resolve();
+                });
+            });
             client.terminate();
+            await closed;
+            expect(opened).toBe(false);
         } finally {
             await server.close();
         }
