@@ -2,6 +2,8 @@
  * Utilities for building Bun --test-name-pattern regex strings from Stryker test IDs.
  */
 
+import { CODE_EXTENSION_PATTERN } from './code-files.js';
+
 /**
  * Upper bound in UTF-8 BYTES for the generated --test-name-pattern string.
  *
@@ -26,8 +28,9 @@ export const MAX_TEST_NAME_PATTERN_LENGTH = 100_000;
 /**
  * Test-file name suffix grammar — exactly the files `bun test` itself picks up
  * (measured on bun 1.4.2): a `.` or `_` separator, `test` or `spec`, a dot and
- * one of ts/tsx/js/jsx/mts/mjs/cts/cjs. Bun matches case-insensitively, so
- * every regex built from this pattern must use the `i` flag.
+ * a code extension (ts/tsx/js/jsx/mts/mjs/cts/cjs, {@link CODE_EXTENSION_PATTERN}).
+ * Bun matches case-insensitively, so every regex built from this pattern must use
+ * the `i` flag.
  *
  * Single source of truth shared by file discovery
  * (src/utils/test-file-discovery.ts), the console parser's file-header regex
@@ -36,7 +39,7 @@ export const MAX_TEST_NAME_PATTERN_LENGTH = 100_000;
  * they can never drift apart: a file bun runs is always a file the runner
  * discovers, attributes console output to, and strips from test ids.
  */
-export const TEST_FILE_SUFFIX_PATTERN = String.raw`[._](?:test|spec)\.(?:[jt]sx?|[mc][jt]s)`;
+export const TEST_FILE_SUFFIX_PATTERN = String.raw`[._](?:test|spec)\.${CODE_EXTENSION_PATTERN}`;
 
 /** Anchored, case-insensitive matcher for a file name or path ending in a test-file suffix. */
 export const TEST_FILE_SUFFIX_RE = new RegExp(`${TEST_FILE_SUFFIX_PATTERN}$`, 'i');

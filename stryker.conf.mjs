@@ -53,8 +53,10 @@ const config = {
     // Stryker and would read the active mutant from the environment it inherits, so its mutants
     // could only be NoCoverage, or Killed through a process Stryker never saw. It is covered by
     // tests/unit/import-scan.test.ts in-process and tests/00-integration/import-scan-integration.test.ts
-    // through real helper processes. Declaration files (src/types) hold no code to mutate.
-    mutate:           ['src/**/*.ts', '!src/templates/**/*.ts', '!src/coverage/preload-logic.ts', '!src/coverage/load-sensors.ts', '!src/coverage/import-scan.ts', '!src/**/*.d.ts'],
+    // through real helper processes. src/utils/code-files.ts (which file extensions are code) is
+    // excluded for the same reason: import-scan.ts imports it, so it runs live in that process too.
+    // It is covered by tests/unit/code-files.test.ts. Declaration files (src/types) hold no code to mutate.
+    mutate:           ['src/**/*.ts', '!src/templates/**/*.ts', '!src/coverage/preload-logic.ts', '!src/coverage/load-sensors.ts', '!src/coverage/import-scan.ts', '!src/utils/code-files.ts', '!src/**/*.d.ts'],
     // Only copy into the sandbox what the tests and checker need: sources, tests, their configs, and
     // package.json (tests/unit/bun-version.test.ts reads it to check MIN_BUN_VERSION against engines.bun).
     ignorePatterns:   ['**', '!src/**/*.ts', '!tests/**/*.ts', '!scripts/**/*.ts', '!bunfig.toml', '!tsconfig.json', '!*.mjs', '!package.json'],

@@ -15,6 +15,7 @@ import {
     dryRunPlanFileFor,
     resolveEagerModulesFromGlobs,
     resolvePreloadTemplate,
+    withoutSelectedTestFiles,
     writeDryRunPlan,
     writeWatchList
 } from '../../src/coverage/preload-generator.js';
@@ -598,6 +599,27 @@ describe('resolveEagerModulesFromGlobs', () => {
         expect(result).toEqual([path.resolve(absA)]);
     });
 
+    it('keeps every code extension Stryker mutates, .jsx, .mts and .cts included, from Stryker\'s default mutate', async () => {
+        // c.D.ts: an upper-case D is part of the stem, so it is a code file, not a declaration file.
+        const kept = ['a.cjs', 'a.js', 'a.jsx', 'a.mjs', 'a.mts', 'a.ts', 'a.tsx', 'b.cts', 'c.D.ts'];
+        for(const name of kept) {
+            // eslint-disable-next-line no-await-in-loop -- a handful of empty files
+            await mkfile(`src/${name}`);
+        }
+        // Not code files, declaration files of the new extensions, and test files of the new extensions:
+        // b.TEST.mts has a code extension and a test suffix in upper case, which the case-insensitive guard leaves out
+        // (a stem of its own, as on a case-insensitive file system a.TEST.mts would be a.test.mts).
+        for(const name of ['a.json', 'a.vue', 'a.d.mts', 'a.d.cts', 'a.test.mts', 'a.spec.jsx', 'a_test.cts', 'b.TEST.mts']) {
+            // eslint-disable-next-line no-await-in-loop -- as above
+            await mkfile(`src/${name}`);
+        }
+
+        // Stryker's default mutate (the schema's default in @stryker-mutator/core), less its test exclusions.
+        const result = await resolveEagerModulesFromGlobs(['src/**/*.+(cjs|mjs|js|ts|mts|cts|jsx|tsx|html|vue|svelte|json)'], fixtureDir);
+
+        expect(result).toEqual(kept.map(name => path.join(fixtureDir, 'src', name)));
+    });
+
     it('never eager-imports test modules matched beside source modules', async () => {
         const source = await mkfile('src/calculator.ts');
         await mkfile('src/calculator.test.ts');
@@ -674,6 +696,69 @@ describe('resolveEagerModulesFromGlobs', () => {
 
         // tinyglobby deduplicates, so absA should appear only once
         expect(result).toEqual([path.resolve(absA)]);
+    });
+});
+
+describe('withoutSelectedTestFiles', () => {
+    let root: string;
+
+    beforeEach(async () => {
+        root = await realpath(await mkdtemp(path.join(tmpdir(), 'stryker-selected-tests-')));
+    });
+
+    afterEach(async () => {
+        resetFsMocks();
+        await rm(root, { recursive: true, force: true });
+    });
+
+    it('takes out the files of E that are selected test files, whatever their extension, keeping E\'s order and strings', async () => {
+        const eager = ['/p/src/a.ts', '/p/src/checks.mts', '/p/src/b.ts', '/p/src/check.ts', '/p/src/c.cjs'];
+        const resolve = async (file: string): Promise<string> => file;
+
+        const split = await withoutSelectedTestFiles(eager, ['/p/src/check.ts', '/p/tests/x.test.ts', '/p/src/checks.mts'], resolve);
+
+        expect(split).toEqual({ kept: ['/p/src/a.ts', '/p/src/b.ts', '/p/src/c.cjs'], removed: ['/p/src/checks.mts', '/p/src/check.ts'] });
+    });
+
+    it('with no selected test file, keeps all of E and resolves nothing', async () => {
+        const eager = ['/p/src/a.ts', '/p/src/b.ts'];
+        const resolved: string[] = [];
+        const resolve = async (file: string): Promise<string> => {
+            resolved.push(file);
+            return file;
+        };
+
+        const split = await withoutSelectedTestFiles(eager, [], resolve);
+
+        expect(split).toEqual({ kept: eager, removed: [] });
+        expect(split.kept).not.toBe(eager);
+        expect(resolved).toEqual([]);
+    });
+
+    it('compares realpaths too: an E string that is a link to a selected test file, and a selected spelling that is a link to a file of E', async () => {
+        const eager = ['/p/src/link.ts', '/p/src/real.ts', '/p/src/other.ts', '/p/src/a.ts'];
+        const links: Record<string, string> = { '/p/src/link.ts': '/p/tests/checks.ts', '/p/alias/real.ts': '/p/src/real.ts' };
+        const resolve = async (file: string): Promise<string> => links[file] ?? file;
+
+        const split = await withoutSelectedTestFiles(eager, ['/p/tests/checks.ts', '/p/alias/real.ts'], resolve);
+
+        expect(split).toEqual({ kept: ['/p/src/other.ts', '/p/src/a.ts'], removed: ['/p/src/link.ts', '/p/src/real.ts'] });
+    });
+
+    it('resolves with the real filesystem by default, and keeps a path that cannot be resolved as its own', async () => {
+        const test = path.join(root, 'checks.mts');
+        await fsWriteFile(test, '');
+        const link = path.join(root, 'link.mts');
+        await symlink(test, link);
+        const source = path.join(root, 'a.mts');
+        await fsWriteFile(source, '');
+        const missing = path.join(root, 'missing.mts');
+        const gone = path.join(root, 'gone.mts');
+
+        // E holds the link and two missing files; the selection names the target and one of the missing files.
+        const split = await withoutSelectedTestFiles([source, link, missing, gone], [test, missing]);
+
+        expect(split).toEqual({ kept: [source, gone], removed: [link, missing] });
     });
 });
 

@@ -350,6 +350,97 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
         });
     });
 
+    describe('a file matched by mutate that the dry run runs as a test', () => {
+        const TAKEN_OUT = 'Dry run: %d file(s) matched by mutate are test files the dry run runs, so they are never imported before the tests: %s';
+        /** The two test files the scripted inspected runs report, absolute. */
+        const RUN = [path.join(CWD, ALPHA), path.join(CWD, BETA)];
+        const alwaysWarnings = (): unknown[][] => (logger.warn as ReturnType<typeof mock>).mock.calls.filter(call => String(call[0]).startsWith('bun.alwaysImport'));
+
+        it('bun.testFiles: is taken out of E before the scan, the list, the messages, the watch list; the fingerprint still covers every matched file', async () => {
+            const fingerprintSpy = spyOn(dryRunFiles, 'campaignFingerprint').mockResolvedValue('f'.repeat(64));
+            expandSpy.mockResolvedValue({ files: [B, ...RUN] });
+            scanReturns(scanResult('static', [A]));
+            launches.push({ kind: 'inspected' });
+
+            const result = await dryRun(await runner({ inPlace: true, bun: { testFiles: ['fx/b.ts', ALPHA, BETA] } }));
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(expandSpy).toHaveBeenCalledTimes(1);
+            expect(expandSpy).toHaveBeenCalledWith(['fx/b.ts', ALPHA, BETA], CWD, logger);
+            expect(logger.debug).toHaveBeenCalledWith(TAKEN_OUT, 1, 'fx/b.ts');
+            const [input] = scanSpy.mock.calls[0] as [ImportScanInput];
+            expect(input).toMatchObject({ eager: [A, C], roots: [B, ...RUN] });
+            expect(plans).toEqual([{ mode: 'publish', eager: [A], candidates: [C], recordFile: expect.any(String), nonce: NONCE }]);
+            expect(logged('info')).toContain(`Dry run: of the 2 files matched by mutate, the runner imports 1 before the tests: 1 that the test files or preloads import statically. It does not import the other 1 itself: fx/c.ts. ${SEEN}`);
+            expect(registry()!.campaign).toMatchObject({ watchList: [C], fingerprint: 'f'.repeat(64) });
+            expect(fingerprintSpy).toHaveBeenCalledWith(E);
+        });
+
+        it('Stryker\'s testFiles: the files it selects are taken out the same way', async () => {
+            expandSpy.mockResolvedValue({ files: [B, C, ...RUN] });
+            scanReturns(scanResult('full', [A]));
+            launches.push({ kind: 'inspected' });
+            const created = await runner();
+
+            const result = await created.dryRun({ coverageAnalysis: 'perTest', timeout: 300_000, testFiles: [B, C, ...RUN] } as Parameters<BunTestRunner['dryRun']>[0]);
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(expandSpy).toHaveBeenCalledWith([B, C, ...RUN], CWD, logger);
+            expect(logger.debug).toHaveBeenCalledWith(TAKEN_OUT, 2, 'fx/b.ts, fx/c.ts');
+            expect(plans).toEqual([{ mode: 'publish', eager: [A], candidates: null, recordFile: expect.any(String), nonce: NONCE }]);
+        });
+
+        it('an entry that cannot be expanded: the entries themselves are taken out, and the scan is not started', async () => {
+            expandSpy.mockResolvedValue({ problem: 'the test file entry missing is neither an existing file nor an existing directory' });
+            launches.push({ kind: 'discovery', record: { observed: [seen(A, 'later')] } }, { kind: 'inspected' });
+
+            const result = await dryRun(await runner({ bun: { testFiles: ['fx/b.ts', 'missing', ALPHA, BETA] } }));
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(scanSpy).not.toHaveBeenCalled();
+            expect(logger.debug).toHaveBeenCalledWith(TAKEN_OUT, 1, 'fx/b.ts');
+            expect(plans.map(plan => [plan.mode, plan.eager, plan.candidates])).toEqual([['discover', [], [A, C]], ['publish', [A], [C]]]);
+        });
+
+        it('says nothing when no file of E is a selected test file, nor when bun finds the test files itself', async () => {
+            launches.push({ kind: 'inspected' });
+            await dryRun(await runner());
+            discoverSpy.mockResolvedValue(undefined);
+            launches.push({ kind: 'discovery' }, { kind: 'inspected' });
+            await dryRun(await runner());
+
+            expect((logger.debug as ReturnType<typeof mock>).mock.calls.filter(call => call[0] === TAKEN_OUT)).toEqual([]);
+            expect(plans.filter(plan => plan.mode === 'discover').map(plan => plan.candidates)).toEqual([E]);
+        });
+
+        it('bun.alwaysImport naming one: it is still not imported, and the pattern is warned about as naming only test files', async () => {
+            expandSpy.mockResolvedValue({ files: [B, ...RUN] });
+            scanReturns(scanResult('static', [A]));
+            launches.push({ kind: 'inspected' });
+
+            await dryRun(await runner({ bun: { testFiles: ['fx/b.ts', ALPHA, BETA], alwaysImport: ['fx/b.ts', 'nothing/**', 'fx/a.ts'] } }));
+
+            expect(alwaysWarnings()).toEqual([
+                ['bun.alwaysImport pattern %s matches only test files the dry run runs (%s), and a test file is never imported before the tests', '"fx/b.ts"', 'fx/b.ts'],
+                ['bun.alwaysImport pattern %s matches none of the %d files matched by mutate', '"nothing/**"', 2],
+            ]);
+            expect((scanSpy.mock.calls[0] as [ImportScanInput])[0].always).toEqual([A]);
+            expect(plans[0].eager).toEqual([A]);
+        });
+
+        it('bun.alwaysImport \'all\': every file of E but the test file, in the legacy run', async () => {
+            expandSpy.mockResolvedValue({ files: [B, ...RUN] });
+            launches.push({ kind: 'inspected' });
+
+            await dryRun(await runner({ bun: { testFiles: ['fx/b.ts', ALPHA, BETA], alwaysImport: 'all' } }));
+
+            expect(scanSpy).not.toHaveBeenCalled();
+            expect(logger.debug).toHaveBeenCalledWith('Dry run: %s, so the runner imports all of them before the tests, with no import scan', 'bun.alwaysImport keeps every file mutate matches');
+            expect(plans).toEqual([{ mode: 'publish', eager: [A, C], candidates: null, recordFile: expect.any(String), nonce: NONCE }]);
+            expect(alwaysWarnings()).toEqual([]);
+        });
+    });
+
     describe('the import scan', () => {
         it('scans E with the real roots: the test files bun runs, the bunfig preloads and the --preload of bun.bunArgs', async () => {
             preloadsSpy.mockResolvedValue({ preloads: [path.join(CWD, 'setup.ts'), path.join(CWD, ALPHA)], problem: undefined });

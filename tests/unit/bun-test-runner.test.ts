@@ -4696,10 +4696,13 @@ tests/example.test.ts:
 
                 // Let the dryRun() microtasks run up to the point where runBunTests
                 // has been called and the inspector connection has been established,
-                // but the child process promise itself is still pending.
-                await Promise.resolve();
-                await Promise.resolve();
-                await Promise.resolve();
+                // but the child process promise itself is still pending. Counted in
+                // microtasks, not timers (bounded, so a run that never spawns fails below).
+                const spawned = (): boolean => capturedSignal !== undefined;
+                for(let tick = 0; tick < 1000 && !spawned(); tick++) {
+                    // eslint-disable-next-line no-await-in-loop -- one microtask at a time, until the spawn
+                    await Promise.resolve();
+                }
 
                 expect(capturedSignal?.aborted).toBe(false);
 

@@ -3,8 +3,8 @@
  * test` children, the real import scan helper and Stryker's real
  * instrumentation, on small fixture projects, one for each path of the
  * procedure (the legacy shortcut, `full`, `static`, `static` with a file loaded
- * outside the list, `dynamic`) and each refusal (M-G3b, M-lost), and the
- * mutant-run witness stopping a campaign: a rejected mutant run, a rejecting
+ * outside the list, `dynamic`) and each refusal (M-G3b, M-lost), mutated
+ * `.jsx`, `.mts` and `.cts` files, and the mutant-run witness stopping a campaign: a rejected mutant run, a rejecting
  * init(), and the next campaign starting.
  *
  * Each fixture is a project of its own, and the dry run runs in it as in a
@@ -15,12 +15,12 @@
 
 import * as fsPromises from 'node:fs/promises';
 import path from 'node:path';
-import { DryRunStatus } from '@stryker-mutator/api/test-runner';
+import { DryRunStatus, type DryRunResult } from '@stryker-mutator/api/test-runner';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import type { BunTestRunner } from '../../src/bun-test-runner.js';
 import { resolveRunTempDir } from '../../src/utils/private-temp-dir.js';
-import { coveredIds, DRY_RUN_OPTIONS, dryRunDiagnosis, dryRunOnce, idsIn, newRunner, recordingLogger, runsOf, useDryRunProjects, type Fixture } from '../helpers/dry-run-project.js';
-import { mutantIds } from '../helpers/instrumenter.js';
+import { coveredIds, DRY_RUN_OPTIONS, dryRunDiagnosis, dryRunOnce, idsIn, newRunner, recordingLogger, runsOf, scanAnswerOf, useDryRunProjects, type Fixture } from '../helpers/dry-run-project.js';
+import { mutantIds, type Instrumented } from '../helpers/instrumenter.js';
 
 const { enter } = useDryRunProjects('import-plan-integration-', { beforeAll, afterEach, afterAll });
 
@@ -294,6 +294,111 @@ describe('the dry run\'s import plan (real bun children)', () => {
         const left = await fsPromises.readdir(await resolveRunTempDir());
         expect(left.filter(name => /^(?:coverage|dry-run-record|dry-run-plan)-/.test(name))).toEqual([]);
     }, 90_000);
+});
+
+describe('.jsx, .mts and .cts mutated files (real bun children)', () => {
+    /** Stryker's default mutate, less its test-file exclusions (the runner leaves test files out itself). */
+    const STRYKER_DEFAULT_MUTATE = ['src/**/*.+(cjs|mjs|js|ts|mts|cts|jsx|tsx|html|vue|svelte)'];
+    /** A source's first line: count its initialisations in globalThis.inits, under `name` (bun does not type-check, so no cast). */
+    const counted = (name: string): string => `globalThis.inits = { ...globalThis.inits, '${name}': (globalThis.inits?.['${name}'] ?? 0) + 1 };\n`;
+    /**
+     * Each source has a mutant that runs when the file loads, and counts its initialisations;
+     * unused.mts is loaded by no test.
+     */
+    const EXTENSIONS: Fixture = {
+        sources: {
+            'src/view.jsx':   `${counted('view.jsx')}export const label = 'v' + 'w';\nexport const View = () => <b>{label}</b>;\n`,
+            'src/fmt.mts':    `${counted('fmt.mts')}export const prefix: string = 'p' + 'q';\nexport const fmt = (x: number): string => prefix + x;\n`,
+            'src/calc.cts':   `${counted('calc.cts')}const base: number = 1 + 1;\nmodule.exports = { base };\n`,
+            'src/unused.mts': 'export const unused: number = 3 + 4;\n',
+        },
+        files: {
+            // A react stand-in, for the JSX runtime import bun adds to view.jsx.
+            'node_modules/react/package.json':       '{ "name": "react", "exports": { "./jsx-runtime": "./jsx-runtime.js", "./jsx-dev-runtime": "./jsx-dev-runtime.js" } }\n',
+            'node_modules/react/jsx-runtime.js':     'exports.jsx = (type, props) => ({ type, props });\n',
+            'node_modules/react/jsx-dev-runtime.js': 'exports.jsxDEV = (type, props) => ({ type, props });\n',
+            // .mts is imported (an ES module), .cts required (CommonJS), both inside the test, so that
+            // only the preload can have run them before it: each was initialised once already, and the
+            // test's own loads take the same module rather than running it again.
+            'tests/x.test.ts':                       lines(
+                'import { View } from \'../src/view.jsx\';',
+                'const loaded = () => [\'view.jsx\', \'fmt.mts\', \'calc.cts\'].map(name => globalThis.inits?.[name] ?? 0);',
+                'test(\'all three\', async () => {',
+                '    expect(loaded()).toEqual([1, 1, 1]);',
+                '    const { fmt } = await import(\'../src/fmt.mts\');',
+                '    const { base } = require(\'../src/calc.cts\');',
+                '    expect(loaded()).toEqual([1, 1, 1]);',
+                '    expect(View().props.children).toBe(\'vw\');',
+                '    expect(fmt(base)).toBe(\'pq2\');',
+                '});'
+            ),
+        },
+    };
+    const LOADED = ['src/calc.cts', 'src/fmt.mts', 'src/view.jsx'];
+
+    /** Whether each file has a mutant that the dry run covered statically (before any test). */
+    const staticByFile = (result: DryRunResult, instrumented: Instrumented, dir: string, files: readonly string[]): Record<string, boolean> => Object.fromEntries(files.map(file => [
+        file,
+        idsIn(instrumented, dir, file).some(id => result.status === DryRunStatus.Complete && (result.mutantCoverage?.static[id] ?? 0) > 0),
+    ]));
+
+    it('imports the .jsx, .mts and .cts files the tests load before the tests, statically covered, and names the .mts file no test loads', async () => {
+        const { dir, instrumented } = await enter('extensions', EXTENSIONS);
+
+        const { result, logged } = await dryRunOnce({ mutate: STRYKER_DEFAULT_MUTATE });
+
+        expect(result.status, await dryRunDiagnosis(result, logged)).toBe(DryRunStatus.Complete);
+        expect(logged.debug).toContain('Resolved 4 eager modules from mutate globs');
+        expect(scanAnswerOf(logged)).toBe('static');
+        expect(runsOf(logged)).toEqual({ plain: 0, inspected: 1 });
+        expect(logged.info).toContain(
+            'Dry run: of the 4 files matched by mutate, the runner imports 3 before the tests: 1 that the test files or preloads import statically and 2 that they reach only through a literal import() or require(). '
+            + 'It does not import the other 1 itself: src/unused.mts. If the tests do load one of those in a way the runner cannot see (through a package, a worker or a child process), add it to bun.alwaysImport.'
+        );
+        expect(logged.warn).toEqual([]);
+        expect(staticByFile(result, instrumented, dir, [...LOADED, 'src/unused.mts'])).toEqual({ 'src/calc.cts': true, 'src/fmt.mts': true, 'src/view.jsx': true, 'src/unused.mts': false });
+        expect(idsIn(instrumented, dir, 'src/unused.mts').filter(id => coveredIds(result).has(id))).toEqual([]);
+    }, 60_000);
+
+    it('bun.alwaysImport names a .mts file: it matches, with no warning, and the file is imported before the tests', async () => {
+        const { dir, instrumented } = await enter('extensions-always', EXTENSIONS);
+
+        const { result, logged } = await dryRunOnce({ mutate: STRYKER_DEFAULT_MUTATE, bun: { alwaysImport: ['src/unused.mts'] } });
+
+        expect(result.status, await dryRunDiagnosis(result, logged)).toBe(DryRunStatus.Complete);
+        expect(logged.warn.filter(line => line.includes('matches none'))).toEqual([]);
+        expect(scanAnswerOf(logged)).toBe('full');
+        expect(logged.info.filter(line => line.startsWith('Dry run:'))).toEqual([]);
+        expect(staticByFile(result, instrumented, dir, [...LOADED, 'src/unused.mts'])).toEqual({ 'src/calc.cts': true, 'src/fmt.mts': true, 'src/view.jsx': true, 'src/unused.mts': true });
+    }, 60_000);
+});
+
+describe('a file selected as a test without a test suffix (real bun children)', () => {
+    /** A test file named like a source, in the mutate scope, that imports a source the dry run must import first. */
+    const selectedTest = (ext: 'mts' | 'ts'): Fixture => ({
+        sources: {
+            [`src/checks.${ext}`]: lines(`import { lib } from './lib.${ext}';`, 'test(\'explicit\', () => expect(lib + 1).toBe(3));'),
+            [`src/lib.${ext}`]:    'export const lib: number = 1 + 1;\n',
+        },
+        files: {},
+    });
+
+    for(const ext of ['mts', 'ts'] as const) {
+        it(`bun.testFiles names src/checks.${ext}: it is run as a test and never imported before the tests, and the file it imports is`, async () => {
+            const { dir, instrumented } = await enter(`selected-test-${ext}`, selectedTest(ext));
+
+            const { result, logged } = await dryRunOnce({ mutate: [`src/**/*.${ext}`], bun: { testFiles: [`src/checks.${ext}`] } });
+
+            expect(result.status, await dryRunDiagnosis(result, logged)).toBe(DryRunStatus.Complete);
+            expect(result.status === DryRunStatus.Complete && result.tests.map(test => [test.id, test.status])).toEqual([[`src/checks.${ext} > explicit`, 0]]);
+            expect(logged.debug).toContain(`Dry run: 1 file(s) matched by mutate are test files the dry run runs, so they are never imported before the tests: src/checks.${ext}`);
+            // E is lib alone, and the test imports it: one run with it imported first.
+            expect(scanAnswerOf(logged)).toBe('full');
+            expect(runsOf(logged)).toEqual({ plain: 0, inspected: 1 });
+            expect(logged.warn).toEqual([]);
+            expect(idsIn(instrumented, dir, `src/lib.${ext}`).some(id => result.status === DryRunStatus.Complete && (result.mutantCoverage?.static[id] ?? 0) > 0)).toBe(true);
+        }, 60_000);
+    }
 });
 
 describe('the mutant-run witness stopping a campaign (real bun children)', () => {

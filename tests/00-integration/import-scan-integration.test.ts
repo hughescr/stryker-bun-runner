@@ -489,6 +489,37 @@ fixture('jsx-classic', {
 fixture('jsx-no-runtime', {
     files: jsxApp, candidates: ['src/app.tsx', 'src/z.tsx'], tests: jsxTest,
 }, { answer: 'dynamic', mandatory: ['src/app.tsx'], named: [], reason: 'cannot resolve react/jsx-dev-runtime from a.test.tsx' });
+// A .jsx file is read like a .tsx one: the runtime import bun adds to it is ignored while package code, a reason once project code.
+const jsxFileApp = { 'src/app.jsx': '\nstryCov_9fa48("app");\nexport const App = () => <div>app</div>;\n', 'src/z.jsx': C('z') };
+const jsxFileTest = { 'a.test.js': `${T}import { App } from './src/app.jsx';\ntest('t', () => { expect(App()).toBeDefined(); });\n` };
+fixture('jsx-file-real-react', {
+    files: { ...jsxFileApp, ...under('node_modules/react', runtimePackage('react')) }, candidates: ['src/app.jsx', 'src/z.jsx'], tests: jsxFileTest,
+}, { answer: 'static', mandatory: ['src/app.jsx'], named: [] });
+fixture('jsx-file-workspace-react', {
+    files:      { ...jsxFileApp, ...under('packages/react', runtimePackage('react')), 'packages/react/jsx-dev-runtime.js': `\nstryCov_9fa48("rt");\n${runtimeFiles['jsx-dev-runtime.js']}` },
+    candidates: ['packages/react/jsx-dev-runtime.js', 'src/app.jsx', 'src/z.jsx'],
+    tests:      jsxFileTest,
+    links:      { 'node_modules/react': '../packages/react' },
+}, {
+    answer:    'dynamic',
+    mandatory: ['src/app.jsx'],
+    named:     [],
+    reason:    'the JSX runtime that bun adds to src/app.jsx (react/jsx-dev-runtime or react/jsx-runtime) is project code or a mutated file, and the scan cannot tell which of the two the tests load',
+});
+fixture('jsx-file-no-runtime', {
+    files: jsxFileApp, candidates: ['src/app.jsx', 'src/z.jsx'], tests: jsxFileTest,
+}, { answer: 'dynamic', mandatory: ['src/app.jsx'], named: [], reason: 'cannot resolve react/jsx-dev-runtime from src/app.jsx' });
+// .mts is an ES module and .cts CommonJS: an import of either, from either, is a static edge, and a test's literal require() a named one.
+fixture('ext-mts-cts', {
+    files: {
+        'src/a.mts': `\nimport { c } from './c.cts';\nstryCov_9fa48("a");\nexport const a: number = c;\n`,
+        'src/b.cts': '\nstryCov_9fa48("b");\nconst b: number = 2;\nmodule.exports = { b };\n',
+        'src/c.cts': '\nstryCov_9fa48("c");\nmodule.exports = { c: 1 };\n',
+        'src/z.mts': C('z'),
+    },
+    candidates: ['src/a.mts', 'src/b.cts', 'src/c.cts', 'src/z.mts'],
+    tests:      { 'a.test.ts': `${T}import { a } from './src/a.mts';\ntest('t', () => { expect(a + require('./src/b.cts').b).toBe(3); });\n` },
+}, { answer: 'static', mandatory: ['src/a.mts', 'src/c.cts'], named: ['src/b.cts'] });
 // A dual package: ignored while both targets are package code; compared once one of them is a candidate.
 const dualFiles = {
     'node_modules/dual/package.json': JSON.stringify({ name: 'dual', type: 'module', exports: { '.': { 'import': './esm.js', require: './cjs.cjs' } } }),

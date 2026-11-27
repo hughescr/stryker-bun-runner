@@ -65,6 +65,8 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+// Not instrumented in this repository's mutation run either (stryker.conf.mjs), so the helper process runs no mutant.
+import { CODE_FILE_RE } from '../utils/code-files.js';
 import type { ImportScanAnswer, ImportScanInput, ImportScanResult } from './dry-run-plan.js';
 
 /**
@@ -784,7 +786,11 @@ interface FileInfo {
 
 type Loader = 'js' | 'jsx' | 'ts' | 'tsx';
 
-/** The loader bun uses for a file, by extension. */
+/**
+ * The loader bun uses for a file, by extension: `tsx` for `.tsx`; `ts` for `.ts`,
+ * `.mts` and `.cts`; `js` for `.mjs` and `.cjs`; `jsx` for `.js`, `.jsx` and
+ * anything else (bun parses JSX in a `.js` file).
+ */
 function loaderOf(file: string): Loader {
     if(file.endsWith('.tsx')) {
         return 'tsx';
@@ -795,7 +801,6 @@ function loaderOf(file: string): Loader {
     return /\.[cm]js$/.test(file) ? 'js' : 'jsx';
 }
 
-const CODE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 /** A JSX runtime module of an import source (`react/jsx-runtime`, `preact/jsx-dev-runtime`). */
 const JSX_RUNTIME = /^.+\/jsx(?:-dev)?-runtime$/;
 /** The configuration files bun's resolver reads in each directory it resolves from. */
@@ -1143,7 +1148,7 @@ class ImportScan {
         if(importTarget !== requireTarget) {
             return { kind: 'unknown', reason: `${where} resolves differently for import and require` };
         }
-        return CODE_FILE.test(importTarget) ? { kind: 'follow', file: importTarget } : { kind: 'ignore', projectFile: true };
+        return CODE_FILE_RE.test(importTarget) ? { kind: 'follow', file: importTarget } : { kind: 'ignore', projectFile: true };
     }
 
     /** Whether a resolved target (see {@link identity}) is project code: a file outside package code, or a candidate. A built-in's name is not. */

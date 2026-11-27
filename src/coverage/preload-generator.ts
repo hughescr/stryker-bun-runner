@@ -7,6 +7,7 @@ import { unlink, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { glob } from 'tinyglobby';
+import { CODE_FILE_RE, DECLARATION_FILE_RE } from '../utils/code-files.js';
 import { ensurePrivateDir, writePrivateFile } from '../utils/private-temp-dir.js';
 import { TEST_FILE_SUFFIX_RE } from '../utils/test-name-pattern.js';
 import type { DryRunPlan } from './dry-run-plan.js';
@@ -42,7 +43,9 @@ export interface PreloadOptions {
  * treated as exclusions (tinyglobby supports them natively).
  *
  * Results are:
- * - Filtered to `.ts` / `.tsx` / `.js` / `.mjs` files (excludes `.d.ts`, `.json`, etc.)
+ * - Filtered to code files (`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts`;
+ *   see src/utils/code-files.ts), without declaration files (`.d.ts`, `.d.mts`, `.d.cts`)
+ *   and test files
  * - Sorted ascending by absolute path for determinism
  *
  * @param mutateGlobs - The `StrykerOptions.mutate` array (may contain `!`-prefixed exclusions)
@@ -90,12 +93,7 @@ export async function resolveEagerModulesFromGlobs(
         expandDirectories: false,
     });
 
-    // Filter to source-code files only: .ts, .tsx, .js, .mjs.
-    // Exclude TypeScript declaration files (.d.ts, .d.mts, .d.cts).
-    // Stryker disable next-line Regex: extension filter is defensive, not behavioural
-    const sourceFileRe = /\.(?:tsx?|[cm]?js)$/;
-    // Stryker disable next-line Regex: declaration-file exclusion pattern
-    const dtsRe = /\.d\.[cm]?ts$/;
+    // Code files only (src/utils/code-files.ts), without TypeScript declaration files.
     // Test files are never eager-imported, whatever the mutate globs say.
     // The preload runs before bun registers a test file in its own context, so
     // importing a spec from here loads its describe/it calls outside that
@@ -104,7 +102,7 @@ export async function resolveEagerModulesFromGlobs(
     // any config mistake — a CLI `--mutate "src/**/*.ts"` REPLACES the config's
     // mutate array, silently dropping its `!**/*.spec.ts` negations — so the
     // guard belongs here rather than in the caller's globs.
-    const filtered = paths.filter(p => sourceFileRe.test(p) && !dtsRe.test(p) && !TEST_FILE_SUFFIX_RE.test(p));
+    const filtered = paths.filter(p => CODE_FILE_RE.test(p) && !DECLARATION_FILE_RE.test(p) && !TEST_FILE_SUFFIX_RE.test(p));
 
     // Resolve to absolute paths (glob returns absolute when absolute: true, but
     // be defensive in case cwd is relative).
@@ -112,6 +110,44 @@ export async function resolveEagerModulesFromGlobs(
 
     resolved.sort((a, b) => a.localeCompare(b));
     return resolved;
+}
+
+/** E split by the dry run's test-file selection: see {@link withoutSelectedTestFiles}. */
+export interface TestFileSplit {
+    /** The files of E that are not test files the dry run runs, as E's own strings in E's order. */
+    readonly kept:    string[]
+    /** The files of E that are, in E's order. */
+    readonly removed: string[]
+}
+
+/**
+ * Take out of E the files the dry run runs as tests. {@link resolveEagerModulesFromGlobs}
+ * already leaves out every file with a test suffix; a file the user selects as a test
+ * without one (bun.testFiles or Stryker's testFiles naming `src/checks.mts`) is still a
+ * test file to bun, and importing it from the preload registers its tests outside bun's
+ * test context (bun: "Cannot use test during preload"). So no such file is ever imported
+ * before the tests, whatever its extension.
+ *
+ * A file of E is taken out when its path, or its realpath, is the path or the realpath of
+ * one of `testFiles` (absolute paths): the load sensors match a file under either spelling
+ * too. All the realpaths are resolved at once; a path that cannot be resolved is its own.
+ *
+ * @param eager - E
+ * @param testFiles - The test files the dry run hands bun, directory entries expanded
+ * @param resolve - The realpath function; defaults to `fs.promises.realpath`
+ */
+export async function withoutSelectedTestFiles(eager: readonly string[], testFiles: readonly string[], resolve: (path: string) => Promise<string> = realpath): Promise<TestFileSplit> {
+    if(testFiles.length === 0) {
+        return { kept: [...eager], removed: [] };
+    }
+    const real = async (files: readonly string[]): Promise<string[]> => Promise.all(files.map(async file => resolve(file).catch(() => file)));
+    const [eagerReal, testReal] = await Promise.all([real(eager), real(testFiles)]);
+    const tests = new Set([...testFiles, ...testReal]);
+    const isTest = eager.map((file, index) => tests.has(file) || tests.has(eagerReal[index]));
+    return {
+        kept:    eager.filter((_file, index) => !isTest[index]),
+        removed: eager.filter((_file, index) => isTest[index]),
+    };
 }
 
 /** Where the preload template lives and how the generated copy is named. */

@@ -117,6 +117,7 @@ import {
     collectLateHits,
     cleanupCoverageFile,
     resolveEagerModulesFromGlobs,
+    withoutSelectedTestFiles,
     mapCoverageToInspectorIds,
     reachedOnly,
     type LateHitEntry
@@ -491,8 +492,13 @@ interface LaunchContext {
     readonly coverageAnalysis: CoverageAnalysis | undefined
     /** The working directory when the dry run started: the project (or sandbox) directory. */
     readonly cwd:              string
-    /** E: every file matched by mutate. */
+    /**
+     * E: every file matched by mutate, less (but for coverageAnalysis 'off', which imports
+     * nothing) the files the dry run runs as tests (see withoutSelectedTestFiles).
+     */
     readonly eager:            readonly string[]
+    /** Every file matched by mutate, as init() resolved it: the campaign's fingerprint covers these, as init() computes it. */
+    readonly matched:          readonly string[]
     /** The run's private directory, where the launches' records go. */
     readonly runDir:           string
     /** performance.now() when Stryker called dryRun. */
@@ -508,7 +514,22 @@ interface LaunchContext {
 interface DryRunContext extends LaunchContext {
     /** K: the files of E that bun.alwaysImport keeps. */
     readonly always: readonly string[]
+    /** The test files the dry run hands bun, as the import scan's roots and E's test-file removal both take them. */
+    readonly tests:  DryRunTestFiles
 }
+
+/**
+ * The test-file arguments the dry run hands bun (undefined when bun finds the test files
+ * itself), and what they make bun run (see expandTestFileEntries; undefined with no
+ * arguments).
+ */
+interface DryRunTestFiles {
+    readonly entries:  readonly string[] | undefined
+    readonly expanded: { readonly files: string[] } | { readonly problem: string } | undefined
+}
+
+/** No test-file arguments, as when bun finds the test files itself. */
+const NO_TEST_FILES: DryRunTestFiles = { entries: undefined, expanded: undefined };
 
 /** What persisting a Complete published run needs (see BunTestRunner.publishDryRun). */
 interface Publication {
@@ -2208,12 +2229,13 @@ export class BunTestRunner implements TestRunner {
         this.logger.debug('Running dry run with inspector-based coverage collection...');
 
         const cwd = process.cwd();
-        const eager = this.cachedEagerModules ?? [];
+        const matched = this.cachedEagerModules ?? [];
         const launchContext: LaunchContext = {
             options,
             coverageAnalysis,
             cwd,
-            eager,
+            eager:    matched,
+            matched,
             runDir:   this.tempDir ?? tmpdir(),
             startedAt,
             profile,
@@ -2229,8 +2251,12 @@ export class BunTestRunner implements TestRunner {
             // Nothing is imported first, so bun.alwaysImport is not evaluated (see runWithoutCoverage).
             return this.runWithoutCoverage(launchContext);
         }
-        const always = this.selectAlwaysImported(eager, cwd);
-        const ctx: DryRunContext = { ...launchContext, always };
+        // With no file matched by mutate there is nothing to take out and nothing to scan (the
+        // legacy shortcut below), so the test-file arguments are not expanded.
+        const tests = matched.length === 0 ? NO_TEST_FILES : await this.dryRunTestFiles(cwd);
+        const { eager, removed } = await this.withoutTestFilesRun(launchContext, tests);
+        const always = this.selectAlwaysImported(eager, removed, cwd);
+        const ctx: DryRunContext = { ...launchContext, eager, always, tests };
         const legacy = legacyReason(eager, always);
         if(legacy !== null) {
             this.logger.debug('Dry run: %s, so the runner imports all of them before the tests, with no import scan', legacy === 'empty' ? 'mutate matches no file' : 'bun.alwaysImport keeps every file mutate matches');
@@ -2282,11 +2308,44 @@ export class BunTestRunner implements TestRunner {
         }
     }
 
-    /** K: the files of E that bun.alwaysImport keeps, with a warning for each pattern that keeps none. */
-    private selectAlwaysImported(eager: readonly string[], cwd: string): readonly string[] {
+    /** The test files this dry run hands bun, and what they expand to: the import scan's roots, and the files E loses. */
+    private async dryRunTestFiles(cwd: string): Promise<DryRunTestFiles> {
+        const { testFiles } = await this.dryRunFiles(cwd);
+        return { entries: testFiles, expanded: testFiles === undefined ? undefined : await expandTestFileEntries(testFiles, cwd, this.logger) };
+    }
+
+    /**
+     * E: the files matched by mutate less the ones this dry run runs as tests (see
+     * withoutSelectedTestFiles), which are said at debug. When an entry cannot be expanded
+     * (the scan then does not start), the entries themselves are taken: a directory adds only
+     * files with a test suffix, which E never holds.
+     */
+    private async withoutTestFilesRun(ctx: LaunchContext, tests: DryRunTestFiles): Promise<{ readonly eager: readonly string[], readonly removed: readonly string[] }> {
+        const { expanded } = tests;
+        let selected: readonly string[] = [];
+        if(expanded !== undefined) {
+            selected = 'files' in expanded ? expanded.files : tests.entries!.map(entry => path.resolve(ctx.cwd, entry));
+        }
+        const split = await withoutSelectedTestFiles(ctx.matched, selected);
+        if(split.removed.length > 0) {
+            this.logger.debug('Dry run: %d file(s) matched by mutate are test files the dry run runs, so they are never imported before the tests: %s', split.removed.length, split.removed.map(file => shownPath(file, ctx.cwd)).join(', '));
+        }
+        return { eager: split.kept, removed: split.removed };
+    }
+
+    /**
+     * K: the files of E that bun.alwaysImport keeps, with a warning for each pattern that keeps
+     * none: that it names only test files the dry run runs (`removed`), or that it matches nothing.
+     */
+    private selectAlwaysImported(eager: readonly string[], removed: readonly string[], cwd: string): readonly string[] {
         const selection = selectAlways(eager, this.alwaysImport, cwd);
         for(const pattern of selection.unmatched) {
-            this.logger.warn('bun.alwaysImport pattern %s matches none of the %d files matched by mutate', JSON.stringify(pattern), eager.length);
+            const tests = selectAlways(removed, [pattern], cwd).files;
+            if(tests.length > 0) {
+                this.logger.warn('bun.alwaysImport pattern %s matches only test files the dry run runs (%s), and a test file is never imported before the tests', JSON.stringify(pattern), listText(tests.map(file => shownPath(file, cwd))));
+            } else {
+                this.logger.warn('bun.alwaysImport pattern %s matches none of the %d files matched by mutate', JSON.stringify(pattern), eager.length);
+            }
         }
         return selection.files;
     }
@@ -2354,15 +2413,14 @@ export class BunTestRunner implements TestRunner {
      * (see bunfigScanProblem) can change what the tests load in a way the scan does not model.
      */
     private async importScanInput(ctx: DryRunContext): Promise<{ readonly input: ImportScanInput } | { readonly problem: string }> {
-        const { testFiles } = await this.dryRunFiles(ctx.cwd);
-        if(testFiles === undefined) {
+        const { expanded } = ctx.tests;
+        if(expanded === undefined) {
             return { problem: 'the dry run hands bun no list of test files (bun finds them itself), so the runner cannot name the test files to scan' };
         }
         const launch = scanLaunchArguments(this.bunArgs ?? [], { ...process.env, ...this.env }, ctx.cwd);
         if('problem' in launch) {
             return launch;
         }
-        const expanded = await expandTestFileEntries(testFiles, ctx.cwd, this.logger);
         if('problem' in expanded) {
             return expanded;
         }
@@ -2814,7 +2872,7 @@ export class BunTestRunner implements TestRunner {
         // earlier versions wrote, with no correction, no generation and no watch list. With
         // coverageAnalysis 'off' the campaign watches nothing (see runWithoutCoverage).
         const watched = ctx.coverageAnalysis === 'off' ? [] : watchList(ctx.eager, launch.list, seen);
-        const campaign = isGreen(launch.result) ? { timeoutCorrectionMs: correction, watched, eager: ctx.eager } : undefined;
+        const campaign = isGreen(launch.result) ? { timeoutCorrectionMs: correction, watched, matched: ctx.matched } : undefined;
         const unpublished = await this.buildAndPersistTestRegistry(tests, testNameIndex, testFileCoverage, campaign);
         ctx.profile?.at('registryWritten');
         if(unpublished !== undefined) {
@@ -3529,7 +3587,7 @@ export class BunTestRunner implements TestRunner {
         tests: RunnerTestResult[],
         testNameIndex: Map<string, string>,
         testFileCoverage: TestFileCoverage | undefined,
-        campaignInput: { readonly timeoutCorrectionMs: number, readonly watched: readonly string[], readonly eager: readonly string[] } | undefined
+        campaignInput: { readonly timeoutCorrectionMs: number, readonly watched: readonly string[], readonly matched: readonly string[] } | undefined
     ): Promise<string | undefined> {
         this.cachedTestNames = new Set(tests.map(t => t.name));
         // Stryker disable all: defensive check — buildTestsFromInspector always deduplicates names, so tests.length === cachedTestNames.size in normal operation; this entire block is unreachable defensive code
@@ -3635,7 +3693,7 @@ export class BunTestRunner implements TestRunner {
             readonly testFileDurations: ReadonlyMap<string, number>
         },
         testFileCoverage: TestFileCoverage | undefined,
-        campaignInput: { readonly timeoutCorrectionMs: number, readonly watched: readonly string[], readonly eager: readonly string[] } | undefined
+        campaignInput: { readonly timeoutCorrectionMs: number, readonly watched: readonly string[], readonly matched: readonly string[] } | undefined
     ): Promise<void> {
         // registryPath lives in the run's private temp directory, resolved (created/verified)
         // now rather than reused from init (cwd may differ from init's). Safe to call
@@ -3686,11 +3744,12 @@ export class BunTestRunner implements TestRunner {
 
     /**
      * A new campaign's state for the registry: a new generation, W, and (inPlace only) the
-     * fingerprint of E; W is written first, under the generation's own name.
+     * fingerprint of every file matched by mutate (test files included, as init() computes
+     * it in rejectIfCampaignStopped); W is written first, under the generation's own name.
      */
     private async writeCampaignFiles(
         runDir: string,
-        campaignInput: { readonly watched: readonly string[], readonly eager: readonly string[] }
+        campaignInput: { readonly watched: readonly string[], readonly matched: readonly string[] }
     ): Promise<CampaignState> {
         const { watched } = campaignInput;
         const generation = newGeneration();
@@ -3700,7 +3759,7 @@ export class BunTestRunner implements TestRunner {
             watchList:   [...watched],
             watchListFile,
             // Only inPlace campaigns share a run directory (see rejectIfCampaignStopped).
-            fingerprint: watchListFile === null || !this.inPlace ? null : await campaignFingerprint(campaignInput.eager),
+            fingerprint: watchListFile === null || !this.inPlace ? null : await campaignFingerprint(campaignInput.matched),
         };
         if(watchListFile !== null) {
             const file = path.join(runDir, watchListFile);

@@ -537,10 +537,23 @@ as an entry point that breaks when imported outside a browser
 ([#3](https://github.com/hughescr/stryker-bun-runner/issues/3)). The list now holds the files the
 tests load. Terms used below:
 
-- **E**: the files `mutate` matches (TypeScript and JavaScript, without test files and `.d.ts`
-  files), sorted by path.
+- **E**: the files `mutate` matches with a code extension (`.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`,
+  `.tsx`, `.mts`, `.cts`: every extension Stryker's instrumenter parses as JavaScript or
+  TypeScript; `src/utils/code-files.ts` defines the set once for E, the test-file suffix and the
+  scan), without declaration files (`.d.ts`, `.d.mts`, `.d.cts`) and test files, sorted by path.
+  Test files are the files with a test suffix (`TEST_FILE_SUFFIX_RE`, any case), which
+  `resolveEagerModulesFromGlobs` leaves out, and the dry run's own test files: what the test-file
+  arguments it hands bun expand to (bun.testFiles or Stryker's testFiles, directories expanded with
+  the runner's walker; when an entry cannot be expanded, the entries as paths), which the dry run
+  takes out with `withoutSelectedTestFiles` before K, the shortcut and the scan see E, comparing
+  paths and realpaths. Importing one from the preload would register its tests outside bun's test
+  context ("Cannot use test during preload"). With `coverageAnalysis` `'off'` nothing is imported,
+  so E is not narrowed. The campaign's fingerprint still covers every file `mutate` matches, as
+  `init()` computes it.
 - **K**: the files of E that `bun.alwaysImport` keeps (`'all'`: all of E). Its globs are matched with
   picomatch against the project-relative paths of E, dot paths included; nothing is globbed again.
+  A pattern that keeps no file is warned about: as matching only test files the dry run runs when
+  it matches one that was taken out of E, otherwise as matching none of the files.
 - **Roots**: the test files the dry run hands bun (directory entries expanded with the runner's own
   walker), every `[test].preload` file, and every `--preload` in `bun.bunArgs`.
 - **L**: the list the run that publishes results imports first, E's own strings in E's order.
@@ -710,8 +723,8 @@ margin (see [Timeouts](#timeouts)).
 - A test file's own `afterEach` runs before the runner's. `delete require.cache[k]` evicts ES modules
   too.
 - A failed `import()` is cached for CommonJS too: a later `require` of the same file throws the same
-  error without evaluating it again. Importing a `.cjs` file with `import()` before the tests makes a
-  later `require()` of it a cache hit, one instance.
+  error without evaluating it again. Importing a `.cjs` or `.cts` file with `import()` before the
+  tests makes a later `require()` of it a cache hit, one instance (`.cts` measured on bun 1.4.5).
 - A plain run (no `--inspect`, no sync server) loads the same files and gives byte-identical raw
   coverage as an inspected one, in about 95% of its time.
 

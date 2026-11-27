@@ -219,6 +219,18 @@ What can change after you upgrade:
   earlier speed, set `'perTest'` (or remove the setting: it is Stryker's default). With
   `incremental`, run once with `--force` after upgrading; after that, see
   [coverageAnalysis](#coverageanalysis) for when to use it again.
+- **`.jsx`, `.mts` and `.cts` files are mutated files like the others**
+  ([#4](https://github.com/hughescr/stryker-bun-runner/issues/4)). Before, the runner left them out
+  of its own list of the files that `mutate` matches, though Stryker mutated them: it never
+  imported them before the tests, `bun.alwaysImport` could not name them (and warned that the
+  pattern matched none of the files), and nothing named them when no test loaded them. Now the
+  module-level code of such a file that your tests load runs before the tests, so results in it
+  can change, as for the other files. With `incremental`, run once with `--force` after upgrading.
+- **A file you select as a test is never imported before the tests**, though its name has no test
+  suffix and `mutate` matches it (`src/checks.mts` in `bun.testFiles`, say). Before, the runner
+  imported it like a source file, and the dry run failed with bun's `Cannot use test during
+  preload`. If `bun.alwaysImport` names such a file, it is still not imported, and the runner warns
+  about the pattern.
 
 ## Upgrading from 1.5
 
@@ -487,6 +499,13 @@ the mutated files that your tests load, so that their module-level code runs out
 its mutants are [static mutants](#terms), the same on every run. It does not import a file that no
 test loads, and a mutant there that no test reaches is NoCoverage. That way a file that fails when
 it is imported on its own, such as an app's entry point, does not break the dry run.
+
+The mutated files here are the JavaScript and TypeScript files that `mutate` matches (`.js`,
+`.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts`), other than declaration files (`.d.ts`,
+`.d.mts`, `.d.cts`) and test files: files whose names end in a test suffix (such as `.test.ts`,
+`_test.mts` or `.spec.jsx`, in any case), and files you select as tests (in `bun.testFiles` or
+Stryker's `testFiles`) whatever their names. A test file is never imported before the tests, even
+when `bun.alwaysImport` names it; the runner warns about a pattern that names only such files.
 
 To find the files, the runner reads the import statements of your test files and preloads
 (`[test].preload` in your bunfig, and `--preload` in `bun.bunArgs`), with a short `bun` process
