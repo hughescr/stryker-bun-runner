@@ -35,14 +35,20 @@ interface Internals {
         parsed: { failed: number },
         tests:  readonly { status: TestStatus }[]
     ): void
-    checkCompletenessGate(
-        facts:                 DryRunCompletenessFacts,
-        summaryFailed:         number,
+    findCompletenessProblems(
+        facts:         DryRunCompletenessFacts,
+        summaryFailed: number,
+        tests:         readonly { status: TestStatus }[],
+        stderr:        string,
+        eagerModules:  readonly string[],
+        secrets?:      readonly string[]
+    ): string[]
+    completenessError(
+        problems:              readonly string[],
         wasClosedUnexpectedly: boolean,
-        tests:                 readonly { status: TestStatus }[],
         closeInfo:             InspectorCloseInfo,
-        stderr:                string
-    ): { status: DryRunStatus, errorMessage?: string } | null
+        outputLine:            string
+    ): { status: DryRunStatus, errorMessage?: string }
     emitCoverageBleedWarnings(lateHits: { testId: string, mutantIds: string[] }[], counterKeyToTestName: Map<string, string>): void
     buildLocalTestFilterIndex(testFilter: string[]): { localRegistry: Set<string>, localBaseIndex: Map<string, string[]> }
     resolveKilledBy(raw: string[], localRegistry: Set<string>, localBaseIndex: Map<string, string[]>, mutantId: string): string[]
@@ -138,7 +144,8 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
         });
     });
 
-    describe('checkCompletenessGate', () => {
+    describe('findCompletenessProblems and completenessError', () => {
+        const OUTPUT_FILE_HINT = 'To save the full output of the bun test process when this happens, set the bun.dryRunOutputFile option to a file path in your Stryker configuration and run again.';
         const green: readonly { status: TestStatus }[] = [{ status: TestStatus.Success }];
 
         function hierarchy(statuses: TestInfo['status'][]): TestInfo[] {
@@ -161,9 +168,12 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
             tests?:   readonly { status: TestStatus }[]
             close?:   CloseInfoShape
             stderr?:  string
+            eager?:   string[]
+            saved?:   string
+            secrets?: string[]
             printed?: boolean
         }): { status: DryRunStatus, errorMessage?: string } | null {
-            return internals.checkCompletenessGate(
+            const problems = internals.findCompletenessProblems(
                 {
                     executionOrder:        opts.order ?? [],
                     testHierarchy:         opts.tree ?? [],
@@ -174,11 +184,14 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
                     duplicateFoundIdCount: 0,
                 },
                 opts.failed ?? 0,
-                opts.closed ?? false,
                 opts.tests ?? green,
-                asCloseInfo(opts.close ?? noCloseInfo),
-                opts.stderr ?? ''
+                opts.stderr ?? '',
+                opts.eager ?? [],
+                opts.secrets
             );
+            return problems.length === 0
+                ? null
+                : internals.completenessError(problems, opts.closed ?? false, asCloseInfo(opts.close ?? noCloseInfo), opts.saved ?? OUTPUT_FILE_HINT);
         }
 
         const PREFIX = 'stryker-bun-runner: dry run data-completeness check failed — ';
@@ -186,7 +199,7 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
           + 'missing or credited to the wrong tests, so it is reported as an error instead, and the test registry has NOT '
           + 'been persisted. If a cause named above is in your test suite, fix it there; otherwise re-run the dry run, and '
           + 'if this recurs, please report it at https://github.com/hughescr/stryker-bun-runner/issues with this message, '
-          + 'your bun version and a debug log (logLevel: \'debug\').';
+          + `your bun version and a debug log (logLevel: 'debug').\n${OUTPUT_FILE_HINT}`;
 
         it('says bun printed no summary, not that inspector events were lost, when a test left the process early', () => {
             const result = gate({ order: [1], tree: hierarchy([undefined]), printed: false, closed: true });
@@ -219,7 +232,42 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
             );
         });
 
-        it('Signal C: reports unattributable failures with the LAST 500 chars of stderr', () => {
+        // The stderr of the dry run measured in GitHub issue #3, trimmed: bun's two errors at the top, then the passing tests and the summary.
+        const RULE = '-------------------------------';
+        const ISSUE_3_STDERR = [
+            'src/editor/edits.test.ts:',
+            '--------------------- Bun Inspector ---------------------',
+            'Listening:',
+            '  ws://127.0.0.1:43979/bca814ce-5f53-48b0-8fe6-7446b61cd8f2',
+            '--------------------- Bun Inspector ---------------------',
+            '',
+            '# Unhandled error between tests',
+            RULE,
+            '31158 |         throw Error("Target container is not a DOM element.");',
+            '                      ^',
+            'error: Target container is not a DOM element.',
+            '      at <anonymous> (/work/webui/node_modules/react-dom/cjs/react-dom-client.development.js:31158:15)',
+            '      at <anonymous> (/work/webui/src/main.tsx:206:98)',
+            RULE,
+            '',
+            '# Unhandled error between tests',
+            RULE,
+            '6 | test(\'blocks are not an edit\', () => {',
+            '    ^',
+            'error: Cannot call test() after the test run has completed',
+            '      at /work/webui/src/editor/edits.test.ts:6:1',
+            RULE,
+            '',
+            'src/editor/fixture.test.ts:',
+            '(pass) every block in the sample WXR is valid Gutenberg content [28.46ms]',
+            '',
+            ' 70 pass',
+            ' 1 fail',
+            ' 2 errors',
+            'Ran 71 tests across 11 files.',
+        ].join('\n');
+
+        it('Signal C: without any "Unhandled error between tests" block, offers the unloadable-spec-file guess as one possibility, with the LAST 500 chars of stderr', () => {
             const { order, tree } = passing(10);
 
             const result = gate({ order, tree, failed: 3, passed: 10, stderr: `${'x'.repeat(100)}${'y'.repeat(500)}` });
@@ -227,8 +275,224 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
             expect(result?.errorMessage).toBe(
                 `${PREFIX}bun's console summary reported 3 failing test(s), but none of them could be `
                 + 'attributed to an individual test — a whole spec file that fails to load (e.g. an unresolvable '
-                + `import) produces exactly this shape. Last 500 chars of stderr:\n${'y'.repeat(500)}${SUFFIX}`
+                + 'import) can produce this shape, but no "Unhandled error between tests" block was found in bun\'s stderr to say what happened. '
+                + `Last 500 chars of stderr:\n${'y'.repeat(500)}${SUFFIX}`
             );
+        });
+
+        it('Signal C fallback: removes nothing but colour codes and addresses from the stderr tail when it is given no tokens', () => {
+            const { order, tree } = passing(10);
+
+            const result = gate({ order, tree, failed: 1, passed: 10, stderr: 'Stryker was here' });
+
+            expect(result?.errorMessage).toContain('Last 500 chars of stderr:\nStryker was here. Completing this dry run');
+        });
+
+        it('Signal C fallback: redacts inspector addresses, the debug.bun.sh link, colour codes and the run\'s tokens from the stderr tail', () => {
+            const { order, tree } = passing(10);
+            const esc = String.fromCodePoint(27);
+            const stderr = [
+                `Listening: ${esc}[38:2::255:0:0mws://127.0.0.1:43979/bca814ce-5f53-48b0-8fe6-7446b61cd8f2${esc}[0m`,
+                'Inspect in browser: https://debug.bun.sh/#127.0.0.1:43979/bca814ce-5f53-48b0-8fe6-7446b61cd8f2',
+                `${esc}[31merror${esc}[0m: bad token sync-secret-42`,
+            ].join('\n');
+
+            const result = gate({ order, tree, failed: 1, passed: 10, stderr, secrets: ['sync-secret-42'] });
+
+            expect(result?.errorMessage).toContain(
+                'Last 500 chars of stderr:\n'
+                + 'Listening: ws://127.0.0.1:43979/[redacted]\n'
+                + 'Inspect in browser: https://debug.bun.sh/#[redacted]\n'
+                + `error: bad token [redacted]${SUFFIX}`
+            );
+        });
+
+        it('redacts the run\'s tokens from the unhandled-error blocks it shows', () => {
+            const { order, tree } = passing(10);
+            const stderr = ['# Unhandled error between tests', RULE, 'error: token sync-secret-42 rejected', RULE].join('\n');
+
+            expect(gate({ order, tree, failed: 1, passed: 10, stderr, secrets: ['sync-secret-42'] })?.errorMessage).toContain('    error: token [redacted] rejected');
+        });
+
+        it('ends the message with the line about the saved output, on a line of its own, for every reason the gate can fail on', () => {
+            const { order, tree } = passing(9);
+            const saved = 'Full output of the bun test process was saved to /tmp/stryker-bun-runner-logs-501/dry-run-x.log.';
+
+            const dataLoss = gate({ order, tree, passed: 10, saved });
+            const unattributed = gate({ order, tree: passing(10).tree, failed: 2, passed: 10, stderr: 'boom', saved });
+            const noSummary = gate({ order: [1], tree: hierarchy([undefined]), printed: false, saved });
+
+            for(const result of [dataLoss, unattributed, noSummary]) {
+                expect(result?.errorMessage?.endsWith(`(logLevel: 'debug').\n${saved}`)).toBe(true);
+                expect(result?.errorMessage?.split('\n').at(-1)).toBe(saved);
+            }
+            expect(mockLogger.error).toHaveBeenCalledWith('%s', dataLoss?.errorMessage);
+        });
+
+        it('says in one line that the output could not be saved, when that is what the line says', () => {
+            const { order, tree } = passing(9);
+            const saved = 'Full output of the bun test process could not be saved: EACCES: permission denied, mkdir \'/x\'.';
+
+            const reason = 'bun\'s summary counts 10 passing test(s), but the Bun inspector reported 9: test events were lost or merged on the way from bun to the runner';
+            expect(gate({ order, tree, passed: 10, saved })?.errorMessage).toBe(`${PREFIX}${reason}${SUFFIX.replace(OUTPUT_FILE_HINT, saved)}`);
+        });
+
+        it('ends with the hint about the bun.dryRunOutputFile option, in one line, when no output file is configured', () => {
+            const { order, tree } = passing(9);
+
+            const message = gate({ order, tree, passed: 10 })?.errorMessage ?? '';
+
+            expect(message.split('\n').at(-1)).toBe(OUTPUT_FILE_HINT);
+            expect(message.split('\n')).toHaveLength(2);
+        });
+
+        describe('finds the reasons once, and finds none unless the gate fails the run (item 3)', () => {
+            const facts = (extra: Partial<DryRunCompletenessFacts> = {}): DryRunCompletenessFacts => ({
+                executionOrder:        [1, 2],
+                testHierarchy:         hierarchy(['pass', 'pass']),
+                summary:               { passed: 2, skipped: 0, todo: 0, printed: true },
+                coverageKeys:          undefined,
+                coveredTestIds:        [],
+                resultTestIds:         [],
+                duplicateFoundIdCount: 0,
+                ...extra,
+            });
+            const failedTest: readonly { status: TestStatus }[] = [{ status: TestStatus.Failed }, { status: TestStatus.Success }];
+
+            it('finds none for a healthy run', () => {
+                expect(internals.findCompletenessProblems(facts(), 0, green, 'noise', [])).toEqual([]);
+            });
+
+            it('finds none when a built test failed, whatever else disagrees (data loss, bun counted failures, no summary)', () => {
+                expect(internals.findCompletenessProblems(facts({ summary: { passed: 9, skipped: 0, todo: 0, printed: true } }), 0, failedTest, '', [])).toEqual([]);
+                expect(internals.findCompletenessProblems(facts(), 3, failedTest, '', [])).toEqual([]);
+                expect(internals.findCompletenessProblems(facts({ summary: { passed: 0, skipped: 0, todo: 0, printed: false } }), 0, failedTest, '', [])).toEqual([]);
+            });
+
+            it('finds the data loss, the failures bun counted that nothing accounts for, and a missing summary, each when it alone is the problem', () => {
+                expect(internals.findCompletenessProblems(facts({ summary: { passed: 3, skipped: 0, todo: 0, printed: true } }), 0, green, '', [])).toEqual([
+                    'bun\'s summary counts 3 passing test(s), but the Bun inspector reported 2: test events were lost or merged on the way from bun to the runner',
+                ]);
+                expect(internals.findCompletenessProblems(facts(), 1, green, 'boom', [])).toHaveLength(1);
+                expect(internals.findCompletenessProblems(facts({ summary: { passed: 0, skipped: 0, todo: 0, printed: false } }), 0, green, '', [])).toEqual([
+                    expect.stringContaining('bun printed no test summary') as unknown as string,
+                ]);
+            });
+
+            it('only finds the reasons, and logs and builds the message separately, once, from those reasons', () => {
+                const problems = internals.findCompletenessProblems(facts({ summary: { passed: 3, skipped: 0, todo: 0, printed: true } }), 0, green, '', []);
+                expect(mockLogger.error).not.toHaveBeenCalled();
+
+                internals.completenessError(problems, false, asCloseInfo(noCloseInfo), OUTPUT_FILE_HINT);
+
+                expect(mockLogger.error).toHaveBeenCalledTimes(1);
+            });
+        });
+
+        describe('never lets punctuation pile up where the reasons are joined (item 8)', () => {
+            const advice = 'exclude it from \'mutate\' (add a \'!<path>\' glob) and re-run.';
+            const reasons = [
+                `bun's summary counts 10 passing test(s), but the Bun inspector reported 9: test events were lost or merged on the way from bun to the runner`,
+                `bun's console summary reported 1 failing test(s), but none of them could be attributed to an individual test. Stack frames point at /m/a.ts (block 1). ${advice}`,
+                'a reason that ends in an ellipsis [... 5 more]',
+                'a reason that ends in a full stop.',
+            ];
+
+            it('has no ".;" and no ".." (an ellipsis excepted) in any ordered combination of reasons, with or without the close context', () => {
+                const combos: string[][] = [[]];
+                for(const reason of reasons) {
+                    combos.push(...combos.map(combo => [...combo, reason]));
+                }
+                const nonEmpty = combos.filter(combo => combo.length > 0);
+                expect(nonEmpty).toHaveLength(15);
+
+                for(const combo of nonEmpty) {
+                    for(const closed of [false, true]) {
+                        const message = internals.completenessError(combo, closed, asCloseInfo(noCloseInfo), OUTPUT_FILE_HINT).errorMessage ?? '';
+
+                        expect(message).not.toContain('.;');
+                        expect(message).not.toMatch(/(?<!\.)\.\.(?!\.)/);
+                        expect(message).not.toContain('. .');
+                        expect(message).toContain(' Completing this dry run would hand Stryker');
+                    }
+                }
+            });
+
+            it('writes the full stop after a reason once, and keeps the separator between reasons', () => {
+                const [first, second] = [reasons[1] ?? '', reasons[0] ?? ''];
+
+                const message = internals.completenessError([first, second], true, asCloseInfo(noCloseInfo), OUTPUT_FILE_HINT).errorMessage ?? '';
+
+                expect(message).toContain('re-run; bun\'s summary counts 10 passing test(s)');
+                expect(message).toContain('the way from bun to the runner; the inspector WebSocket also closed unexpectedly');
+                expect(message).toContain('listed only as context. Completing this dry run');
+            });
+        });
+
+        it('takes a closing full stop off every reason but the last, and leaves the last one whole when it ends in an ellipsis', () => {
+            const message = internals.completenessError(['the first ends here.', 'the last ends in an ellipsis...'], false, asCloseInfo(noCloseInfo), OUTPUT_FILE_HINT).errorMessage ?? '';
+
+            expect(message).toContain('check failed — the first ends here; the last ends in an ellipsis... Completing this dry run');
+        });
+
+        it('lets a late-call error that ends the message with a full stop be followed by the advice with a single one', () => {
+            const { order, tree } = passing(10);
+            const stderr = ['# Unhandled error between tests', RULE, 'error: boom', '      at /work/webui/src/main.tsx:1:1', RULE].join('\n');
+
+            const message = gate({ order, tree, failed: 1, passed: 10, stderr, eager: ['/work/webui/src/main.tsx'], closed: true })?.errorMessage ?? '';
+
+            expect(message).toContain('and re-run; the inspector WebSocket also closed unexpectedly');
+        });
+
+        it('does not double the full stop when the last reason ends with one', () => {
+            const { order, tree } = passing(10);
+            const stderr = ['# Unhandled error between tests', RULE, 'error: boom', '      at /work/webui/src/main.tsx:1:1', RULE].join('\n');
+
+            const message = gate({ order, tree, failed: 1, passed: 10, stderr, eager: ['/work/webui/src/main.tsx'] })?.errorMessage ?? '';
+
+            expect(message).toContain(`exclude it from 'mutate' (add a '!<path>' glob) and re-run. Completing this dry run would hand Stryker`);
+            expect(message).not.toContain('..');
+        });
+
+        it('Signal C: shows bun\'s "Unhandled error between tests" blocks instead of the stderr tail, naming the test file and the eager module, with the mutate remedy', () => {
+            const { order, tree } = passing(10);
+
+            const result = gate({ order, tree, failed: 1, passed: 10, stderr: ISSUE_3_STDERR, eager: ['/work/webui/src/i18n/index.ts', '/work/webui/src/main.tsx'] });
+
+            expect(result?.errorMessage).toBe(
+                `${PREFIX}bun's console summary reported 1 failing test(s), but none of them could be attributed to an individual test. `
+                + 'bun\'s stderr holds 2 "Unhandled error between tests" block(s), errors raised outside any individual test:\n'
+                + '  Unhandled error block 1 of 2:\n'
+                + '    31158 |         throw Error("Target container is not a DOM element.");\n'
+                + '                          ^\n'
+                + '    error: Target container is not a DOM element.\n'
+                + '          at <anonymous> (/work/webui/node_modules/react-dom/cjs/react-dom-client.development.js:31158:15)\n'
+                + '          at <anonymous> (/work/webui/src/main.tsx:206:98)\n'
+                + '  Unhandled error block 2 of 2:\n'
+                + '    6 | test(\'blocks are not an edit\', () => {\n'
+                + '        ^\n'
+                + '    error: Cannot call test() after the test run has completed\n'
+                + '          at /work/webui/src/editor/edits.test.ts:6:1\n'
+                + 'bun reported `Cannot call test() after the test run has completed` for test file /work/webui/src/editor/edits.test.ts (block 2). '
+                + 'bun had already ended that file\'s run when the call was made, so tests registered from that point were not run. '
+                + 'An error raised outside any test, such as those in the blocks shown, is what makes bun end a run early.\n'
+                + 'Stack frames point at /work/webui/src/main.tsx (block 1). '
+                + 'The module(s) named here are in the list of files this run\'s coverage preload imports before any test runs, built from your Stryker \'mutate\' globs. '
+                + `If no test imports one of them (typically an entry point with top-level side effects), exclude it from 'mutate' (add a '!<path>' glob) and re-run${SUFFIX}`
+            );
+        });
+
+        it('Signal C: with blocks but no eager module among their frames, shows the blocks and claims no module', () => {
+            const { order, tree } = passing(10);
+
+            const message = gate({ order, tree, failed: 1, passed: 10, stderr: ISSUE_3_STDERR, eager: ['/work/webui/src/other.ts'] })?.errorMessage ?? '';
+
+            expect(message).toContain('bun\'s stderr holds 2 "Unhandled error between tests" block(s)');
+            expect(message).toContain('bun had already ended that file\'s run when the call was made');
+            expect(message).not.toContain('likely cause');
+            expect(message).not.toContain('Stryker \'mutate\' globs');
+            expect(message).not.toContain('Last 500 chars of stderr');
+            expect(message).not.toContain('a whole spec file that fails to load');
         });
 
         it('joins the data-loss problems, then the unattributable failures, then the close context, with "; "', () => {
@@ -240,7 +504,8 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
                 `${PREFIX}bun's summary counts 70 passing test(s), but the Bun inspector reported 10: test events were lost or merged on the way from bun to the runner; `
                 + '2 of 10 per-test coverage key(s) matched no test the inspector reported, so their coverage would be dropped; '
                 + 'bun\'s console summary reported 30 failing test(s), but none of them could be attributed to an individual test — '
-                + 'a whole spec file that fails to load (e.g. an unresolvable import) produces exactly this shape. Last 500 chars of stderr:\nboom; '
+                + 'a whole spec file that fails to load (e.g. an unresolvable import) can produce this shape, '
+                + 'but no "Unhandled error between tests" block was found in bun\'s stderr to say what happened. Last 500 chars of stderr:\nboom; '
                 + `the inspector WebSocket also closed unexpectedly (close code/reason not captured), which is routine on its own and listed only as context${SUFFIX}`
             );
         });

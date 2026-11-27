@@ -8,6 +8,7 @@ import { LIFELINE_FD_ENV, PRELOAD_TIMINGS_ENV, SYNC_TOKEN_ENV } from './coverage
 import type { RunProfile } from './run-profile.js';
 import { killProcessGroup } from './utils/process-group.js';
 import { getProcessRssBytes } from './utils/process-rss.js';
+import { PROJECT_DIR_ENV } from './utils/project-dir.js';
 import { buildTestFileArgs } from './utils/test-file-args.js';
 
 /**
@@ -175,6 +176,14 @@ export interface BunTestRunOptions {
    * Only called when inspect is set
    */
     onInspectorReady?: (url: string) => void
+
+    /**
+   * Called with the executable and its arguments, as they are about to be
+   * spawned. For diagnostics (the saved output of a failed dry run records
+   * the command line); the secrets of a run travel in the environment, never
+   * in these arguments. An exception it throws is ignored.
+   */
+    onSpawn?: (command: readonly string[]) => void
 
     /**
    * Port for WebSocket synchronization server
@@ -530,6 +539,8 @@ function buildChildEnv(options: BunTestRunOptions, spawnDepth: number): Record<s
     // around and drives this runner again, that nested call can see how deep it
     // already is — see maxSpawnDepth.
     env[SPAWN_DEPTH_ENV] = String(spawnDepth + 1);
+    // The directory Stryker was started in belongs to Stryker's processes: a run nested in this child records its own.
+    delete env[PROJECT_DIR_ENV];
     if(options.profile) {
         delete env[PROFILE_ENV];
     }
@@ -679,6 +690,11 @@ async function spawnBunTests(options: BunTestRunOptions, spawnDepth: number): Pr
             cwd:      process.cwd(),
             detached: true,
         };
+        try {
+            options.onSpawn?.([options.bunPath, ...args]);
+        } catch{
+            // A diagnostic callback must never change how the run behaves: not whether the child is spawned, nor how the run ends.
+        }
         const childProcess = spawn(options.bunPath, args, spawnOpts);
         profile?.mark('spawned');
 

@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn } from '
 import { LIFELINE_FD_ENV } from '../../src/coverage/preload-logic.js';
 import { runBunTests, readSpawnDepth, killAllLiveChildren, ensureSignalCleanup, removeSignalCleanup, stripAnsi, SPAWN_DEPTH_ENV, DEFAULT_MAX_SPAWN_DEPTH } from '../../src/process-runner.js';
 import * as processRss from '../../src/utils/process-rss.js';
+import { PROJECT_DIR_ENV } from '../../src/utils/project-dir.js';
 import { mockSpawn, resetChildProcessMocks, mockKillProcessGroup, resetProcessGroupMocks } from '../test-preload.js';
 
 /**
@@ -130,6 +131,70 @@ describe('runBunTests', () => {
             );
             expect(result.exitCode).toBe(0);
             expect(result.timedOut).toBe(false);
+        });
+
+        it('reports the executable and the arguments it is about to spawn, before spawning, and nothing else', async () => {
+            const spawnedWith: (readonly string[])[] = [];
+            let spawnCallsWhenReported = -1;
+            const resultPromise = runBunTests({
+                bunPath:       '/opt/bun',
+                timeout:       5000,
+                bail:          true,
+                bunArgs:       ['--smol'],
+                testFiles:     ['/p/a.test.ts'],
+                syncToken:     'secret-token',
+                hitLimitToken: 'secret-hit-token',
+                onSpawn:       (command) => {
+                    spawnCallsWhenReported = mockSpawn.mock.calls.length;
+                    spawnedWith.push(command);
+                },
+            });
+            await Promise.resolve();
+            mockChildProcess.closeHandler?.(0);
+            await resultPromise;
+
+            expect(spawnedWith).toEqual([['/opt/bun', 'test', '--bail', '--smol', '/p/a.test.ts']]);
+            expect(spawnCallsWhenReported).toBe(0);
+            expect(JSON.stringify(spawnedWith)).not.toContain('secret');
+        });
+
+        it('does not hand the child the directory Stryker was started in: a run nested in it records its own', async () => {
+            const before = process.env[PROJECT_DIR_ENV];
+            process.env[PROJECT_DIR_ENV] = '/the/project';
+            try {
+                const resultPromise = runBunTests({ bunPath: 'bun', timeout: 5000 });
+                await Promise.resolve();
+                mockChildProcess.closeHandler?.(0);
+                await resultPromise;
+            } finally {
+                if(before === undefined) {
+                    delete process.env[PROJECT_DIR_ENV];
+                } else {
+                    // eslint-disable-next-line require-atomic-updates -- puts back the value this one test replaced
+                    process.env[PROJECT_DIR_ENV] = before;
+                }
+            }
+
+            const spawnEnv = mockSpawn.mock.calls[0]?.[2] as { env: Record<string, string | undefined> };
+            expect(PROJECT_DIR_ENV in spawnEnv.env).toBe(false);
+        });
+
+        it('spawns the child and returns its result as usual when the onSpawn callback throws', async () => {
+            const resultPromise = runBunTests({
+                bunPath: 'bun',
+                timeout: 5000,
+                onSpawn: () => {
+                    throw new Error('diagnostics must not change how a run behaves');
+                },
+            });
+            await Promise.resolve();
+            mockChildProcess.stdoutHandler?.(Buffer.from('out'));
+            mockChildProcess.closeHandler?.(0);
+
+            const result = await resultPromise;
+
+            expect(mockSpawn).toHaveBeenCalledTimes(1);
+            expect(result).toEqual(expect.objectContaining({ exitCode: 0, stdout: 'out', timedOut: false }));
         });
 
         it('should collect stdout output', async () => {
@@ -2547,6 +2612,13 @@ describe('runBunTests', () => {
         describe('stripAnsi', () => {
             it('removes CSI sequences', () => {
                 expect(stripAnsi('\u001B[2mws://x\u001B[0m')).toBe('ws://x');
+            });
+
+            it('leaves the colon form of a colour, and CSI sequences with < = > parameters, as they are: what result scoring reads depends on it', () => {
+                // These are what stripAnsi did before the diagnostics were added; the diagnostics have a stripper of their own.
+                expect(stripAnsi('\u001B[38:2::255:0:0mname\u001B[0m')).toBe('\u001B[38:2::255:0:0mname');
+                expect(stripAnsi('\u001B[4:3munderlined\u001B[4:0m')).toBe('\u001B[4:3munderlined\u001B[4:0m');
+                expect(stripAnsi('a\u001B[<1;2Mb\u001B[>4;1mc\u001B[=7hd')).toBe('a\u001B[<1;2Mb\u001B[>4;1mc\u001B[=7hd');
             });
 
             it('removes an OSC-8 hyperlink wrapper', () => {

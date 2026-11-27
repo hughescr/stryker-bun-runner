@@ -95,6 +95,11 @@ export const strykerValidationSchema = {
                     description: 'Maximum `bun test` spawn nesting depth before the runner refuses to spawn (default: 1). Guards against runaway recursion when a run spawned by this runner ends up spawning another one. Raise to 2 only if your own tests drive this runner.',
                     'default':   1,
                 },
+                dryRunOutputFile: {
+                    type:        'string',
+                    minLength:   1,
+                    description: 'A file to write the dry run\'s complete `bun test` output (stdout and stderr) to when the dry run\'s data-completeness check fails; without it nothing is written. A relative path resolves against the directory Stryker was started in, not the sandbox. The file is replaced by each failure and created with mode 0600. Colour codes, inspector addresses and this run\'s tokens are removed from it; anything else the tests print is saved as printed, so check it before sharing it.',
+                },
             },
             additionalProperties: false,
         },

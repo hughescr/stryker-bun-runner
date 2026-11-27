@@ -439,9 +439,56 @@ failing tests is reported as such, and Stryker stops on it.
 | `coverage was recorded under <N> test id(s) that this dry run does not report as tests` | coverage Stryker would ignore | a naming disagreement inside the runner: please report it |
 | `<N> TestReporter.found event(s) reused a test id already seen` | a test merged into another under one id | Bun's `TestReporter` id collision |
 | `<N> test(s) or describe block(s) name a parent describe block whose TestReporter.found event never arrived` | the describe path of those tests' names, which mutant runs need to select them | a lost `TestReporter.found` event |
-| `bun's console summary reported <N> failing test(s), but none of them could be attributed to an individual test` | every failure in the run | a test file that fails to load, such as an unresolvable import (the message includes the end of stderr) |
+| `bun's console summary reported <N> failing test(s), but none of them could be attributed to an individual test` | every failure in the run | an error raised outside any test, which the message shows as bun's `Unhandled error between tests` blocks, first block first, with the file and eager module a stack frame points at when there is one; or, when stderr holds no such block, a test file that fails to load, such as an unresolvable import (the message then includes the end of stderr). The blocks are bounded as a safety net: at most 20 blocks and 16000 characters in all. When that forces text out, source-snippet lines (each cut to 300 characters) go first, then later blocks the message does not refer to, last first, then the end of each remaining block, always with a note of what was left out; error and stack-frame lines are never cut otherwise |
 | `bun printed no test summary (no ' N pass' or ' N fail' lines): the test process most likely exited before it finished` | every test after the point where the process left, and their coverage; when this applies it is the only problem listed | a test or hook called `process.exit`, or the process crashed |
 | `<N> test(s) ended with a status this runner does not recognise` | those tests' results | a Bun release whose inspector protocol reports a status this runner does not know: please report it |
+
+The message is bounded (at most 20 error blocks and 16000 characters), so a user who needs
+everything bun printed names a file in the `bun.dryRunOutputFile` option. Without it nothing is
+written, and the message ends with a line of its own saying which option to set. With it, whatever
+reason fails the dry run, the runner writes the bun child's complete stdout and stderr to exactly
+that path and ends the message with `Full output of the bun test process was saved to <absolute
+path>.` (the path with any control characters written out). If the file cannot be written, that
+line says so and why, in one line; the completeness error itself is never changed, and nothing the
+save does can throw into the gate. Nothing is written for a dry run that does not fail the
+completeness gate.
+
+The file is the user's choice, so there is no directory, naming or cleanup scheme. Each failure
+replaces it atomically: the text goes to a new file in the same directory (created exclusively,
+mode 0600, under a random name), which is then renamed over the target. So an existing file is
+never truncated in place (a hard link to it keeps the old content), a write that fails leaves the
+previous log as it was, saves at once each leave one complete log (the last rename wins, with
+several workers or runs on one path), and the result has mode 0600 whatever the mode of the file it
+replaces. Missing parent directories are created and a symbolic link in a parent directory is
+followed; a symbolic link, a directory or another non-regular file at the final path component is
+refused, not replaced. The only file the runner ever removes is its own temporary file. The save
+gets 5 seconds: it is awaited before the error is returned, and a slow file system must not push
+the dry run past Stryker's timeout (turning the error into a Timeout), so after 5 seconds the last
+line says saving took too long, the error goes out, and the abandoned save removes its temporary
+file instead of replacing the target when it finishes.
+
+A relative path resolves against the directory Stryker was started in, never the sandbox, which
+is deleted when the run ends: Stryker offers a plugin no option for that directory, so the plugin
+records its working directory in an environment variable when it is loaded. In any process that is
+not a Stryker worker (one without `STRYKER_MUTATOR_WORKER`, which Stryker sets in each worker it
+forks) that replaces whatever value was there, so a stale one left in the user's shell decides
+nothing. A worker (which inherits the main process's record) keeps an inherited absolute value, and
+otherwise records its own directory when it loads the plugin (Stryker's worker loads the plugins
+before it changes into the sandbox). The bun children the runner spawns do not get the record, so a
+run nested in one records its own. `inPlace` changes nothing, since the working directory is then
+the project.
+
+The file starts with a header (what it is, the time, Bun's version, the working directory the child
+was spawned in, the Bun command line, how the process ended, whether the capture was complete),
+then holds stdout and stderr, each under its own heading. Removed from it: ANSI colour codes, the
+paths of inspector `ws://` addresses, the fragment of `debug.bun.sh` links and the run's sync token;
+the same removal applies to everything the message shows of stderr, and to the header. Nothing else
+is removed: whatever the tests or the command line print, credentials included, is saved as
+printed, so check the file before sharing it or collecting it in CI. Each stream is kept whole up to
+16 Mi (16 777 216) characters; a longer one keeps its first and last halves, with a marker where the
+middle was cut and a line in the header saying so. When the runner stopped reading before the
+child's output closed (a process the child started held it open), the header says the capture is
+incomplete instead of saying the output was saved in full.
 
 When the inspector socket also closed before the runner expected it, the message adds that as
 context; on its own that is routine and never fails a dry run. If a cause is in your suite, fix

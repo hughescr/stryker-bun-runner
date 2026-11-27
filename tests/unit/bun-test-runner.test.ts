@@ -23,7 +23,9 @@ import type { TestInfo } from '../../src/inspector/types.js';
 import * as processRunner from '../../src/process-runner.js';
 import * as bunVersion from '../../src/utils/bun-version.js';
 import * as bunfigSanitizer from '../../src/utils/bunfig-sanitizer.js';
+import * as dryRunOutputLog from '../../src/utils/dry-run-output-log.js';
 import * as privateTempDir from '../../src/utils/private-temp-dir.js';
+import { getProjectDirectory } from '../../src/utils/project-dir.js';
 import * as syncServerModule from '../../src/utils/sync-server.js';
 import * as testFileDiscovery from '../../src/utils/test-file-discovery.js';
 import {
@@ -35,7 +37,7 @@ import {
     TWO_FILES_SUBTRACTS_WRONG_REPORT,
     TWO_FILES_THROWS_REPORT
 } from '../helpers/bun-output-fixtures.js';
-import { runUntilSettled, trackTimers } from '../helpers/fake-clock.js';
+import { nextMacrotask as yieldToIo, runUntilSettled, trackTimers } from '../helpers/fake-clock.js';
 import { mockRename, mockWriteFile, resetAllMocks, resetFsMocks } from '../test-preload.js';
 
 // Captured at module load time, BEFORE any `spyOn(coverageMapper, 'mapCoverageToInspectorIds')`
@@ -57,6 +59,9 @@ function expectedRunTempDir(cwd: string = process.cwd(), ppid: number = process.
     const hash = createHash('sha256').update(`${cwd}:${ppid}`).digest('hex').slice(0, 16);
     return path.join(baseDir, `stryker-bun-runner-${process.getuid!()}-${privateTempDir.pidSpace().tag}-${ppid}-${hash}-0`);
 }
+
+/** The last line of a completeness error when no bun.dryRunOutputFile option is set. */
+const OUTPUT_FILE_HINT_LINE = 'To save the full output of the bun test process when this happens, set the bun.dryRunOutputFile option to a file path in your Stryker configuration and run again.';
 
 // The real resolveRunTempDir, captured before any spy replaces the namespace export, so
 // the real-fs tests can inject a base directory while keeping the real resolution.
@@ -142,6 +147,7 @@ describe('BunTestRunner', () => {
     let ensurePrivateDirSpy: ReturnType<typeof spyOn>;
     let resolveRunTempDirSpy: ReturnType<typeof spyOn>;
     let writePrivateFileSpy: ReturnType<typeof spyOn>;
+    let saveDryRunOutputSpy: ReturnType<typeof spyOn>;
 
     beforeEach(() => {
         // Note: Global fake timers cause tests to hang when running full suite
@@ -286,6 +292,11 @@ describe('BunTestRunner', () => {
         writePrivateFileSpy = spyOn(privateTempDir, 'writePrivateFile').mockImplementation(
             (file: string, data: string) => fsPromises.writeFile(file, data, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
         );
+
+        // A failed dry run with bun.dryRunOutputFile set writes bun's whole output (real-fs writes, which hang under
+        // fake timers). Here the save always succeeds, at the path it was given; tests/unit/dry-run-output-log.test.ts
+        // covers the real thing. Every test that expects no save asserts that this spy was not called.
+        saveDryRunOutputSpy = spyOn(dryRunOutputLog, 'saveDryRunOutput').mockImplementation((file: string) => Promise.resolve({ path: file }));
     });
 
     afterEach(async () => {
@@ -325,6 +336,8 @@ describe('BunTestRunner', () => {
         resolveRunTempDirSpy.mockRestore();
 
         writePrivateFileSpy.mockRestore();
+
+        saveDryRunOutputSpy.mockRestore();
 
         // Safety net for ad-hoc spies created inline within individual test bodies
         jest.restoreAllMocks();
@@ -4901,6 +4914,59 @@ tests/example.test.ts:
                     // 'does not double-message' test), so this is the only place the
                     // cause — the unresolvable import — is still visible.
                     expect(result.errorMessage).toContain('x'.repeat(500));
+                }
+            });
+
+            it('MISMATCH: names the eager module a stack frame of bun\'s unhandled-error block points at, and shows the block instead of the stderr tail', async () => {
+                const rule = '-------------------------------';
+                const stderr = [
+                    'src/a.test.ts:',
+                    '# Unhandled error between tests',
+                    rule,
+                    'error: boom',
+                    '      at <anonymous> (/abs/src/main.tsx:206:98)',
+                    rule,
+                    '',
+                    '# Unhandled error between tests',
+                    rule,
+                    'error: Cannot call beforeAll() after the test run has completed',
+                    '      at /abs/src/a.test.ts:3:1',
+                    rule,
+                    '(pass) later test',
+                ].join('\n');
+                mockProcessResult({ exitCode: 1, stdout: '1 tests failed:\n 1 pass\n 1 fail', stderr });
+                mockInspectorClient.getTests.mockReturnValue([{ id: 1, name: 'test1', fullName: 'test1', type: 'test', status: 'pass' }] as TestInfo[]);
+                mockInspectorClient.getExecutionOrder.mockReturnValue([1]);
+                resolveEagerModulesFromGlobsSpy.mockResolvedValue(['/abs/src/other.ts', '/abs/src/main.tsx']);
+
+                const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                await runner.init();
+                const result = await runner.dryRun();
+
+                expect(result.status).toBe(DryRunStatus.Error);
+                if(result.status === DryRunStatus.Error) {
+                    expect(result.errorMessage).toContain('bun\'s stderr holds 2 "Unhandled error between tests" block(s)');
+                    expect(result.errorMessage).toContain('`Cannot call beforeAll() after the test run has completed` for test file /abs/src/a.test.ts (block 2).');
+                    expect(result.errorMessage).toContain('Stack frames point at /abs/src/main.tsx (block 1). The module(s) named here are in the list of files this run\'s coverage preload imports');
+                    expect(result.errorMessage).not.toContain('Last 500 chars of stderr');
+                }
+            });
+
+            it('MISMATCH: names no eager module when the runner has not resolved any (no init), whatever a frame of bun\'s unhandled-error block reads', async () => {
+                const rule = '-------------------------------';
+                const stderr = ['# Unhandled error between tests', rule, 'error: boom', '      at Stryker was here:1:1', rule].join('\n');
+                mockProcessResult({ exitCode: 1, stdout: '1 tests failed:\n 1 pass\n 1 fail', stderr });
+                mockInspectorClient.getTests.mockReturnValue([{ id: 1, name: 'test1', fullName: 'test1', type: 'test', status: 'pass' }] as TestInfo[]);
+                mockInspectorClient.getExecutionOrder.mockReturnValue([1]);
+
+                const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                const result = await runner.dryRun();
+
+                expect(result.status).toBe(DryRunStatus.Error);
+                if(result.status === DryRunStatus.Error) {
+                    expect(result.errorMessage).toContain('bun\'s stderr holds 1 "Unhandled error between tests" block(s)');
+                    expect(result.errorMessage).toContain('    error: boom\n          at Stryker was here:1:1');
+                    expect(result.errorMessage).not.toContain('Stack frames point');
                 }
             });
 
@@ -11426,8 +11492,332 @@ error: Third failure message
               + 'missing or credited to the wrong tests, so it is reported as an error instead, and the test registry has NOT '
               + 'been persisted. If a cause named above is in your test suite, fix it there; otherwise re-run the dry run, and '
               + 'if this recurs, please report it at https://github.com/hughescr/stryker-bun-runner/issues with this message, '
-              + 'your bun version and a debug log (logLevel: \'debug\').';
+              + `your bun version and a debug log (logLevel: 'debug').\n${OUTPUT_FILE_HINT_LINE}`;
         }
+
+        describe('the complete output of a failed dry run (the bun.dryRunOutputFile option)', () => {
+            const LOST_TEST = 'bun\'s summary counts 5 passing test(s), but the Bun inspector reported 4: test events were lost or merged on the way from bun to the runner';
+
+            /** A dry run that fails the gate (bun counted a fifth passing test the inspector never reported), with bun's child as `child`. */
+            async function failingDryRun(options: Record<string, unknown>, child: Record<string, unknown> = {}): Promise<{ status: DryRunStatus, errorMessage?: string }> {
+                mockRunBunTests.mockImplementation((runOptions: { onInspectorReady?: (url: string) => void, onSpawn?: (command: readonly string[]) => void }) => {
+                    runOptions.onSpawn?.(['/usr/bin/bun', 'test', '--inspect=127.0.0.1:0']);
+                    runOptions.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                    return Promise.resolve({ exitCode: 0, signal: null, stdout: ' 5 pass\n 0 fail\n', stderr: 'noise on stderr', timedOut: false, ...child });
+                });
+                mockInspectorClient.getTests.mockReturnValue(healthyHierarchy(4));
+                mockInspectorClient.getExecutionOrder.mockReturnValue([1, 2, 3, 4]);
+                const runner = new BunTestRunner(mockLogger, options as unknown as StrykerOptions);
+                await runner.init();
+                return runner.dryRun();
+            }
+
+            it('writes nothing without the option, and ends the message with one line saying which option to set', async () => {
+                const result = await failingDryRun({});
+
+                expect(saveDryRunOutputSpy).not.toHaveBeenCalled();
+                expect(result).toEqual({ status: DryRunStatus.Error, errorMessage: gateError(LOST_TEST) });
+                expect(result.errorMessage?.split('\n').at(-1)).toBe(OUTPUT_FILE_HINT_LINE);
+                expect(result.errorMessage?.split('\n')).toHaveLength(2);
+            });
+
+            it('treats an empty option as unset', async () => {
+                const result = await failingDryRun({ bun: { dryRunOutputFile: '' } });
+
+                expect(saveDryRunOutputSpy).not.toHaveBeenCalled();
+                expect(result.errorMessage?.split('\n').at(-1)).toBe(OUTPUT_FILE_HINT_LINE);
+            });
+
+            it('with the option, writes the whole output to exactly the absolute path given, and ends the message with that path on a line of its own', async () => {
+                const result = await failingDryRun({ bun: { dryRunOutputFile: '/logs/bun-output.log' } });
+
+                expect(saveDryRunOutputSpy).toHaveBeenCalledTimes(1);
+                expect(saveDryRunOutputSpy).toHaveBeenCalledWith('/logs/bun-output.log', {
+                    stdout:           ' 5 pass\n 0 fail\n',
+                    stderr:           'noise on stderr',
+                    command:          ['/usr/bin/bun', 'test', '--inspect=127.0.0.1:0'],
+                    cwd:              process.cwd(),
+                    bunVersion:       '1.4.2',
+                    exitCode:         0,
+                    signal:           null,
+                    outputIncomplete: false,
+                    secrets:          ['run-token'],
+                }, { signal: expect.any(AbortSignal) as unknown as AbortSignal });
+                expect(result.errorMessage?.split('\n').at(-1)).toBe('Full output of the bun test process was saved to /logs/bun-output.log.');
+                expect(result.errorMessage?.split('\n')).toHaveLength(2);
+                expect(mockLogger.error).toHaveBeenCalledWith('%s', result.errorMessage);
+            });
+
+            it('resolves a relative path against the directory Stryker was started in, not the worker\'s working directory', async () => {
+                const result = await failingDryRun({ bun: { dryRunOutputFile: 'reports/bun-output.log' } });
+
+                const expected = path.resolve(getProjectDirectory(), 'reports', 'bun-output.log');
+                expect(saveDryRunOutputSpy.mock.calls[0]?.[0]).toBe(expected);
+                expect(result.errorMessage?.split('\n').at(-1)).toBe(`Full output of the bun test process was saved to ${expected}.`);
+            });
+
+            it('says the output capture was incomplete when the runner stopped reading before the child\'s output closed', async () => {
+                await failingDryRun({ bun: { dryRunOutputFile: '/logs/out.log' } }, { outputIncomplete: true });
+
+                expect(saveDryRunOutputSpy.mock.calls[0]?.[1]).toEqual(expect.objectContaining({ outputIncomplete: true }));
+            });
+
+            it('names the path with its control characters written out, so it cannot split the last line (item 6)', async () => {
+                saveDryRunOutputSpy.mockResolvedValue({ path: '/logs/a\nFull output of the bun test process was saved to /elsewhere\u001B[31m.log' });
+
+                const result = await failingDryRun({ bun: { dryRunOutputFile: '/logs/x.log' } });
+
+                expect(result.errorMessage?.split('\n')).toHaveLength(2);
+                expect(result.errorMessage?.split('\n').at(-1)).toBe(String.raw`Full output of the bun test process was saved to /logs/a\x0aFull output of the bun test process was saved to /elsewhere\x1b[31m.log.`);
+            });
+
+            it('says in one line why the output could not be saved, and still reports the completeness error whole', async () => {
+                saveDryRunOutputSpy.mockResolvedValue({ error: 'EACCES: permission denied, open \'/x\'' });
+
+                const result = await failingDryRun({ bun: { dryRunOutputFile: '/x/out.log' } });
+
+                expect(result).toEqual({
+                    status:       DryRunStatus.Error,
+                    errorMessage: gateError(LOST_TEST).replace(OUTPUT_FILE_HINT_LINE, 'Full output of the bun test process could not be saved: EACCES: permission denied, open \'/x\'.'),
+                });
+            });
+
+            it('survives a save that rejects, or throws before it returns a promise, reporting the completeness error and the reason (item 2)', async () => {
+                saveDryRunOutputSpy.mockRejectedValue(new Error('rejected: the sandbox is gone'));
+                const rejected = await failingDryRun({ bun: { dryRunOutputFile: '/x/out.log' } });
+
+                saveDryRunOutputSpy.mockImplementation(() => {
+                    throw new Error('threw\nin two lines');
+                });
+                const thrown = await failingDryRun({ bun: { dryRunOutputFile: '/x/out.log' } });
+
+                expect(rejected).toEqual({ status: DryRunStatus.Error, errorMessage: gateError(LOST_TEST).replace(OUTPUT_FILE_HINT_LINE, 'Full output of the bun test process could not be saved: rejected: the sandbox is gone.') });
+                expect(thrown).toEqual({ status: DryRunStatus.Error, errorMessage: gateError(LOST_TEST).replace(OUTPUT_FILE_HINT_LINE, 'Full output of the bun test process could not be saved: threw in two lines.') });
+            });
+
+            it('puts the reason of a save that throws on one line, each run of whitespace as a single space and none around it', async () => {
+                saveDryRunOutputSpy.mockImplementation(() => {
+                    throw new Error('\n  threw\n\n  in   several\t\tlines \n');
+                });
+
+                const thrown = await failingDryRun({ bun: { dryRunOutputFile: '/x/out.log' } });
+
+                expect(thrown).toEqual({ status: DryRunStatus.Error, errorMessage: gateError(LOST_TEST).replace(OUTPUT_FILE_HINT_LINE, 'Full output of the bun test process could not be saved: threw in several lines.') });
+            });
+
+            it('survives a failure that cannot be converted to text, in the save and in the runner (item 5)', async () => {
+                saveDryRunOutputSpy.mockRejectedValue(Object.create(null));
+                const rejected = await failingDryRun({ bun: { dryRunOutputFile: '/x/out.log' } });
+
+                saveDryRunOutputSpy.mockImplementation(() => {
+                    throw Object.create(null);
+                });
+                const thrown = await failingDryRun({ bun: { dryRunOutputFile: '/x/out.log' } });
+
+                const line = 'Full output of the bun test process could not be saved: an error that cannot be converted to text.';
+                expect(rejected).toEqual({ status: DryRunStatus.Error, errorMessage: gateError(LOST_TEST).replace(OUTPUT_FILE_HINT_LINE, line) });
+                expect(thrown).toEqual({ status: DryRunStatus.Error, errorMessage: gateError(LOST_TEST).replace(OUTPUT_FILE_HINT_LINE, line) });
+            });
+
+            describe('the save has a time limit, so it cannot push the dry run past Stryker\'s timeout (item 3)', () => {
+                const result = { exitCode: 0, signal: null, stdout: 'out', stderr: 'err' };
+                const spawnInfo = { command: ['bun', 'test'], cwd: '/spawned', syncToken: 'run-token' };
+                interface Internals {
+                    saveFailedDryRunOutput: (r: typeof result, s: typeof spawnInfo) => Promise<string>
+                }
+
+                it('gives up after 5 seconds, with a last line saying the save took too long, and tells the save to stop', async () => {
+                    jest.useFakeTimers();
+                    const timers = trackTimers();
+                    try {
+                        saveDryRunOutputSpy.mockImplementation(() => new Promise<never>(() => {
+                            // never settles
+                        }));
+                        const runner = new BunTestRunner(mockLogger, { bun: { dryRunOutputFile: '/x/out.log' } } as unknown as StrykerOptions);
+
+                        const line = (runner as unknown as Internals).saveFailedDryRunOutput(result, spawnInfo);
+                        jest.advanceTimersByTime(4999);
+                        await yieldToIo();
+                        expect(Bun.peek.status(line)).toBe('pending');
+                        jest.advanceTimersByTime(1);
+
+                        expect(await line).toBe('Full output of the bun test process could not be saved: saving took longer than 5 seconds.');
+                        expect(timers.delays).toEqual([5000]);
+                        expect(timers.pending()).toBe(0);
+                        const signal = (saveDryRunOutputSpy.mock.calls[0]?.[2] as { signal: AbortSignal }).signal;
+                        expect(signal.aborted).toBe(true);
+                    } finally {
+                        timers.restore();
+                    }
+                });
+
+                it('leaves nothing unhandled when the abandoned save fails afterwards', async () => {
+                    jest.useFakeTimers();
+                    const timers = trackTimers();
+                    try {
+                        let failLater: (reason: Error) => void = (_reason: Error) => undefined;
+                        saveDryRunOutputSpy.mockImplementation(() => new Promise((_resolve, reject) => {
+                            failLater = reject;
+                        }));
+                        const runner = new BunTestRunner(mockLogger, { bun: { dryRunOutputFile: '/x/out.log' } } as unknown as StrykerOptions);
+                        const line = (runner as unknown as Internals).saveFailedDryRunOutput(result, spawnInfo);
+                        jest.advanceTimersByTime(5000);
+                        await line;
+
+                        failLater(new Error('failed after it was abandoned'));
+                        await yieldToIo();
+                        await yieldToIo();
+
+                        // An unhandled rejection would have failed this test run before it got here.
+                        expect(Bun.peek.status(line)).toBe('fulfilled');
+                    } finally {
+                        timers.restore();
+                    }
+                });
+
+                it('arms one timer for a save that finishes in time, and clears it', async () => {
+                    jest.useFakeTimers();
+                    const timers = trackTimers();
+                    try {
+                        const runner = new BunTestRunner(mockLogger, { bun: { dryRunOutputFile: '/x/out.log' } } as unknown as StrykerOptions);
+
+                        const line = await (runner as unknown as Internals).saveFailedDryRunOutput(result, spawnInfo);
+
+                        expect(line).toBe('Full output of the bun test process was saved to /x/out.log.');
+                        expect(timers.delays).toEqual([5000]);
+                        expect(timers.pending()).toBe(0);
+                    } finally {
+                        timers.restore();
+                    }
+                });
+
+                it('arms no timer when no option is set', async () => {
+                    jest.useFakeTimers();
+                    const timers = trackTimers();
+                    try {
+                        const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+
+                        expect(await (runner as unknown as Internals).saveFailedDryRunOutput(result, spawnInfo)).toBe(OUTPUT_FILE_HINT_LINE);
+                        expect(timers.delays).toEqual([]);
+                    } finally {
+                        timers.restore();
+                    }
+                });
+            });
+
+            it('removes the run\'s token from the reason the save failed for', async () => {
+                saveDryRunOutputSpy.mockRejectedValue(new Error('cannot write run-token\u001B[31m'));
+
+                const result = await failingDryRun({ bun: { dryRunOutputFile: '/x/out.log' } });
+
+                expect(result.errorMessage?.split('\n').at(-1)).toBe(String.raw`Full output of the bun test process could not be saved: cannot write [redacted]\x1b[31m.`);
+            });
+
+            it('uses the working directory captured at spawn, not the one it finds when it saves: the sandbox may be gone by then (item 2)', async () => {
+                const cwdSpy = spyOn(process, 'cwd');
+                const spawnCwd = process.cwd();
+                mockRunBunTests.mockImplementation((runOptions: { onInspectorReady?: (url: string) => void, onSpawn?: (command: readonly string[]) => void }) => {
+                    runOptions.onSpawn?.(['bun', 'test']);
+                    runOptions.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                    return Promise.resolve({ exitCode: 0, stdout: ' 5 pass\n 0 fail\n', stderr: '', timedOut: false });
+                });
+                // The sandbox directory goes away just as the gate decides to fail the run: from then on, anything that asks for it fails.
+                findDryRunDataLossSpy.mockImplementation(() => {
+                    cwdSpy.mockImplementation(() => {
+                        throw new Error('the sandbox directory is gone');
+                    });
+                    return [LOST_TEST];
+                });
+                mockInspectorClient.getTests.mockReturnValue(healthyHierarchy(4));
+                mockInspectorClient.getExecutionOrder.mockReturnValue([1, 2, 3, 4]);
+
+                try {
+                    const runner = new BunTestRunner(mockLogger, { bun: { dryRunOutputFile: '/x/out.log' } } as unknown as StrykerOptions);
+                    await runner.init();
+
+                    const result = await runner.dryRun();
+
+                    expect(result.status).toBe(DryRunStatus.Error);
+                    expect(saveDryRunOutputSpy.mock.calls[0]?.[1]).toEqual(expect.objectContaining({ cwd: spawnCwd }));
+                } finally {
+                    cwdSpy.mockRestore();
+                }
+            });
+
+            describe('writes nothing when the gate does not fail the run, for each condition that makes it fail (item 3)', () => {
+                const option = { bun: { dryRunOutputFile: '/logs/out.log' } };
+
+                async function run(stdout: string, tests: TestInfo[], order: number[], { stderr = '', exitCode = 0 } = {}): Promise<{ status: DryRunStatus }> {
+                    mockRunBunTests.mockImplementation((runOptions: { onInspectorReady?: (url: string) => void }) => {
+                        runOptions.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                        return Promise.resolve({ exitCode, stdout, stderr, timedOut: false });
+                    });
+                    mockInspectorClient.getTests.mockReturnValue(tests);
+                    mockInspectorClient.getExecutionOrder.mockReturnValue(order);
+                    const runner = new BunTestRunner(mockLogger, option as unknown as StrykerOptions);
+                    await runner.init();
+                    return runner.dryRun();
+                }
+
+                const failedTest: TestInfo = { id: 1, name: 'my test', fullName: 'Suite > my test', type: 'test', status: 'fail', error: { message: 'expected true to be false' } };
+
+                it('a healthy run is Complete and saves nothing', async () => {
+                    const result = await run(' 4 pass\n 0 fail\n', healthyHierarchy(4), [1, 2, 3, 4]);
+
+                    expect(result.status).toBe(DryRunStatus.Complete);
+                    expect(saveDryRunOutputSpy).not.toHaveBeenCalled();
+                });
+
+                it('a run with a failing test is Complete (Stryker stops on it) even if the records also disagree, and saves nothing', async () => {
+                    const result = await run(' 1 pass\n 1 fail\n', [failedTest, { id: 2, name: 't2', fullName: 't2', type: 'test', status: 'pass' }], [1, 2], { exitCode: 1 });
+
+                    expect(result.status).toBe(DryRunStatus.Complete);
+                    expect(saveDryRunOutputSpy).not.toHaveBeenCalled();
+                });
+
+                it('a run with a failing test saves nothing even when bun counted failures nothing accounts for', async () => {
+                    const result = await run(' 0 pass\n 3 fail\n', [failedTest], [1], { exitCode: 1 });
+
+                    expect(result.status).toBe(DryRunStatus.Complete);
+                    expect(saveDryRunOutputSpy).not.toHaveBeenCalled();
+                });
+
+                it('a run that fails because of lost test events saves the output once', async () => {
+                    const result = await run(' 5 pass\n 0 fail\n', healthyHierarchy(4), [1, 2, 3, 4]);
+
+                    expect(result.status).toBe(DryRunStatus.Error);
+                    expect(saveDryRunOutputSpy).toHaveBeenCalledTimes(1);
+                });
+
+                it('a run that fails because bun counted failures nothing accounts for saves the output once', async () => {
+                    const result = await run(' 4 pass\n 1 fail\n', healthyHierarchy(4), [1, 2, 3, 4], { stderr: 'x'.repeat(600), exitCode: 1 });
+
+                    expect(result.status).toBe(DryRunStatus.Error);
+                    expect(saveDryRunOutputSpy).toHaveBeenCalledTimes(1);
+                });
+
+                it('a run that fails because bun printed no summary saves the output once', async () => {
+                    const result = await run('', healthyHierarchy(4), [1, 2, 3, 4]);
+
+                    expect(result.status).toBe(DryRunStatus.Error);
+                    expect(saveDryRunOutputSpy).toHaveBeenCalledTimes(1);
+                });
+            });
+        });
+
+        it('computes the failure reasons once for a healthy run', async () => {
+            findDryRunDataLossSpy.mockClear();
+            mockBunRun(' 4 pass\n 0 fail\n');
+            mockInspectorClient.getTests.mockReturnValue(healthyHierarchy(4));
+            mockInspectorClient.getExecutionOrder.mockReturnValue([1, 2, 3, 4]);
+            const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+            await runner.init();
+
+            await runner.dryRun();
+
+            expect(findDryRunDataLossSpy).toHaveBeenCalledTimes(1);
+            findDryRunDataLossSpy.mockClear();
+        });
 
         it('fails a run that lost a single test: bun counted one more passing test than the inspector reported (no slack)', async () => {
             mockBunRun(' 5 pass\n 0 fail\n');
