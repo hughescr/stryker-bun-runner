@@ -560,19 +560,24 @@ describe('WorkerProfiler and RunProfile', () => {
     });
 
     it('appends a summary per worker at dispose, with the dry run\'s share', async () => {
-        clock.at(0);
-        const dry = profiler.startRun('dry');
-        clock.at(400);
+        // The worker is created 50 ms into the clock (not at its zero), and the mutant
+        // runs together take longer than the dry run: a summary that added the worker's
+        // creation time to the clock origin with the wrong sign, or counted the
+        // non-dry runs as the dry run's time, would differ from these figures.
+        clock.at(50);
+        const worker = new WorkerProfiler(file, logger, clock, 4242);
+        const dry = worker.startRun('dry');
+        clock.at(250);
         dry.finish('complete');
-        const killed = profiler.startRun('mutant', '1');
-        clock.at(500);
+        const killed = worker.startRun('mutant', '1');
+        clock.at(350);
         killed.finish('killed');
-        clock.at(600);
-        const survived = profiler.startRun('mutant', '2');
-        clock.at(900);
+        clock.at(450);
+        const survived = worker.startRun('mutant', '2');
+        clock.at(950);
         survived.finish('survived');
-        clock.at(1000);
-        profiler.writeSummary();
+        clock.at(1050);
+        worker.writeSummary();
 
         const all = await lines();
         expect(all.map(line => line.type)).toEqual(['run', 'run', 'run', 'summary']);
@@ -582,20 +587,20 @@ describe('WorkerProfiler and RunProfile', () => {
             v:                 1,
             pid:               4242,
             runs:              3,
-            createdEpochMs:    1_000_000,
-            firstRunEpochMs:   1_000_000,
-            endEpochMs:        1_001_000,
+            createdEpochMs:    1_000_050,
+            firstRunEpochMs:   1_000_050,
+            endEpochMs:        1_001_050,
             wallMs:            1000,
             busyMs:            800,
-            dryRunMs:          400,
-            dryRunShareOfBusy: 0.5,
-            dryRunShareOfWall: 0.4,
+            dryRunMs:          200,
+            dryRunShareOfBusy: 0.25,
+            dryRunShareOfWall: 0.2,
         });
-        expect(summary.groups.mutant.totalMs).toEqual({ count: 2, sum: 400, mean: 200, p50: 100, p95: 300 });
+        expect(summary.groups.mutant.totalMs).toEqual({ count: 2, sum: 600, mean: 300, p50: 100, p95: 500 });
         expect(summary.groups.dry.runs).toBe(1);
 
         // The runs are forgotten once summarised: a second dispose adds nothing.
-        profiler.writeSummary();
+        worker.writeSummary();
         expect(await lines()).toHaveLength(4);
     });
 

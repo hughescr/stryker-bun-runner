@@ -94,12 +94,18 @@ export interface PidSpace {
     readonly known: boolean
 }
 
-/** The ids a Linux pid space is told apart by: this boot of this kernel, and the pid namespace. Throws without /proc. */
-function readLinuxPidSpaceIds(): string {
-    // eslint-disable-next-line n/no-sync -- read once per process (pidSpace memoizes it), on a path where the result is needed at once
-    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-    // eslint-disable-next-line n/no-sync -- as above
-    return `${bootId}:${readlinkSync('/proc/self/ns/pid')}`;
+/**
+ * The ids a Linux pid space is told apart by: this boot of this kernel, and the pid namespace. Throws without /proc.
+ * Exported for tests; `readFile` and `readLink` default to the real fs reads and are injectable so the paths and
+ * the combination can be checked on any platform.
+ */
+export function readLinuxPidSpaceIds(
+    readFile: (path: string, encoding: 'utf8') => string = readFileSync,
+    readLink: (path: string) => string = readlinkSync
+): string {
+    // The default readers are synchronous: read once per process (pidSpace memoizes it), on a path where the result is needed at once.
+    const bootId = readFile('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return `${bootId}:${readLink('/proc/self/ns/pid')}`;
 }
 
 /**
