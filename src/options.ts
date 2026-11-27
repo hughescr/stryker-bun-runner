@@ -135,6 +135,32 @@ export interface BunTestRunnerOptions {
    * @default 1
    */
     maxSpawnDepth?: number
+
+    /**
+   * A file to write the dry run's complete `bun test` output (stdout and stderr) to
+   * when the dry run's data-completeness check fails. Without it nothing is written,
+   * and the error message ends with a line saying to set this option and run again.
+   *
+   * A relative path resolves against the directory Stryker was started in (your
+   * project), not against Stryker's sandbox copy, which is deleted when the run ends;
+   * `inPlace` makes no difference. Missing parent directories are created, and a
+   * symbolic link in a parent directory is followed. Each failure replaces the file
+   * atomically (a new file beside it, mode 0600, renamed over it: an old file is never
+   * truncated in place, and a hard link to it keeps the old content; with several workers
+   * or runs, the last rename wins). A symbolic link, a directory or any other
+   * non-regular file at the path itself is refused. Saving is given a few seconds (5);
+   * if it takes longer the error is reported without it, and says so.
+   *
+   * Removed from the file: ANSI colour codes, the paths of inspector `ws://` addresses,
+   * the fragment of `debug.bun.sh` links and this run's tokens. Everything else the
+   * tests or the command line print, credentials included, is saved as printed:
+   * check the file before sharing it or collecting it in CI. Each stream is kept
+   * whole up to 16 Mi (16 777 216) characters; a longer one is cut in the middle,
+   * and the file says so.
+   *
+   * @example 'reports/bun-dry-run-output.log'
+   */
+    dryRunOutputFile?: string
 }
 
 /**

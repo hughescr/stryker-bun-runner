@@ -14,4 +14,8 @@ export { buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery } from 
 export { MutantWarnAggregator } from './mutant-warn-aggregator.js';
 export { TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst } from './likely-killer-order.js';
 export type { KillerRank, TestFileCoverageJson } from './likely-killer-order.js';
+export { saveDryRunOutput, errorText } from './dry-run-output-log.js';
+export type { DryRunOutput } from './dry-run-output-log.js';
+export { redactSecrets, cleanDiagnosticText, stripAnsiForDiagnostics, escapeControlCharacters } from './redact-secrets.js';
+export { getProjectDirectory, resolveAgainstProject, PROJECT_DIR_ENV } from './project-dir.js';
 export { ensurePrivateDir, resolveRunTempDir, touchRunTempDir, writePrivateFile, RUN_DIR_TOUCH_INTERVAL_MS, UnsafeTempDirError } from './private-temp-dir.js';

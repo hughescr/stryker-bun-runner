@@ -110,4 +110,20 @@ describe('failing tests in real bun 1.4.2 output, with and without FORCE_COLOR',
 
         expect(failedTests({ stdout: '', stderr })).toEqual([{ name: 'tests/a.test.ts > first', file: 'tests/a.test.ts' }]);
     });
+
+    describe('escape sequences stripAnsi does not take out stay in the parsed output, as they always did (the diagnostics strip more, with a stripper of their own)', () => {
+        it('does not read an error count from a summary line that follows a CSI sequence with a > parameter', () => {
+            const parsed = parseBunTestOutput('', ' 0 pass\n 0 fail\n\u001B[1>2m 1 error\nRan 0 tests across 1 file. [5.00ms]\n');
+
+            expect(parsed.summaryErrors).toBe(0);
+            expect(parsed.failed).toBe(0);
+        });
+
+        it('keeps a colon-form colour in the name of a failing test, as the inspector keeps it in the test id, so the two still match', () => {
+            const title = '\u001B[38:2::255:0:0mred title\u001B[0m';
+            const stderr = `src/a.test.ts:\n(fail) ${title} [1.00ms]\n\n 0 pass\n 1 fail\nRan 1 test across 1 file. [5.00ms]\n`;
+
+            expect(failedTests({ stdout: '', stderr })).toEqual([{ name: 'src/a.test.ts > \u001B[38:2::255:0:0mred title', file: 'src/a.test.ts' }]);
+        });
+    });
 });

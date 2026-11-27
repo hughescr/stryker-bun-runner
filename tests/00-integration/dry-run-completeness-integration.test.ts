@@ -98,7 +98,7 @@ describe('dry-run completeness gate (real bun children)', () => {
     let originalForceColor: string | undefined;
     const spies: { mockRestore: () => void }[] = [];
 
-    async function dryRun(testFiles: string[], logger: Logger = silentLogger): Promise<DryRunResult> {
+    async function dryRun(testFiles: string[], logger: Logger = silentLogger, bunOptions: Record<string, unknown> = {}): Promise<DryRunResult> {
         const runner = new BunTestRunner(logger, {
             bun: {
                 bunPath:          'bun',
@@ -106,6 +106,7 @@ describe('dry-run completeness gate (real bun children)', () => {
                 inspectorTimeout: 30_000,
                 maxSpawnDepth:    2, // under Stryker this suite is itself a depth-1 run
                 testFiles,
+                ...bunOptions,
             },
             coverageAnalysis: 'perTest',
             testRunner:       { name: 'bun' },
@@ -361,6 +362,36 @@ describe('dry-run completeness gate (real bun children)', () => {
         expect(message).toContain('1 test(s) reported a pass or fail result without a TestReporter.start event');
         expect(message).toContain('the coverage preload recorded 14 per-test coverage key(s), one per test run (retries included), but the Bun inspector reported 13 test start(s)');
     }, 60_000);
+
+    test('ends the message with the hint about bun.dryRunOutputFile, and writes no file, when the option is not set', async () => {
+        dropFirstEvent('handleTestStart', (_params, name) => name === 'plain');
+
+        const result = await dryRun([suiteFile]);
+
+        const hint = 'To save the full output of the bun test process when this happens, set the bun.dryRunOutputFile option to a file path in your Stryker configuration and run again.';
+        expect(result.status === DryRunStatus.Error ? result.errorMessage.split('\n').at(-1) : undefined).toBe(hint);
+    }, 120_000);
+
+    test('writes the real child\'s complete output to the file named by bun.dryRunOutputFile when it fails the dry run', async () => {
+        const outputFile = path.join(tempDir, 'nested', 'dir', 'bun-output.log');
+        dropFirstEvent('handleTestStart', (_params, name) => name === 'plain');
+
+        const result = await dryRun([suiteFile], silentLogger, { dryRunOutputFile: outputFile });
+
+        expect(result.status).toBe(DryRunStatus.Error);
+        const message = result.status === DryRunStatus.Error ? result.errorMessage : '';
+        expect(message.split('\n').at(-1)).toBe(`Full output of the bun test process was saved to ${outputFile}.`);
+        const text = await fsPromises.readFile(outputFile, 'utf8');
+        expect(text).toStartWith('stryker-bun-runner: output of the dry run\'s bun test process\n');
+        expect(text).toContain('\n===== stdout =====\n');
+        expect(text).toContain('\n===== stderr =====\n');
+        expect(text).toMatch(/Listening:\n {2}ws:\/\/127\.0\.0\.1:\d+\/\[redacted\]\n/);
+        expect(text).toMatch(/\n \d+ pass\n/);
+        expect(text).toMatch(/\nCommand: bun test --inspect=127\.0\.0\.1:0 /);
+        const written = await fsPromises.lstat(outputFile);
+        // eslint-disable-next-line no-bitwise -- the permission bits
+        expect(written.mode & 0o777).toBe(0o600);
+    }, 120_000);
 
     test('fails the dry run when a single TestReporter.end event is lost', async () => {
         dropFirstEvent('handleTestEnd', params => params.status === 'skip');

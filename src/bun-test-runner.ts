@@ -42,9 +42,10 @@ import { InspectorClient, type InspectorCloseInfo } from './inspector/index.js';
 import type { TestInfo } from './inspector/types.js';
 import type { StrykerBunOptions } from './options.js';
 import { parseBunTestOutput, type ParsedTestResults } from './parsers/console-parser.js';
+import { describeUnhandledErrors } from './parsers/unhandled-errors.js';
 import { runBunTests, stripAnsi, STDIO_CLOSE_GRACE_MS, type BunProcessResult } from './process-runner.js';
 import { createWorkerProfiler, mutantRunScope, profileInspectorHandlers, type RunProfile, type WorkerProfiler } from './run-profile.js';
-import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
+import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery, saveDryRunOutput, errorText, redactSecrets, cleanDiagnosticText, escapeControlCharacters, resolveAgainstProject, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
 
 /**
  * Event-driven wait for the inspector URL bun prints on startup.
@@ -311,6 +312,27 @@ function collectAbnormalDrainProblems(data: {
     }
     return problems;
 }
+
+/** What the dry run's message builders need to know about the child's spawn. */
+interface SpawnInfo {
+    /** The executable and arguments the child was spawned with, once it was. */
+    command?:  readonly string[]
+    /** The working directory the child was spawned in (captured then: the sandbox may be gone by the time a failure is reported). */
+    cwd:       string
+    /** The run's sync token, a secret that must not reach a message or a file. */
+    syncToken: string
+}
+
+/** `value` when it is a non-empty string, else undefined: the schema rejects an empty option, a partial options object may still carry one. */
+function nonEmptyString(value: unknown): string | undefined {
+    return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+/** How long the optional save of a failed dry run's output may take before the error goes out without it. */
+const SAVE_TIME_LIMIT_MS = 5000;
+
+/** The last line of a completeness error when no output file is configured. */
+const OUTPUT_FILE_HINT = 'To save the full output of the bun test process when this happens, set the bun.dryRunOutputFile option to a file path in your Stryker configuration and run again.';
 
 /**
  * Shape of the persisted dryRun registry file (version 2).
@@ -691,6 +713,8 @@ export class BunTestRunner implements TestRunner {
     private readonly maxChildRss?:        number;
     private readonly rssCheckIntervalMs?: number;
     private readonly maxSpawnDepth?:      number;
+    /** The file a failed dry run's complete output is written to (bun.dryRunOutputFile), as the user wrote it; undefined when none is configured. */
+    private readonly dryRunOutputFile?:   string;
     /** Stryker's coverageAnalysis from the Stryker options; DryRunOptions.coverageAnalysis wins when given. */
     private readonly coverageAnalysis?:   CoverageAnalysis;
     private preloadScriptPath?:           string;
@@ -774,6 +798,7 @@ export class BunTestRunner implements TestRunner {
         this.maxChildRss = bunOptions.maxChildRss;
         this.rssCheckIntervalMs = bunOptions.rssCheckIntervalMs;
         this.maxSpawnDepth = bunOptions.maxSpawnDepth;
+        this.dryRunOutputFile = nonEmptyString(bunOptions.dryRunOutputFile);
         // Treat empty array as undefined — an empty testFiles list is useless and
         // is most likely a configuration mistake.  getOrDiscoverTestFiles() will
         // auto-discover instead.  A warning is logged so the user is not surprised.
@@ -806,6 +831,7 @@ export class BunTestRunner implements TestRunner {
             maxChildRss:        this.maxChildRss,
             rssCheckIntervalMs: this.rssCheckIntervalMs,
             maxSpawnDepth:      this.maxSpawnDepth,
+            dryRunOutputFile:   this.dryRunOutputFile,
         });
 
         // Warn when absolute testFiles paths are used inside a Stryker sandbox.
@@ -1893,6 +1919,8 @@ export class BunTestRunner implements TestRunner {
             this.logTestFilesSource(listed, cwd);
             const testFiles = this.fitTestFiles(listed, this.explicitTestFilesSource(cwd));
 
+            // The command the child is spawned with, for the saved output of a failed dry run.
+            const spawned: { command?: readonly string[] } = {};
             // Start test process with callback to get inspector URL
             const testProcess = runBunTests({
                 bunPath:               this.bunPath,
@@ -1931,6 +1959,9 @@ export class BunTestRunner implements TestRunner {
                     );
                 },
                 onInspectorReady: inspectorUrlWaiter.onReady,
+                onSpawn:          (command) => {
+                    spawned.command = command;
+                },
                 profile,
             });
 
@@ -2001,10 +2032,10 @@ export class BunTestRunner implements TestRunner {
                     // this fires on a nontrivial fraction of clean runs and is NOT itself
                     // evidence of anything wrong; it is diagnostic context only, folded
                     // into the completeness gate's error message (never a standalone
-                    // trigger — see checkCompletenessGate's doc comment).
+                    // trigger — see findCompletenessProblems' doc comment).
                     onUnexpectedClose: (context) => {
                         this.logger.debug(
-                            'Inspector WebSocket closed while the run was still thought to be in progress (wsClosed=%s closeExpected=%s isClosing=%s closeCode=%s closeReason=%s closeWasClean=%s msFromLastFrameToClose=%s) — often benign; see checkCompletenessGate',
+                            'Inspector WebSocket closed while the run was still thought to be in progress (wsClosed=%s closeExpected=%s isClosing=%s closeCode=%s closeReason=%s closeWasClean=%s msFromLastFrameToClose=%s) — often benign; see findCompletenessProblems',
                             context.wsClosed, context.closeExpected, context.isClosing,
                             String(context.closeCode), String(context.closeReason), String(context.closeWasClean), String(context.msFromLastFrameToClose)
                         );
@@ -2217,6 +2248,7 @@ export class BunTestRunner implements TestRunner {
                 result, parsed, testHierarchy, executionOrder, totalElapsedMs,
                 { wasClosedUnexpectedly, closeInfo, duplicateFoundIdCount: collisionStats.duplicateFoundIdCount },
                 coverageAnalysis,
+                { command: spawned.command, cwd, syncToken: syncServer.token },
                 profile
             );
         } finally {
@@ -2269,13 +2301,14 @@ export class BunTestRunner implements TestRunner {
    * order and same early-return-on-gate-failure semantics as before.
    */
     private async buildGatedDryRunResult(
-        result:                { exitCode: number | null, stderr: string },
+        result:                { exitCode: number | null, signal?: NodeJS.Signals | null, stdout: string, stderr: string, outputIncomplete?: true },
         parsed:                ParsedTestResults,
         testHierarchy:         TestInfo[],
         executionOrder:        number[],
         totalElapsedMs:        number,
         inspectorState:        { wasClosedUnexpectedly: boolean, closeInfo: InspectorCloseInfo, duplicateFoundIdCount: number },
         coverageAnalysis:       CoverageAnalysis | undefined,
+        spawnInfo:              SpawnInfo,
         profile?:               RunProfile
     ): Promise<DryRunResult> {
         // 13. Collect and remap coverage data
@@ -2306,10 +2339,12 @@ export class BunTestRunner implements TestRunner {
             resultTestIds:         tests.map(t => t.id),
             duplicateFoundIdCount: inspectorState.duplicateFoundIdCount,
         };
-        const gateResult = this.checkCompletenessGate(facts, parsed.summaryFailed, inspectorState.wasClosedUnexpectedly, tests, inspectorState.closeInfo, result.stderr);
+        const gateReasons = this.findCompletenessProblems(facts, parsed.summaryFailed, tests, result.stderr, this.cachedEagerModules ?? [], [spawnInfo.syncToken]);
         profile?.at('gateChecked');
-        if(gateResult) {
-            return gateResult;
+        if(gateReasons.length > 0) {
+            // Only a run that fails here has anything to save; the message is bounded, the file is not.
+            const outputLine = await this.saveFailedDryRunOutput(result, spawnInfo);
+            return this.completenessError(gateReasons, inspectorState.wasClosedUnexpectedly, inspectorState.closeInfo, outputLine);
         }
 
         // Like the gate, before the registry is persisted: a dry run failed for missing
@@ -3323,6 +3358,65 @@ export class BunTestRunner implements TestRunner {
     }
 
     /**
+   * The last line of a completeness error, about bun's complete output: without a bun.dryRunOutputFile
+   * option, which option to set; with one, the file it was written to (absolute, control characters
+   * escaped) or in one line why it could not be written (see src/utils/dry-run-output-log.ts). The file
+   * is resolved against the directory Stryker was started in (src/utils/project-dir.ts), and the child's
+   * working directory is the one captured at spawn: the sandbox may be gone by now.
+   *
+   * Never throws or rejects, whatever fails inside it: it is optional, and must not hide or replace the
+   * completeness error it accompanies.
+   */
+    private async saveFailedDryRunOutput(
+        result:    { exitCode: number | null, signal?: NodeJS.Signals | null, stdout: string, stderr: string, outputIncomplete?: true },
+        spawnInfo: SpawnInfo
+    ): Promise<string> {
+        const secrets = [spawnInfo.syncToken];
+        const couldNotSave = (reason: string): string => `Full output of the bun test process could not be saved: ${escapeControlCharacters(redactSecrets(reason, secrets))}.`;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            if(this.dryRunOutputFile === undefined) {
+                return OUTPUT_FILE_HINT;
+            }
+            // The save is optional, and must not be able to push the dry run past Stryker's timeout, which would turn
+            // this error into a Timeout: it gets SAVE_TIME_LIMIT_MS, then the error goes out without it. The abandoned
+            // save is told to stop (it removes its temporary file instead of replacing the target), and its promise
+            // is subscribed to by the race, so a rejection of it later is handled.
+            const abandon = new AbortController();
+            const expired = new Promise<'expired'>((resolve) => {
+                timer = setTimeout(() => {
+                    abandon.abort();
+                    resolve('expired');
+                }, SAVE_TIME_LIMIT_MS);
+            });
+            const saved = await Promise.race([
+                saveDryRunOutput(resolveAgainstProject(this.dryRunOutputFile), {
+                    stdout:           result.stdout,
+                    stderr:           result.stderr,
+                    command:          spawnInfo.command,
+                    cwd:              spawnInfo.cwd,
+                    bunVersion:       this.bunVersion,
+                    exitCode:         result.exitCode,
+                    signal:           result.signal,
+                    outputIncomplete: result.outputIncomplete === true,
+                    secrets,
+                }, { signal: abandon.signal }),
+                expired,
+            ]);
+            if(saved === 'expired') {
+                return couldNotSave(`saving took longer than ${SAVE_TIME_LIMIT_MS / 1000} seconds`);
+            }
+            return 'path' in saved
+                ? `Full output of the bun test process was saved to ${escapeControlCharacters(redactSecrets(saved.path, secrets))}.`
+                : couldNotSave(saved.error);
+        } catch (error) {
+            return couldNotSave(errorText(error).replaceAll(/\s+/g, ' ').trim());
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    /**
    * Dry-run data-completeness gate.
    *
    * A dry run may only be reported Complete when every test bun ran, and every
@@ -3348,19 +3442,23 @@ export class BunTestRunner implements TestRunner {
    * a few ms after the drain acknowledgment on healthy runs. It is added to the
    * message only as context once the gate has already fired.
    *
-   * @returns A DryRunStatus.Error result if the gate fires, otherwise null.
+   * Computed once, here: the reasons the gate fails the run (empty when it does not), so that
+   * the caller saves bun's output and builds the message ({@link completenessError}) only
+   * for a run that fails, and a healthy one pays nothing for either.
+   *
+   * @returns The reasons the dry run fails, one sentence each; none when it does not.
    */
-    private checkCompletenessGate(
+    private findCompletenessProblems(
         facts:                  DryRunCompletenessFacts,
         summaryFailed:          number,
-        wasClosedUnexpectedly:  boolean,
         tests:                  readonly Pick<RunnerTestResult, 'status'>[],
-        closeInfo:              InspectorCloseInfo,
-        stderr:                 string
-    ): DryRunResult | null {
+        stderr:                 string,
+        eagerModules:           readonly string[],
+        secrets:                readonly string[] = []
+    ): string[] {
         // Stryker disable next-line MethodExpression,EqualityOperator: equivalent — .some() vs .find()!==undefined would produce the same boolean; the guard itself (skip the gate when any built test already Failed) is covered by 'gate does not evaluate when built tests contain failures'
         if(tests.some(t => t.status === TestStatus.Failed)) {
-            return null;
+            return [];
         }
 
         const reasons = findDryRunDataLoss(facts);
@@ -3373,22 +3471,42 @@ export class BunTestRunner implements TestRunner {
         // silently dropping every failure it contains — a suite with an unloadable
         // spec file then scores 100%.
         if(summaryFailed > 0) {
-            // The stderr tail is included here rather than left to
-            // warnOnUnidentifiedDryRunFailure: that warn is deliberately skipped once
-            // the gate fires (see its 'does not double-message' test), and for this
-            // signal stderr is the one datum that names the cause — the unresolvable
-            // import, the throwing module — so it must ride along with the error.
-            reasons.push(
-                `bun's console summary reported ${summaryFailed} failing test(s), but none of them could be `
-                + 'attributed to an individual test — a whole spec file that fails to load (e.g. an unresolvable '
-                + `import) produces exactly this shape. Last 500 chars of stderr:\n${stderr.slice(-500)}`
-            );
+            // Stderr is included here rather than left to warnOnUnidentifiedDryRunFailure:
+            // that warn is deliberately skipped once the gate fires (see its 'does not
+            // double-message' test), and for this signal stderr is the one datum that
+            // names the cause. Bun prints errors raised outside any test as "Unhandled
+            // error between tests" blocks at the TOP of stderr, far from the tail, so the
+            // blocks come first; the tail is only the fallback when there are none (e.g.
+            // an unresolvable import in a spec file).
+            const unattributed = `bun's console summary reported ${summaryFailed} failing test(s), but none of them could be attributed to an individual test`;
+            const unhandled = describeUnhandledErrors(stderr, eagerModules, secrets);
+            if(unhandled === undefined) {
+                reasons.push(
+                    `${unattributed} — a whole spec file that fails to load (e.g. an unresolvable import) can produce this shape, `
+                    + 'but no "Unhandled error between tests" block was found in bun\'s stderr to say what happened. '
+                    + `Last 500 chars of stderr:\n${cleanDiagnosticText(stderr, secrets).slice(-500)}`
+                );
+            } else {
+                reasons.push(`${unattributed}. ${unhandled}`);
+            }
         }
 
-        if(reasons.length === 0) {
-            return null;
-        }
+        return reasons;
+    }
 
+    /**
+   * The Error result for a failed completeness gate: `reasons` (from {@link findCompletenessProblems}), the
+   * inspector's unexpected close as context, the advice, and last, on a line of its own, `outputLine`
+   * (where bun's complete output was saved, or why it was not, or which option saves it). Logged
+   * through logger.error as well.
+   */
+    private completenessError(
+        problems:              readonly string[],
+        wasClosedUnexpectedly: boolean,
+        closeInfo:             InspectorCloseInfo,
+        outputLine:            string
+    ): DryRunResult {
+        const reasons = [...problems];
         if(wasClosedUnexpectedly) {
             // closeInfo.code is undefined whenever the close event itself never carried a code
             // (e.g. the mock/test path, or a WebSocket implementation that omits it) — distinct
@@ -3399,13 +3517,15 @@ export class BunTestRunner implements TestRunner {
             reasons.push(`the inspector WebSocket also closed unexpectedly (${closeDetail}), which is routine on its own and listed only as context`);
         }
 
+        // A reason may end with its own full stop (a sentence of advice): never let one meet the "; " after it or the ". " below.
+        const joined = reasons.map((reason, position) => (position < reasons.length - 1 && reason.endsWith('.') ? reason.slice(0, -1) : reason)).join('; ');
         const errorMessage
             = 'stryker-bun-runner: dry run data-completeness check failed — '
-              + `${reasons.join('; ')}. Completing this dry run would hand Stryker test results or coverage that are silently `
+              + `${joined}${joined.endsWith('.') ? '' : '.'} Completing this dry run would hand Stryker test results or coverage that are silently `
               + 'missing or credited to the wrong tests, so it is reported as an error instead, and the test registry has NOT '
               + 'been persisted. If a cause named above is in your test suite, fix it there; otherwise re-run the dry run, and '
               + 'if this recurs, please report it at https://github.com/hughescr/stryker-bun-runner/issues with this message, '
-              + 'your bun version and a debug log (logLevel: \'debug\').';
+              + `your bun version and a debug log (logLevel: 'debug').\n${outputLine}`;
 
         // Stryker disable next-line StringLiteral: logging message only
         this.logger.error('%s', errorMessage);
