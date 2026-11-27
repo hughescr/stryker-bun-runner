@@ -980,7 +980,7 @@ export default await withTestFilesExcludedFromTypeCheck({
 - The checker imports `@typescript/native/unstable/sync`. Its error message suggests a `typescript7`
   alias, but it never looks for one, so use the `@typescript/native` name above.
 - Pin TypeScript 7.0.2 exactly. TypeScript 7.1 renames the `unstable/sync` entry point to `sync`,
-  which checker 10.0.0 cannot load.
+  which checkers 10.0.0 to 10.1.1 cannot load.
 - Keep `typescript` 6 or earlier: Stryker and the checker still need it, and so does
   `withTestFilesExcludedFromTypeCheck`. The alias installs a second `tsc` that takes over
   `node_modules/.bin/tsc`, so call TypeScript 6 by its path (`node node_modules/typescript/bin/tsc`)
@@ -990,8 +990,8 @@ export default await withTestFilesExcludedFromTypeCheck({
 
 Only if your tsconfig turns on `noUnusedLocals` or `noUnusedParameters`, or sets
 `allowUnreachableCode: false`. The checker's default mode switches those checks off for mutants,
-since a mutant that leaves a variable unused is not broken. Checker 10.0.0's native mode fails to,
-whenever `tsconfigFile` is a relative path (the default, and what
+since a mutant that leaves a variable unused is not broken. The native mode of checkers 10.0.0 to
+10.1.1 fails to, whenever `tsconfigFile` is a relative path (the default, and what
 `withTestFilesExcludedFromTypeCheck` sets). **Symptom:** the native checker reports more
 CompileErrors than the default mode, with reasons such as
 `error TS6133: 'message' is declared but its value is never read`, and those mutants are never
@@ -999,9 +999,10 @@ tested.
 
 The fix is a one-line patch. With Bun:
 
-1. Pin the checker, since the patch is for that exact version:
-   `bun add -D --exact @stryker-mutator/typescript-checker@10.0.0`.
-2. Save this as `patches/@stryker-mutator%2Ftypescript-checker@10.0.0.patch` (the `%2F` is part of
+1. Pin the checker, since a patch is for one exact version. The same patch fits 10.0.0 and 10.1.1;
+   use your `@stryker-mutator/core` version (10.1.1 here):
+   `bun add -D --exact @stryker-mutator/typescript-checker@10.1.1`.
+2. Save this as `patches/@stryker-mutator%2Ftypescript-checker@10.1.1.patch` (the `%2F` is part of
    the file name):
 
    ```diff
@@ -1023,7 +1024,7 @@ The fix is a one-line patch. With Bun:
 
    ```json
    "patchedDependencies": {
-     "@stryker-mutator/typescript-checker@10.0.0": "patches/@stryker-mutator%2Ftypescript-checker@10.0.0.patch"
+     "@stryker-mutator/typescript-checker@10.1.1": "patches/@stryker-mutator%2Ftypescript-checker@10.1.1.patch"
    }
    ```
 

@@ -484,8 +484,8 @@ Your `[test].preload` files run first, then the runner's coverage preload.
 
 Stryker's `coverageAnalysis` option decides what the dry run hands Stryker, and so which tests each
 mutant run gets. Stryker's default, and the recommended setting, is `'perTest'`. What Stryker core
-does with each shape is read from core 10.0.0 (`TestCoverage.from` in
-`dist/src/mutants/test-coverage.js`, `MutantTestPlanner.planMutant` in
+does with each shape is read from core 10.0.0 and 10.1.1, where it is the same
+(`TestCoverage.from` in `dist/src/mutants/test-coverage.js`, `MutantTestPlanner.planMutant` in
 `dist/src/mutants/mutant-test-planner.js`, `executeNoCoverage` in
 `dist/src/process/4-mutation-test-executor.js`):
 
