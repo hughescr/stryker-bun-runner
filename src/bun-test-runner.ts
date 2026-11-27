@@ -123,6 +123,7 @@ import {
     type LateHitEntry
 } from './coverage/index.js';
 import { HIT_LIMIT_SENTINEL, readPreloadTimings } from './coverage/preload-logic.js';
+import { DRAIN_ACK_ABSOLUTE_CEILING_MS, DRAIN_ACK_SILENCE_TIMEOUT_MS, DrainHandshake, formatGapIdList } from './drain-handshake.js';
 import { findDryRunDataLoss, type CoverageKeyCounts, type DryRunCompletenessFacts } from './dry-run-completeness.js';
 import { InspectorClient, type InspectorCloseInfo } from './inspector/index.js';
 import type { TestInfo } from './inspector/types.js';
@@ -183,110 +184,6 @@ function createInspectorUrlWaiter(): { onReady: (url: string) => void, wait: (ch
         },
     };
 }
-
-/**
- * Give up the drain handler's wait after this much TRUE silence — no frames of
- * any kind received on the inspector connection (see
- * InspectorClient.getMsSinceLastFrame). Deliberately equal to the old fixed
- * round-trip bound this replaces: a genuinely dead stream never waits longer
- * than it did before, while a stream still making progress is not bounded by
- * this value at all, only by DRAIN_ACK_ABSOLUTE_CEILING_MS.
- */
-const DRAIN_ACK_SILENCE_TIMEOUT_MS = 4000;
-/**
- * Hard backstop on the drain handler's TOTAL wait regardless of ongoing
- * progress — pure hang prevention, not the primary bound. Must stay BELOW the
- * preload's DRAIN_ACK_TIMEOUT_MS (40000ms, src/templates/coverage-preload.ts),
- * which is the true outermost backstop, and is added to the dry-run child's
- * kill timeout (see the runBunTests call in dryRun) so the whole-process kill
- * timer cannot fire before this ceiling can matter.
- */
-const DRAIN_ACK_ABSOLUTE_CEILING_MS = 30_000;
-/** Poll cadence of raceAgainstSilence's progress check. */
-const DRAIN_SILENCE_POLL_INTERVAL_MS = 250;
-/** Cap on individually listed found-id gaps in drain diagnostic log lines. */
-const MAX_GAP_IDS_LISTED = 20;
-
-/** Rejection type for raceAgainstSilence, carrying WHICH bound fired. */
-class DrainWaitTimeoutError extends Error {
-    readonly reason: 'silence' | 'ceiling';
-    constructor(message: string, reason: 'silence' | 'ceiling') {
-        super(message);
-        // Stryker disable next-line StringLiteral: this.name is never read anywhere in this codebase — only .reason drives behavior (via drainSettleReason, see raceAgainstSilence's callers) — cosmetic Error API surface only, not functionally observable
-        this.name = 'DrainWaitTimeoutError';
-        this.reason = reason;
-    }
-}
-
-/**
- * A promise that rejects once EITHER `absoluteCeilingMs` total has elapsed
- * since the call, OR at least `silenceMs` has elapsed since the call AND the
- * inspector connection has received no frames at all for `silenceMs` —
- * whichever a poll tick observes first. Polls on an interval instead of a
- * fixed timer so ongoing frame arrival (proof a backlog is still draining)
- * keeps deferring the give-up — §3a.
- *
- * The silence check is deliberately anchored to THIS CALL's elapsed time, not
- * only to {@link InspectorClient.getMsSinceLastFrame}'s connection-wide clock:
- * that clock can already be stale the instant this function is invoked (e.g.
- * the final test ran for several seconds with no inspector traffic in
- * flight), and using it alone would let the very first poll tick give up
- * before the ack this call is racing against ever got a real window to
- * arrive — silently reproducing the race this replaces `rejectAfterMs` to
- * fix. Requiring elapsed-since-call to also clear `silenceMs` guarantees this
- * call always waits at least `silenceMs` from its own start before silence
- * can be the reason it gives up, matching the old fixed-timeout's minimum
- * wait. The ceiling is checked first so that if both bounds are satisfied on
- * the same tick (e.g. the event loop stalls and resumes well past the
- * ceiling), the more severe bound is the one reported.
- *
- * `cancel()` MUST be called once the caller's race is decided: an uncleared
- * interval keeps the event loop alive indefinitely. The interval is cleared
- * ONLY there, not on rejection: the caller awaits the race and reaches
- * `cancel()` in the same microtask chain as the rejection, before the next
- * poll tick can fire, so a second clearing site could never be observed.
- */
-function raceAgainstSilence(
-    inspector: InspectorClient,
-    silenceMs: number,
-    absoluteCeilingMs: number
-): { promise: Promise<never>, cancel: () => void } {
-    const startedAt = Date.now();
-    let timer: ReturnType<typeof setInterval>;
-    const promise = new Promise<never>((_resolve, reject) => {
-        timer = setInterval(() => {
-            const sinceLastFrame = inspector.getMsSinceLastFrame();
-            const totalElapsed = Date.now() - startedAt;
-            if(totalElapsed >= absoluteCeilingMs) {
-                reject(new DrainWaitTimeoutError(`${absoluteCeilingMs}ms absolute ceiling reached`, 'ceiling'));
-            } else if(totalElapsed >= silenceMs && sinceLastFrame >= silenceMs) {
-                reject(new DrainWaitTimeoutError(`${sinceLastFrame}ms of inspector silence (limit ${silenceMs}ms)`, 'silence'));
-            }
-        }, DRAIN_SILENCE_POLL_INTERVAL_MS);
-    });
-    return { promise, cancel: () => clearInterval(timer) };
-}
-
-/** ' [1,2,3]' / ' [first 20,…]' suffix for gap log lines; '' when no gaps. */
-function formatGapIdList(gaps: readonly number[]): string {
-    if(gaps.length === 0) {
-        return '';
-    }
-    const shown = gaps.slice(0, MAX_GAP_IDS_LISTED).join(',');
-    return gaps.length > MAX_GAP_IDS_LISTED ? ` [${shown},…]` : ` [${shown}]`;
-}
-
-/**
- * 'never requested' / 'settled via <reason>' for the step-9 post-drain summary
- * log — extracted (rather than an inline ternary in {@link BunTestRunner.dryRun})
- * purely to keep dryRun's own cyclomatic complexity under the lint threshold.
- */
-function formatDrainSettleReason(reason: DrainSettleReason | undefined): string {
-    return reason === undefined ? 'never requested' : `settled via ${reason}`;
-}
-
-/** How the drain handler settled: acknowledged, or one of the give-up paths. */
-type DrainSettleReason = 'ack' | 'silence' | 'ceiling' | 'send-rejected';
 
 /**
  * Error message for a `bun test` child that emitted an `'error'` event
@@ -366,27 +263,31 @@ function formatInspectorConnectMessage(error: string, child: { stderr: string, o
 
 /**
  * The abnormal conditions behind the single post-drain `warn` in
- * {@link BunTestRunner.dryRun}. A healthy dry run — drain acknowledged
- * ('ack'), no remaining found-id gaps, no duplicate found-id events — yields an
- * empty list and therefore no warn at all (the detailed drain/close/collision
- * numbers are logged at debug either way). Anything else is evidence the
- * inspector stream may be incomplete or merged: the drain-request never
- * arrived, the wait gave up ('silence'/'ceiling') or the round-trip was
- * rejected ('send-rejected'), found-id gaps remain, or the Bun TestReporter
- * id-collision bug was observed (duplicate found-id events). The WebSocket
- * close code is NOT a condition: bun closes the socket with 1006
+ * {@link BunTestRunner.dryRun}. A healthy dry run — every drain request
+ * proven ('ack' or 'events', see src/drain-handshake.ts), no remaining found-id
+ * gaps, no duplicate found-id events — yields an empty list and therefore no
+ * warn at all (the detailed drain/close/collision numbers are logged at debug
+ * either way). Anything else is evidence the inspector stream may be
+ * incomplete or merged: the drain-request never arrived, a wait gave up
+ * ('silence'/'ceiling'), the round-trip was rejected ('send-rejected') or the
+ * connection closed first ('closed'), found-id gaps remain, or the Bun
+ * TestReporter id-collision bug was observed (duplicate found-id events). The
+ * WebSocket close code is NOT a condition: bun closes the socket with 1006
  * (wasClean false) after the drain ack on every healthy run.
  */
 function collectAbnormalDrainProblems(data: {
-    drainSettleReason:     DrainSettleReason | undefined
+    /** {@link DrainHandshake.proven}. */
+    drainProven:           boolean
+    /** {@link DrainHandshake.describe}. */
+    drainSummary:          string
     drainRejection:        string | undefined
     finalGaps:             readonly number[]
     duplicateFoundIdCount: number
 }): string[] {
     const problems: string[] = [];
-    if(data.drainSettleReason !== 'ack') {
+    if(!data.drainProven) {
         const rejection = data.drainRejection === undefined ? '' : ` (${data.drainRejection})`;
-        problems.push(`drain handshake ${formatDrainSettleReason(data.drainSettleReason)}${rejection}`);
+        problems.push(`drain handshake ${data.drainSummary}${rejection}`);
     }
     // The WebSocket close code is deliberately NOT a problem here. Measured on bun 1.4.2, every
     // healthy dry run ends with close code 1006 / wasClean false / reason "Connection ended" a few
@@ -1061,6 +962,13 @@ export class BunTestRunner implements TestRunner {
    * "Orphan prevention" in docs/internals.md.
    */
     private currentAbortController?: AbortController;
+
+    /**
+   * The drain handshake's silence bound (see src/drain-handshake.ts). Not an
+   * option: a subclass in tests/00-integration/isolate-integration.test.ts
+   * shortens it, to make a real bun child's fallback wait short.
+   */
+    protected readonly drainSilenceMs: number = DRAIN_ACK_SILENCE_TIMEOUT_MS;
 
     constructor(
         private readonly logger: Logger,
@@ -3156,90 +3064,19 @@ export class BunTestRunner implements TestRunner {
                 };
             }
 
-            // undefined = drain-request never arrived (step 9 reports this distinctly).
-            let drainSettleReason: DrainSettleReason | undefined;
-            // Error text when the drain round-trip itself was rejected ('send-rejected'); surfaced in the single abnormal-data warn.
-            let drainRejection: string | undefined;
-
             // 6.5 Register a drain handler: the preload's final afterAll blocks on a
             // 'drained' acknowledgment from the runner before closing its sync socket
-            // and exiting. This handler is what PROVES drain —
-            // an inspector-protocol round-trip on the SAME ordered connection that
-            // TestReporter events arrive on. Because InspectorClient.handleMessage
-            // processes every frame synchronously and in order (no internal queue), and
-            // TCP preserves per-connection ordering, receiving this round-trip's reply
-            // guarantees every TestReporter frame sent before it has already been
-            // received AND processed. TestReporter.enable is idempotent and already
-            // proven responsive (it just succeeded above), making it a safe no-op ping.
-            //
-            // The wait is now progress-based rather than a fixed deadline: it gives up
-            // only after DRAIN_ACK_SILENCE_TIMEOUT_MS of TRUE inspector silence (no
-            // frames of any kind — proof the backlog has stopped draining), with a hard
-            // DRAIN_ACK_ABSOLUTE_CEILING_MS backstop regardless of ongoing progress. The
-            // inspector.send() call itself carries a per-call timeout set ABOVE the
-            // absolute ceiling so the silence/ceiling race always governs, never send()'s
-            // own internal timer. Giving up now RESOLVES (never rejects) so the drain
-            // handler ALWAYS results in 'drained' being sent once it settles — this
-            // releases the child immediately instead of letting it idle out its own
-            // (now 40s) backstop in the preload.
-            syncServer.setDrainHandler(async () => {
-                const drainRequestReceivedAt = Date.now();
-                profile?.at('drainRequest');
-                const countsAtRequest = inspector.getEventCounts();
-                const gapsAtRequest = inspector.getFoundIdGaps();
-                // debug, not warn: every healthy dry run performs this handshake. The one
-                // abnormal-data warn (if any) is emitted at step 9 — see collectAbnormalDrainProblems.
-                this.logger.debug(
-                    'Drain-request received: %d/%d/%d found/start/end events received so far; %d found-id gap(s)%s',
-                    countsAtRequest.found, countsAtRequest.start, countsAtRequest.end,
-                    gapsAtRequest.length, formatGapIdList(gapsAtRequest)
-                );
-
-                const { promise: silencePromise, cancel: cancelSilence } = raceAgainstSilence(
-                    inspector, DRAIN_ACK_SILENCE_TIMEOUT_MS, DRAIN_ACK_ABSOLUTE_CEILING_MS
-                );
-                try {
-                    // silencePromise is Promise<never> — it only ever rejects, so a
-                    // non-throwing race can only mean inspector.send() resolved first.
-                    await Promise.race([
-                        // Per-call timeout deliberately ABOVE the absolute ceiling so the
-                        // silence/ceiling race always governs this wait, never send()'s own
-                        // fixed per-request timer (default 5000ms).
-                        inspector.send('TestReporter.enable', {}, DRAIN_ACK_ABSOLUTE_CEILING_MS + 1000),
-                        silencePromise,
-                    ]);
-                    drainSettleReason = 'ack';
-                } catch (error) {
-                    if(error instanceof DrainWaitTimeoutError) {
-                        drainSettleReason = error.reason;
-                        // Which bound fired and what it observed (e.g. how long the stream had been silent).
-                        this.logger.debug('Inspector drain wait gave up: %s', error.message);
-                    } else {
-                        drainSettleReason = 'send-rejected';
-                        drainRejection = error instanceof Error ? error.message : String(error);
-                        this.logger.debug('Inspector drain round-trip rejected before any wait bound was hit: %s', drainRejection);
-                    }
-                    // Swallowed on purpose: resolving makes SyncServer send 'drained' even on
-                    // give-up, releasing the child immediately — otherwise the child would
-                    // idle out its own (now 40s) backstop on every failed handshake.
-                } finally {
-                    profile?.at('drainSettled');
-                    cancelSilence();
-                    const elapsedMs = Date.now() - drainRequestReceivedAt;
-                    const countsAtSettle = inspector.getEventCounts();
-                    const gapsAtSettle = inspector.getFoundIdGaps();
-                    this.logger.debug(
-                        'Drain handler settled via %s after %dms; events during wait +%d/+%d/+%d found/start/end; found-id gaps %d -> %d%s',
-                        drainSettleReason, elapsedMs,
-                        countsAtSettle.found - countsAtRequest.found,
-                        countsAtSettle.start - countsAtRequest.start,
-                        countsAtSettle.end - countsAtRequest.end,
-                        gapsAtRequest.length, gapsAtSettle.length,
-                        drainSettleReason === 'ack' && gapsAtSettle.length > 0
-                            ? ' — ack resolved but gaps remain: the ack may under-prove drain'
-                            : ''
-                    );
-                }
+            // and exiting, and the handler answers only once it has proof that every
+            // inspector event the child sent before asking has been received and
+            // processed: a TestReporter.enable round trip for the launch's first request,
+            // the test events themselves for each later one (one per test file under
+            // --isolate, where bun answers no command after the first file). It gives up
+            // after 4 s of inspector silence or at a 30 s ceiling, and still resolves then,
+            // so the child is released at once. A request the sync server drops unserved
+            // leaves the launch unproven. See src/drain-handshake.ts.
+            const drain = new DrainHandshake(inspector, this.logger, profile, this.drainSilenceMs);
+            syncServer.setDrainHandler(async request => drain.handle(request), (request) => {
+                drain.requestDropped(request);
             });
 
             // 7. Signal the preload script to start the tests. Only now: the inspector is
@@ -3282,7 +3119,7 @@ export class BunTestRunner implements TestRunner {
             this.logger.debug(
                 'Post-drain inspector snapshot: %d found-id gap(s) remaining%s; drain handshake %s',
                 finalGaps.length, formatGapIdList(finalGaps),
-                formatDrainSettleReason(drainSettleReason)
+                drain.describe()
             );
 
             // Closes the two evidence gaps identified in INSPECTOR-PRODUCER-LOSS.md: (1) the
@@ -3304,8 +3141,9 @@ export class BunTestRunner implements TestRunner {
             // The ONE warn for this whole drain/post-drain block, and only when the data is
             // actually abnormal; the four diagnostics above stay at debug so a healthy run is quiet.
             this.warnOnAbnormalDrainData({
-                drainSettleReason,
-                drainRejection,
+                drainProven:           drain.proven,
+                drainSummary:          drain.describe(),
+                drainRejection:        drain.rejection,
                 finalGaps,
                 duplicateFoundIdCount: collisionStats.duplicateFoundIdCount,
             });

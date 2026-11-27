@@ -15,7 +15,8 @@ export type {
     UnexpectedCloseContext,
     InspectorCloseInfo,
     FoundIdCollisionStats,
-    RequestStallInfo
+    RequestStallInfo,
+    TestProgress
 } from './inspector-client.js';
 
 export type {

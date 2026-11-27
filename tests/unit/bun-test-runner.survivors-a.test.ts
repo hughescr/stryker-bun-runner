@@ -85,6 +85,7 @@ describe('BunTestRunner mutation kill tests (first half of the runner)', () => {
         getEventCounts:           ReturnType<typeof mock>
         getCloseInfo:             ReturnType<typeof mock>
         getFoundIdCollisionStats: ReturnType<typeof mock>
+        startProgressWindow:      ReturnType<typeof mock>
     };
     let mockMapCoverageToInspectorIds: ReturnType<typeof mock>;
 
@@ -180,6 +181,7 @@ describe('BunTestRunner mutation kill tests (first half of the runner)', () => {
             getEventCounts:           mock().mockReturnValue({ found: 0, start: 0, end: 0 }),
             getCloseInfo:             mock().mockReturnValue({ code: undefined, reason: undefined, wasClean: undefined, msFromLastFrameToClose: undefined }),
             getFoundIdCollisionStats: mock().mockReturnValue({ rawFoundCount: 0, uniqueFoundIdCount: 0, duplicateFoundIdCount: 0 }),
+            startProgressWindow:      mock(),
         };
         // @ts-expect-error - Mocking constructor, type system doesn't understand this pattern
         inspectorClientSpy = spyOn(inspectorModule, 'InspectorClient').mockImplementation(() => mockInspectorClient);

@@ -255,6 +255,24 @@ export function formatSyncNotReadyMessage(syncPort: string, problem: string): st
 }
 
 // ============================================================================
+// The drain handshake's request
+// ============================================================================
+
+/**
+ * The message the preload sends on the sync socket when its tests are done:
+ * `drain-request <n>`, `<n>` being the number of times this preload's
+ * beforeEach ran in this evaluation of the preload: once per test attempt,
+ * retries included, unless an earlier project preload's beforeEach threw, which
+ * makes it smaller on a run that is failing anyway. The runner adds the counts up
+ * across evaluations (one per test file under `--isolate`) and answers once it
+ * has received every test event they imply. parseDrainRequest in
+ * src/utils/sync-server.ts reads it.
+ */
+export function formatDrainRequest(startedTests: number): string {
+    return `drain-request ${startedTests}`;
+}
+
+// ============================================================================
 // Opt-in preload timings (STRYKER_BUN_PROFILE)
 // ============================================================================
 

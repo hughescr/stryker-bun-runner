@@ -74,11 +74,14 @@ export interface RunnerSetup {
     readonly mutate?:           readonly string[]
     readonly inPlace?:          boolean
     readonly coverageAnalysis?: CoverageAnalysis
+    /** The runner class to construct: BunTestRunner, or a subclass that changes what it lets a test change. */
+    readonly runnerClass?:      typeof BunTestRunner
 }
 
 /** A runner for the project in the working directory. */
 export function newRunner(logger: Logger, setup: RunnerSetup = {}): BunTestRunner {
-    return new BunTestRunner(logger, {
+    const Runner = setup.runnerClass ?? BunTestRunner;
+    return new Runner(logger, {
         bun: {
             bunPath:          'bun',
             timeout:          60_000,

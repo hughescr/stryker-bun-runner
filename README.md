@@ -325,7 +325,9 @@ Most projects need no config change, but these differ from 1.4:
 - **Inspector**: Bun's debugging protocol. The runner uses its test events to see each test start
   and finish.
 - **Drain handshake**: at the end of the dry run, the test process waits until the runner confirms
-  it has received every test event, so none are lost on a busy machine.
+  it has received the test events, so none are lost on a busy machine. When the runner cannot
+  confirm it, the dry run warns, and it is refused if any test result or any test's coverage could
+  be missing or credited to the wrong test; it does not promise that every inspector event arrived.
 - **Plain run**: a run of your tests that the dry run sometimes makes first, with no mutated file
   imported before the tests, only to see which mutated files the tests load. Its results are not
   reported to Stryker ([when it happens](#if-the-dry-run-runs-your-tests-twice)).
@@ -1161,7 +1163,9 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
   [`ignoreStatic`](#ignorestatic-faster-but-skips-module-level-code).
 - **`bun.maxChildRss` is a polled, soft limit**, not a kernel-enforced one.
 - **The dry run's fixed bounds** (the 30 s drain handshake ceiling, the 4 s silence limit) have no
-  options.
+  options. With `--isolate`, a test file that has no tests, or in which `.only` leaves some tests
+  out, adds up to 4 s to the dry run, and so does every test file bun runs after it: nothing else
+  can show the runner that it has every test event from those files.
 
 ## Advanced topics
 

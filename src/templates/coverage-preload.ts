@@ -37,6 +37,7 @@ import {
     ORPHAN_DEBUG_ENV,
     PRELOAD_TIMINGS_ENV,
     formatPreloadTimings,
+    formatDrainRequest,
     preloadEpochNow,
     preloadFs,
     type StrykerNamespace,
@@ -167,9 +168,17 @@ let ws: WebSocket | null = null;
 // it gave up (silence or absolute ceiling) — so this timer only ever governs
 // if the sync channel itself is dead or unresponsive. Deliberately ABOVE the
 // runner-side absolute ceiling (DRAIN_ACK_ABSOLUTE_CEILING_MS in
-// bun-test-runner.ts) so a stuck wait is always governed by that shorter
+// src/drain-handshake.ts) so a stuck wait is always governed by that shorter
 // ceiling first.
 const DRAIN_ACK_TIMEOUT_MS = 40_000;
+// The final afterAll's own timeout. Without one it inherits the suite's per-test
+// timeout (bun's 5 s default, or --timeout), which a drain wait that falls back
+// to the runner's 4 s silence bound can outlast: bun then fails the hook and, under
+// --isolate, starts the next test file while the runner is still serving this
+// file's drain request. So it is set above the wait's own bound, with room for
+// what the hook does first (writing the coverage file and the dry-run record).
+// No user test's or hook's timeout changes: bun applies this to this hook only.
+const DRAIN_HOOK_TIMEOUT_MS = DRAIN_ACK_TIMEOUT_MS + 20_000;
 
 // Per-file test counters for per-test coverage tracking.
 //
@@ -348,7 +357,8 @@ if(shouldCollectCoverage && plan !== null) {
     timings.eagerModules = 0;
 }
 // Test attempts begun, counted by this preload's beforeEach (retries included): a
-// discovery run's record carries it, for the runner to compare with bun's pass count.
+// discovery run's record carries it, for the runner to compare with bun's pass count,
+// and the drain request (see drainAndClose) tells the runner how many start events to expect.
 let startedTests = 0;
 
 /** Write the plan's record (src/coverage/dry-run-plan.ts), if it names a file. Never throws. */
@@ -465,7 +475,11 @@ const drainAndClose = async (): Promise<void> => {
                     if(timings) {
                         timings['at.drainRequested'] = nowEpoch();
                     }
-                    wsForDrain.send('drain-request');
+                    // With the number of times this evaluation's beforeEach ran: under --isolate bun
+                    // stops answering the runner's inspector commands after the first test
+                    // file, so the runner proves it has every event from the counts instead.
+                    // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
+                    wsForDrain.send(formatDrainRequest(startedTests));
                 } catch {
                     clearTimeout(timeout);
                     resolve();
@@ -619,5 +633,5 @@ if(shouldCollectCoverage) {
 
         // Last: the drain handshake (see drainAndClose), once the snapshot is on disk.
         await drainAndClose();
-    });
+    }, DRAIN_HOOK_TIMEOUT_MS);
 }

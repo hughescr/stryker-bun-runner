@@ -192,7 +192,8 @@ describe('dry-run ready handshake (real bun children)', () => {
             await runner.init();
             const dryRun = await runner.dryRun({ coverageAnalysis: 'perTest' } as Parameters<BunTestRunner['dryRun']>[0]);
 
-            expect(order.filter(entry => entry !== 'enable held')).toEqual(['child connected', 'enable released', 'ready sent', 'child sent drain-request']);
+            // The drain request carries the number of tests the preload saw start: all five ran.
+            expect(order.filter(entry => entry !== 'enable held')).toEqual(['child connected', 'enable released', 'ready sent', 'child sent drain-request 5']);
             expect(order.indexOf('enable held')).toBeLessThan(order.indexOf('enable released'));
             expect(eventsAtReady).toEqual({ found: 0, start: 0, end: 0 });
             expect(dryRun.status).toBe(DryRunStatus.Complete);

@@ -5,7 +5,36 @@
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test';
-import { SyncServer } from '../../src/utils/sync-server';
+import { formatDrainRequest } from '../../src/coverage/preload-logic';
+import { parseDrainRequest, SyncServer, type DrainRequest } from '../../src/utils/sync-server';
+
+/** Enough microtask turns for a queued drain request to be served and answered. */
+async function flushMicrotasks(): Promise<void> {
+    for(let i = 0; i < 8; i++) {
+        // eslint-disable-next-line no-await-in-loop -- microtask turns, one after another
+        await Promise.resolve();
+    }
+}
+
+describe('parseDrainRequest', () => {
+    it('reads the count the preload writes', () => {
+        expect(parseDrainRequest(formatDrainRequest(0))).toEqual({ startedTests: 0 });
+        expect(parseDrainRequest(formatDrainRequest(37))).toEqual({ startedTests: 37 });
+        expect(parseDrainRequest(formatDrainRequest(Number.MAX_SAFE_INTEGER))).toEqual({ startedTests: Number.MAX_SAFE_INTEGER });
+    });
+
+    it('takes a bare request, or one whose count is not a non-negative safe integer, as a request without a count', () => {
+        for(const text of ['drain-request', 'drain-request ', 'drain-request -1', 'drain-request 1.5', 'drain-request 1e3', 'drain-request 0x10', 'drain-request  2', 'drain-request 2 ', 'drain-request 9007199254740993']) {
+            expect(parseDrainRequest(text)).toEqual({ startedTests: undefined });
+        }
+    });
+
+    it('is null for any other message', () => {
+        for(const text of ['', 'drained', 'drain-requests', 'drain-request2', ' drain-request', 'DRAIN-REQUEST 1', 'ready']) {
+            expect(parseDrainRequest(text)).toBeNull();
+        }
+    });
+});
 
 // Mock WebSocket client
 interface MockClient {
@@ -612,7 +641,7 @@ describe('SyncServer', () => {
             expect(client.send).toHaveBeenCalledWith('drained');
         });
 
-        it('serves every client queued before registration with a single handler invocation', async () => {
+        it('serves every client queued before registration, one handler call each, in arrival order', async () => {
             const server = createServer();
             await server.start();
 
@@ -622,16 +651,14 @@ describe('SyncServer', () => {
             const second = createMockClient(1);
             const secondMessage = captureHandler(second, 'message');
             mockWss.triggerConnection(second);
-            firstMessage(Buffer.from('drain-request'));
-            secondMessage(Buffer.from('drain-request'));
+            firstMessage(Buffer.from('drain-request 2'));
+            secondMessage(Buffer.from('drain-request 3'));
 
-            const drainHandler = mock(() => Promise.resolve());
+            const drainHandler = mock((_request: DrainRequest) => Promise.resolve());
             server.setDrainHandler(drainHandler);
-            await Promise.resolve();
-            await Promise.resolve();
-            await Promise.resolve();
+            await flushMicrotasks();
 
-            expect(drainHandler).toHaveBeenCalledTimes(1);
+            expect(drainHandler.mock.calls).toEqual([[{ startedTests: 2 }], [{ startedTests: 3 }]]);
             expect(first.send).toHaveBeenCalledWith('drained');
             expect(second.send).toHaveBeenCalledWith('drained');
         });
@@ -981,6 +1008,124 @@ describe('SyncServer', () => {
             expect(client.send.mock.calls).toEqual([['drained'], ['drained']]);
         });
 
+        describe('requests dropped unserved', () => {
+            /** Connect a client whose 'message' and 'close' handlers the test triggers itself. */
+            function connectClient(): { client: MockClient, message: (text: string) => void, disconnect: () => void } {
+                const client = createMockClient(1);
+                const handlers = new Map<string, (...args: unknown[]) => void>();
+                client.on = mock((event: string, handler: (...args: unknown[]) => void) => {
+                    handlers.set(event, handler);
+                });
+                mockWss.triggerConnection(client);
+                return {
+                    client,
+                    message:    text => handlers.get('message')?.(Buffer.from(text)),
+                    disconnect: () => handlers.get('close')?.(),
+                };
+            }
+
+            /** A drain handler whose calls are held until the test resolves them. */
+            function heldHandler(): { handler: ReturnType<typeof mock>, release: (index: number) => void } {
+                const resolvers: (() => void)[] = [];
+                const handler = mock((_request: DrainRequest) => new Promise<void>((resolve) => {
+                    resolvers.push(resolve);
+                }));
+                return { handler, release: index => resolvers[index]() };
+            }
+
+            it('serves nothing after close, though a call in flight then resolves later: the queued request is dropped, and reported so', async () => {
+                const server = createServer();
+                await server.start();
+                const { handler, release } = heldHandler();
+                const onDropped = mock((_request: DrainRequest) => undefined);
+                server.setDrainHandler(handler, onDropped);
+                const first = connectClient();
+                const second = connectClient();
+                const third = connectClient();
+                first.message('drain-request 1');
+                second.message('drain-request 2');
+                third.message('drain-request 3');
+                await flushMicrotasks();
+                second.disconnect();
+                expect(onDropped.mock.calls).toEqual([[{ startedTests: 2 }]]);
+
+                await server.close();
+                expect(onDropped.mock.calls).toEqual([[{ startedTests: 2 }], [{ startedTests: 3 }]]);
+                release(0);
+                await flushMicrotasks();
+
+                expect(handler.mock.calls).toEqual([[{ startedTests: 1 }]]);
+                expect(second.client.send).not.toHaveBeenCalledWith('drained');
+                expect(third.client.send).not.toHaveBeenCalledWith('drained');
+            });
+
+            it('forgets a queued client that disconnected: a request from it afterwards is queued again, not folded into the dropped one', async () => {
+                const server = createServer();
+                await server.start();
+                const { handler, release } = heldHandler();
+                server.setDrainHandler(handler, mock());
+                const first = connectClient();
+                const second = connectClient();
+                first.message('drain-request 1');
+                second.message('drain-request 2');
+                second.disconnect();
+                second.message('drain-request 5');
+                release(0);
+                await flushMicrotasks();
+
+                expect(handler.mock.calls).toEqual([[{ startedTests: 1 }], [{ startedTests: 5 }]]);
+            });
+
+            it('does not report a request dropped when its client disconnects while it is being served', async () => {
+                const server = createServer();
+                await server.start();
+                const { handler, release } = heldHandler();
+                const onDropped = mock();
+                server.setDrainHandler(handler, onDropped);
+                const first = connectClient();
+                first.message('drain-request 1');
+                await flushMicrotasks();
+                first.disconnect();
+                release(0);
+                await flushMicrotasks();
+                await server.close();
+
+                expect(onDropped).not.toHaveBeenCalled();
+            });
+
+            it('tells a listener registered later of the requests dropped before it, once', async () => {
+                const server = createServer();
+                await server.start();
+                const leaving = connectClient();
+                leaving.message('drain-request 4');
+                leaving.disconnect();
+                const onDropped = mock((_request: DrainRequest) => undefined);
+
+                server.setDrainHandler(mock(() => Promise.resolve()), onDropped);
+                server.setDrainHandler(mock(() => Promise.resolve()), onDropped);
+
+                expect(onDropped.mock.calls).toEqual([[{ startedTests: 4 }]]);
+            });
+
+            it('keeps a listener when the handler is registered again without one', async () => {
+                const server = createServer();
+                await server.start();
+                const onDropped = mock((_request: DrainRequest) => undefined);
+                const neverSettles = (): Promise<void> => new Promise<void>(() => {
+                    // held: the first request stays in flight
+                });
+                server.setDrainHandler(mock(neverSettles), onDropped);
+                server.setDrainHandler(mock(neverSettles));
+                const first = connectClient();
+                const second = connectClient();
+                first.message('drain-request 1');
+                second.message('drain-request 2');
+                second.disconnect();
+
+                expect(onDropped.mock.calls).toEqual([[{ startedTests: 2 }]]);
+            });
+        });
+
         it('two sockets one after the other (--isolate: one per test file) get two round trips, and the second drained waits for the second', async () => {
             const server = createServer();
             await server.start();
@@ -1017,12 +1162,13 @@ describe('SyncServer', () => {
             expect(second.send).toHaveBeenCalledWith('drained');
         });
 
-        it('two sockets at the same time share one round trip', async () => {
+        it('two sockets at the same time are served one after the other: the second call starts only once the first settled', async () => {
+            // Each request's count adds to what the next must prove, so they must not share one call.
             const server = createServer();
             await server.start();
-            let resolveDrain: () => void = () => undefined;
-            const drainHandler = mock(() => new Promise<void>((resolve) => {
-                resolveDrain = resolve;
+            const resolvers: (() => void)[] = [];
+            const drainHandler = mock((_request: DrainRequest) => new Promise<void>((resolve) => {
+                resolvers.push(resolve);
             }));
             server.setDrainHandler(drainHandler);
 
@@ -1032,16 +1178,115 @@ describe('SyncServer', () => {
             const second = createMockClient(1);
             const secondMessage = captureHandler(second, 'message');
             mockWss.triggerConnection(second);
-            firstMessage(Buffer.from('drain-request'));
-            secondMessage(Buffer.from('drain-request'));
-            resolveDrain();
-            await Promise.resolve();
-            await Promise.resolve();
-            await Promise.resolve();
+            firstMessage(Buffer.from('drain-request 1'));
+            secondMessage(Buffer.from('drain-request 4'));
+            await flushMicrotasks();
 
-            expect(drainHandler).toHaveBeenCalledTimes(1);
+            expect(drainHandler.mock.calls).toEqual([[{ startedTests: 1 }]]);
+            resolvers[0]();
+            await flushMicrotasks();
             expect(first.send).toHaveBeenCalledWith('drained');
+            expect(second.send).not.toHaveBeenCalled();
+            expect(drainHandler.mock.calls).toEqual([[{ startedTests: 1 }], [{ startedTests: 4 }]]);
+            resolvers[1]();
+            await flushMicrotasks();
             expect(second.send).toHaveBeenCalledWith('drained');
+        });
+
+        it('serves the next queued client after a rejected call too', async () => {
+            const server = createServer();
+            await server.start();
+            const drainHandler = mock((_request: DrainRequest): Promise<void> => Promise.reject(new Error('gave up')));
+            server.setDrainHandler(drainHandler);
+
+            const first = createMockClient(1);
+            const firstMessage = captureHandler(first, 'message');
+            mockWss.triggerConnection(first);
+            const second = createMockClient(1);
+            const secondMessage = captureHandler(second, 'message');
+            mockWss.triggerConnection(second);
+            firstMessage(Buffer.from('drain-request 1'));
+            secondMessage(Buffer.from('drain-request 1'));
+            await flushMicrotasks();
+
+            expect(drainHandler).toHaveBeenCalledTimes(2);
+            expect(first.send).not.toHaveBeenCalled();
+            expect(second.send).not.toHaveBeenCalled();
+        });
+
+        it('folds a repeat from a client whose request is being served into it, without passing its count on', async () => {
+            const server = createServer();
+            await server.start();
+            let resolveDrain: () => void = () => undefined;
+            const drainHandler = mock((_request: DrainRequest) => new Promise<void>((resolve) => {
+                resolveDrain = resolve;
+            }));
+            server.setDrainHandler(drainHandler);
+
+            const client = createMockClient(1);
+            const messageHandler = captureHandler(client, 'message');
+            mockWss.triggerConnection(client);
+            messageHandler(Buffer.from('drain-request 2'));
+            messageHandler(Buffer.from('drain-request 9'));
+            resolveDrain();
+            await flushMicrotasks();
+
+            expect(drainHandler.mock.calls).toEqual([[{ startedTests: 2 }]]);
+            expect(client.send.mock.calls).toEqual([['drained']]);
+        });
+
+        it('drops a closed client\'s queued request but keeps serving the one in flight and the clients behind it', async () => {
+            const server = createServer();
+            await server.start();
+            const resolvers: (() => void)[] = [];
+            const drainHandler = mock((_request: DrainRequest) => new Promise<void>((resolve) => {
+                resolvers.push(resolve);
+            }));
+            server.setDrainHandler(drainHandler);
+
+            const clients = [createMockClient(1), createMockClient(1), createMockClient(1)];
+            const handlers = clients.map((client) => {
+                const byEvent = new Map<string, (...args: unknown[]) => void>();
+                client.on = mock((event: string, handler: (...args: unknown[]) => void) => {
+                    byEvent.set(event, handler);
+                });
+                mockWss.triggerConnection(client);
+                return byEvent;
+            });
+            for(const [index, byEvent] of handlers.entries()) {
+                byEvent.get('message')?.(Buffer.from(`drain-request ${index + 1}`));
+            }
+            // The second client leaves while the first is being served; the first stays in flight.
+            handlers[1].get('close')?.();
+            handlers[0].get('close')?.();
+            resolvers[0]();
+            await flushMicrotasks();
+
+            expect(drainHandler.mock.calls).toEqual([[{ startedTests: 1 }], [{ startedTests: 3 }]]);
+            resolvers[1]();
+            await flushMicrotasks();
+            expect(clients[2].send).toHaveBeenCalledWith('drained');
+            expect(clients[1].send).not.toHaveBeenCalled();
+        });
+
+        it('passes the request\'s count to the handler, and none for a bare or malformed one', async () => {
+            const server = createServer();
+            await server.start();
+            const drainHandler = mock((_request: DrainRequest) => Promise.resolve());
+            server.setDrainHandler(drainHandler);
+
+            for(const text of ['drain-request 0', 'drain-request', 'drain-request 12', 'drain-request x']) {
+                const client = createMockClient(1);
+                const messageHandler = captureHandler(client, 'message');
+                mockWss.triggerConnection(client);
+                messageHandler(Buffer.from(text));
+                // eslint-disable-next-line no-await-in-loop -- one request at a time, in order
+                await flushMicrotasks();
+            }
+
+            expect(drainHandler.mock.calls).toEqual([
+                [{ startedTests: 0 }], [{ startedTests: undefined }], [{ startedTests: 12 }], [{ startedTests: undefined }],
+            ]);
         });
 
         it('gives a request after a rejected round trip a round trip of its own', async () => {

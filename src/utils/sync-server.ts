@@ -42,6 +42,80 @@ function rawDataToString(data: RawData): string {
     return Buffer.isBuffer(data) ? data.toString('utf8') : Buffer.from(data).toString('utf8');
 }
 
+/** The word that starts a drain request on the sync socket (see {@link SyncServer.setDrainHandler}). */
+const DRAIN_REQUEST = 'drain-request';
+
+/**
+ * A child's request to be told when the runner has received every inspector
+ * event it sent. The coverage preload sends `drain-request <n>`, where `<n>` is
+ * the number of times its beforeEach ran during its evaluation (once per test
+ * attempt, unless an earlier project preload's beforeEach threw): once for the
+ * whole run, or once per test file under `--isolate` (formatDrainRequest in
+ * src/coverage/preload-logic.ts writes it).
+ */
+export interface DrainRequest {
+    /** The number of times the preload's beforeEach ran in this evaluation; undefined when the request carried no valid count. */
+    startedTests: number | undefined
+}
+
+/**
+ * The drain request in a sync-socket message, or null when the message is not
+ * one. A request whose count is missing or not a non-negative safe integer is
+ * still a request (the child is waiting for an answer), without a count.
+ */
+export function parseDrainRequest(text: string): DrainRequest | null {
+    if(text === DRAIN_REQUEST) {
+        return { startedTests: undefined };
+    }
+    if(!text.startsWith(`${DRAIN_REQUEST} `)) {
+        return null;
+    }
+    const count = text.slice(DRAIN_REQUEST.length + 1);
+    const startedTests = Number(count);
+    return { startedTests: /^\d+$/.test(count) && Number.isSafeInteger(startedTests) ? startedTests : undefined };
+}
+
+/** One client's drain request, queued until the handler is free to serve it. */
+interface QueuedDrainRequest {
+    ws:      WebSocket
+    request: DrainRequest
+}
+
+/**
+ * The drain requests of one run. Replaced whole by {@link SyncServer.close}, so
+ * a handler call still in flight then can only touch the state it started in,
+ * and that state serves nothing more.
+ */
+interface DrainState {
+    /** Registered via {@link SyncServer.setDrainHandler}; null until then. */
+    handler:   ((request: DrainRequest) => Promise<void>) | null
+    /** Told of each request dropped unserved; registered with the handler. */
+    onDropped: ((request: DrainRequest) => void) | null
+    /** Requests dropped before `onDropped` was registered, for it to be told of then. */
+    dropped:   DrainRequest[]
+    /** Requests waiting for the handler, in arrival order. */
+    queue:     QueuedDrainRequest[]
+    /** Clients with a request queued or being served: a repeat from one of them is folded into it. */
+    pending:   Set<WebSocket>
+    /** Whether a handler call is in flight. */
+    busy:      boolean
+    /** Set by {@link SyncServer.close}: nothing more is served from this state, and what is left in its queue was dropped. */
+    closed:    boolean
+}
+
+function newDrainState(): DrainState {
+    return { handler: null, onDropped: null, dropped: [], queue: [], pending: new Set(), busy: false, closed: false };
+}
+
+/** Tell `drain`'s listener that `request` will never be served, or keep it for the listener to come. */
+function reportDropped(drain: DrainState, request: DrainRequest): void {
+    if(drain.onDropped === null) {
+        drain.dropped.push(request);
+    } else {
+        drain.onDropped(request);
+    }
+}
+
 export interface SyncServerOptions {
     /**
    * Optional HTTP server factory for dependency injection (testing)
@@ -85,31 +159,13 @@ export class SyncServer {
     private readonly webSocketOpenState:   number;
 
     /**
-   * Optional callback registered via {@link setDrainHandler}, invoked when a
-   * client sends the string 'drain-request'. This is the mechanism that
-   * proves the inspector WebSocket stream has been fully drained before the
-   * test child process is allowed to exit — without it, the child could
-   * exit before the parent has processed the last inspector events under
-   * CPU contention, truncating the stream.
+   * The drain handshake's requests and handler — the mechanism that proves the
+   * inspector WebSocket stream has been fully drained before the test child
+   * process is allowed to exit. Without it, the child could exit before the
+   * parent has processed the last inspector events under CPU contention,
+   * truncating the stream. See {@link setDrainHandler}.
    */
-    private drainHandler: (() => Promise<void>) | null = null;
-
-    /**
-   * The in-flight promise from the current/most-recent drain handler
-   * invocation. Shared across re-entrant 'drain-request' messages so a
-   * retried request never re-invokes the handler — see
-   * {@link handleDrainRequest}.
-   */
-    private drainInFlight: Promise<void> | null = null;
-
-    /**
-   * Clients whose 'drain-request' arrived before {@link setDrainHandler} was
-   * called. They are served as soon as a handler is registered: dropping such a
-   * request would leave the child waiting for a 'drained' that never comes.
-   * A Set, so a client that repeats its request is queued once; a client that
-   * closes is removed, since there is no one left to answer.
-   */
-    private pendingDrainClients = new Set<WebSocket>();
+    private drain = newDrainState();
 
     constructor(options: SyncServerOptions = {}) {
         this.createHttpServer = options.createHttpServer ?? createServer;
@@ -173,15 +229,16 @@ export class SyncServer {
 
                     ws.on('close', () => {
                         this.clients.delete(ws);
-                        this.pendingDrainClients.delete(ws);
+                        this.forgetQueuedDrainRequest(ws);
                     });
 
-                    // Only one inbound message type is understood: 'drain-request' (see
-                    // setDrainHandler / handleDrainRequest). Anything else is ignored —
+                    // Only one inbound message type is understood: a drain request (see
+                    // setDrainHandler / parseDrainRequest). Anything else is ignored —
                     // this remains otherwise a one-way (server-to-client) signal server.
                     ws.on('message', (data) => {
-                        if(rawDataToString(data) === 'drain-request') {
-                            this.handleDrainRequest(ws);
+                        const request = parseDrainRequest(rawDataToString(data));
+                        if(request) {
+                            this.handleDrainRequest(ws, request);
                         }
                     });
                 });
@@ -231,68 +288,92 @@ export class SyncServer {
    * drained. This handshake exists so the test child process is only
    * allowed to exit once the parent has confirmed it has fully processed
    * every inspector event, preventing a truncation/data-loss race where the
-   * child exits first under CPU contention. When a connected client sends
-   * the string 'drain-request', the handler is invoked; once its returned
-   * promise resolves, the string 'drained' is sent back on that same client
-   * socket. If the handler rejects (including a caller-imposed timeout
-   * inside the handler itself), nothing is sent back — the preload's own
-   * bounded wait is the fallback, so a broken/slow handler degrades to
-   * today's behavior rather than hanging.
+   * child exits first under CPU contention. When a connected client sends a
+   * drain request (see {@link parseDrainRequest}), the handler is called with
+   * it; once its returned promise resolves, the string 'drained' is sent back
+   * on that same client socket. If the handler rejects, nothing is sent back
+   * — the preload's own bounded wait is the fallback, so a broken handler
+   * degrades to that rather than hanging.
    *
-   * A 'drain-request' that arrived before this call was queued, not dropped,
-   * and is served here.
+   * The handler serves one request at a time, in arrival order: under
+   * `--isolate` each test file's evaluation of the preload sends one, on a
+   * socket of its own, and each request's count adds to what the next one
+   * must prove. A client that repeats its request while one of its own is
+   * queued or being served is answered with that one, and its count is not
+   * added again. Requests that arrived before this call were queued, not
+   * dropped, and are served from here.
+   *
+   * A queued request whose client disconnects, or that is still queued when
+   * the server closes, is dropped without calling the handler, and
+   * `onDropped` is told of it (of one dropped before this call, during it):
+   * its count never reaches the handler, so the handler cannot take the
+   * requests so far as adding up to the tests that started.
    */
-    setDrainHandler(handler: () => Promise<void>): void {
-        this.drainHandler = handler;
-        const pending = this.pendingDrainClients;
-        this.pendingDrainClients = new Set();
-        for(const ws of pending) {
-            this.handleDrainRequest(ws);
+    setDrainHandler(handler: (request: DrainRequest) => Promise<void>, onDropped?: (request: DrainRequest) => void): void {
+        const drain = this.drain;
+        drain.handler = handler;
+        if(onDropped !== undefined) {
+            drain.onDropped = onDropped;
+            for(const request of drain.dropped.splice(0)) {
+                onDropped(request);
+            }
         }
+        this.serveNextDrainRequest(drain);
+    }
+
+    /** Queue a client's drain request (see {@link setDrainHandler}). */
+    private handleDrainRequest(ws: WebSocket, request: DrainRequest): void {
+        const drain = this.drain;
+        if(drain.pending.has(ws)) {
+            return;
+        }
+        drain.pending.add(ws);
+        drain.queue.push({ ws, request });
+        this.serveNextDrainRequest(drain);
     }
 
     /**
-   * Handle an inbound 'drain-request' message from a client. Re-entrant: a
-   * second 'drain-request' (e.g. a retry, or another test file's) while one is
-   * already in flight shares the same in-flight promise rather than invoking the
-   * handler again. Once it settles it is forgotten, so a later request (under
-   * --isolate each test file sends one) gets a round trip of its own, and its
-   * 'drained' shows that the events before it arrived. Before a handler is
-   * registered the request is queued for {@link setDrainHandler} to serve.
+   * A client that closed is no one to answer: drop its queued (not yet served)
+   * request, and report it dropped (see {@link setDrainHandler}). A request
+   * being served is left to finish; its mark in `pending` goes when it does.
    */
-    private handleDrainRequest(ws: WebSocket): void {
-        if(!this.drainHandler) {
-            this.pendingDrainClients.add(ws);
+    private forgetQueuedDrainRequest(ws: WebSocket): void {
+        const drain = this.drain;
+        const index = drain.queue.findIndex(queued => queued.ws === ws);
+        if(index !== -1) {
+            const [queued] = drain.queue.splice(index, 1);
+            drain.pending.delete(ws);
+            reportDropped(drain, queued.request);
+        }
+    }
+
+    /** Start the handler on the oldest queued request, unless it is busy, not registered yet, or the server closed. */
+    private serveNextDrainRequest(drain: DrainState): void {
+        const handler = drain.handler;
+        if(handler === null || drain.busy || drain.closed) {
             return;
         }
-
-        if(this.drainInFlight === null) {
-            const started = this.drainHandler();
-            this.drainInFlight = started;
-            const settled = (): void => {
-                this.drainInFlight = null;
-            };
-            started.then(settled).catch(settled);
+        const next = drain.queue.shift();
+        if(next === undefined) {
+            return;
         }
-        const inFlight = this.drainInFlight;
-
-        void (async () => {
+        drain.busy = true;
+        const answer = (): void => {
             try {
-                await inFlight;
-            } catch{
-                // Drain handler rejected (or its own timeout fired) — send nothing;
-                // the preload's bounded wait falls through to today's behavior.
-                return;
-            }
-
-            try {
-                if(ws.readyState === this.webSocketOpenState) {
-                    ws.send('drained');
+                if(next.ws.readyState === this.webSocketOpenState) {
+                    next.ws.send('drained');
                 }
             } catch{
                 // Ignore send errors - client may have disconnected
             }
-        })();
+        };
+        const done = (): void => {
+            drain.pending.delete(next.ws);
+            drain.busy = false;
+            this.serveNextDrainRequest(drain);
+        };
+        // A rejected handler sends nothing: the preload's bounded wait is the fallback.
+        void handler(next.request).then(answer).catch(() => undefined).finally(done);
     }
 
     /**
@@ -300,11 +381,16 @@ export class SyncServer {
    */
     async close(): Promise<void> {
         // Forget the run's ready latch and drain state. An instance is not reused:
-        // each dry run constructs its own server, with its own token.
+        // each dry run constructs its own server, with its own token. The old state
+        // serves nothing more: a handler call still in flight finishes, and the
+        // requests queued behind it are dropped.
         this.readyLatched = false;
-        this.drainHandler = null;
-        this.drainInFlight = null;
-        this.pendingDrainClients = new Set();
+        const drain = this.drain;
+        drain.closed = true;
+        for(const queued of drain.queue) {
+            reportDropped(drain, queued.request);
+        }
+        this.drain = newDrainState();
 
         // Close all client connections
         for(const client of this.clients) {

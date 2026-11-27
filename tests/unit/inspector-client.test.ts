@@ -3332,3 +3332,140 @@ describe('InspectorClient', () => {
         });
     });
 });
+
+describe('InspectorClient test progress (for the drain handshake)', () => {
+    let socket: MockWebSocketServer;
+    let client: InspectorClient;
+
+    beforeEach(async () => {
+        socket = new MockWebSocketServer();
+        client = new InspectorClient({
+            url:            'ws://localhost:6499',
+            WebSocketClass: function() {
+                return socket;
+            } as unknown as ConstructorParameters<typeof InspectorClient>[0]['WebSocketClass'],
+        });
+        const connected = client.connect();
+        socket.simulateOpen();
+        await connected;
+    });
+
+    const found = (id: number, type: 'test' | 'describe' = 'test'): void => socket.simulateMessage(JSON.stringify({ method: 'TestReporter.found', params: { id, name: `n${id}`, type } }));
+    const start = (id: number): void => socket.simulateMessage(JSON.stringify({ method: 'TestReporter.start', params: { id } }));
+    const end = (id: number, status = 'pass'): void => socket.simulateMessage(JSON.stringify({ method: 'TestReporter.end', params: { id, status, elapsed: 1 } }));
+
+    it('starts at nothing', () => {
+        expect(client.getTestProgress()).toEqual({ testStarts: 0, testsRunning: 0, foundTests: 0, unendedTests: 0 });
+    });
+
+    it('counts test starts (retries included), running tests, and the found tests with those not ended; describe blocks are left out', () => {
+        found(1, 'describe');
+        found(2);
+        found(3);
+        found(4);
+        start(1);
+        start(2);
+        start(2);
+        expect(client.getTestProgress()).toEqual({ testStarts: 2, testsRunning: 1, foundTests: 3, unendedTests: 3 });
+        end(2);
+        end(3, 'skip');
+        end(1);
+        expect(client.getTestProgress()).toEqual({ testStarts: 2, testsRunning: 0, foundTests: 3, unendedTests: 1 });
+    });
+
+    it('counts found tests afresh from startProgressWindow on, leaving starts and running tests as they are', () => {
+        found(1);
+        found(2);
+        start(1);
+        client.startProgressWindow();
+        expect(client.getTestProgress()).toEqual({ testStarts: 1, testsRunning: 1, foundTests: 0, unendedTests: 0 });
+        // Test 2 was found before the window: its end changes nothing in it.
+        end(2, 'skip');
+        found(3);
+        expect(client.getTestProgress()).toEqual({ testStarts: 1, testsRunning: 1, foundTests: 1, unendedTests: 1 });
+        end(1);
+        start(3);
+        end(3);
+        expect(client.getTestProgress()).toEqual({ testStarts: 2, testsRunning: 0, foundTests: 1, unendedTests: 0 });
+    });
+
+    it('keeps a reused id\'s first found event, which can never end, among the unended', () => {
+        found(1);
+        found(1);
+        start(1);
+        end(1);
+        expect(client.getTestProgress()).toEqual({ testStarts: 1, testsRunning: 0, foundTests: 2, unendedTests: 1 });
+    });
+
+    it('ignores start and end events for unknown ids', () => {
+        found(1);
+        start(1);
+        start(9);
+        end(9);
+        expect(client.getTestProgress()).toEqual({ testStarts: 1, testsRunning: 1, foundTests: 1, unendedTests: 1 });
+    });
+
+    it('calls a progress listener after every event frame, not for a response or a malformed frame, until unsubscribed', () => {
+        const listener = mock();
+        const unsubscribe = client.onProgress(listener);
+        found(1);
+        start(1);
+        end(1);
+        socket.simulateMessage(JSON.stringify({ method: 'Heap.garbageCollected', params: {} }));
+        expect(listener).toHaveBeenCalledTimes(4);
+        socket.simulateMessage(JSON.stringify({ id: 99, result: {} }));
+        socket.simulateMessage('not json');
+        expect(listener).toHaveBeenCalledTimes(4);
+
+        unsubscribe();
+        found(2);
+        expect(listener).toHaveBeenCalledTimes(4);
+    });
+
+    it('calls the listener with the event already counted', () => {
+        found(1);
+        const seen: number[] = [];
+        client.onProgress(() => seen.push(client.getTestProgress().testStarts));
+        start(1);
+        expect(seen).toEqual([1]);
+    });
+
+    it('calls every listener even when one unsubscribes itself while being called', () => {
+        const calls: string[] = [];
+        const unsubscribeFirst = client.onProgress(() => {
+            calls.push('first');
+            unsubscribeFirst();
+        });
+        client.onProgress(() => calls.push('second'));
+        found(1);
+        found(2);
+        expect(calls).toEqual(['first', 'second', 'second']);
+    });
+
+    it('reports hasClosed, and tells the listeners, when the socket closes', () => {
+        const listener = mock(() => client.hasClosed);
+        client.onProgress(listener);
+        expect(client.hasClosed).toBe(false);
+
+        socket.close();
+
+        expect(client.hasClosed).toBe(true);
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(listener.mock.results[0]?.value).toBe(true);
+    });
+
+    it('reports hasClosed, and tells the listeners, when the client is closed', async () => {
+        // A socket whose close() fires no close event: only the client's close() can tell the listeners.
+        socket.close = () => {
+            socket.readyState = WebSocket.CLOSED;
+        };
+        const listener = mock(() => client.hasClosed);
+        client.onProgress(listener);
+
+        await client.close();
+
+        expect(client.hasClosed).toBe(true);
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(listener.mock.results[0]?.value).toBe(true);
+    });
+});

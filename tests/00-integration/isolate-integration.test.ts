@@ -5,13 +5,16 @@
  * (review A, finding 5): the plain run's record counts every file's test
  * starts, so it is accepted, and a load the published run's sensors saw while
  * the first file ran is still in the record when the last file's evaluation
- * writes it.
+ * writes it. Each file's drain request is answered before bun starts the next
+ * file, even when the wait falls back to the silence bound under a per-test
+ * timeout shorter than that wait.
  */
 
 import path from 'node:path';
 import { DryRunStatus } from '@stryker-mutator/api/test-runner';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
-import { coveredIds, dryRunOnce, idsIn, runsOf, useDryRunProjects } from '../helpers/dry-run-project.js';
+import { BunTestRunner } from '../../src/bun-test-runner.js';
+import { coveredIds, DRY_RUN_OPTIONS, dryRunOnce, idsIn, newRunner, recordingLogger, runsOf, useDryRunProjects } from '../helpers/dry-run-project.js';
 
 const { enter } = useDryRunProjects('isolate-integration-', { beforeAll, afterEach, afterAll });
 
@@ -26,6 +29,101 @@ const SOURCES = {
 const B_TEST = `${TEST_HEAD}import { dec } from '../src/b.js';\ntest('dec', () => {\n    expect(dec(1)).toBe(0);\n});\n`;
 
 describe('the dry run under --isolate (real bun children)', () => {
+    it('answers every test file\'s drain request without waiting out the silence bound: the first by its round trip, the rest from the test events', async () => {
+        // bun answers no inspector command after the first isolated file, so a round trip per file
+        // would wait out 4 s of silence for each file after the first.
+        const inc = `${TEST_HEAD}import { inc } from '../src/a.js';\n`;
+        await enter('isolate-drain', {
+            sources: SOURCES,
+            files:   {
+                'tests/a.test.js': `${inc}test('a1', () => {\n    expect(inc(1)).toBe(2);\n});\ntest('a2', () => {\n    expect(inc(2)).toBe(3);\n});\n`,
+                'tests/b.test.js': B_TEST,
+                // A skipped and a pending test after the last one that runs: their end events come last.
+                'tests/c.test.js': `${inc}test('c1', () => {\n    expect(inc(0)).toBe(1);\n});\ntest.skip('c2', () => {});\ntest.todo('c3');\n`,
+                // No test runs at all.
+                'tests/d.test.js': `${TEST_HEAD}test.skip('d1', () => {});\n`,
+                'tests/e.test.js': `${inc}let attempt = 0;\ntest('e1', () => {\n    attempt++;\n    expect(attempt).toBe(2);\n}, { retry: 1 });\n`,
+            },
+        });
+
+        const { result, logged } = await dryRunOnce({ bun: { bunArgs: ['--isolate'], alwaysImport: 'all' } });
+
+        expect({ status: result.status, error: logged.error, warn: logged.warn }).toEqual({ status: DryRunStatus.Complete, error: [], warn: [] });
+        // The skipped and pending tests are not tests Stryker can run, so the results leave them out.
+        expect(result.status === DryRunStatus.Complete && result.tests.map(test => [test.id, test.status])).toEqual([
+            ['tests/a.test.js > a1', 0], ['tests/a.test.js > a2', 0], ['tests/b.test.js > dec', 0], ['tests/c.test.js > c1', 0], ['tests/e.test.js > e1', 0],
+        ]);
+        const settledVia = logged.debug.flatMap(line => /^Drain handler settled via (\S+) /.exec(line)?.[1] ?? []);
+        expect(settledVia).toEqual(['ack', 'events', 'events', 'events', 'events']);
+        expect(logged.debug).toContainEqual(expect.stringMatching(/; drain handshake 5 requests: ack \(1\), events \(4\)$/));
+    }, 90_000);
+
+    describe('with a per-test timeout shorter than a drain wait that falls back to the silence bound', () => {
+        /** Each test file appends `<file> <epoch ms>` to this log as bun loads it. */
+        const LOAD_LOG = 'loads.log';
+        const loaded = (name: string): string => [
+            'import { appendFileSync } from \'node:fs\';\n',
+            'import path from \'node:path\';\n',
+            `appendFileSync(path.join(import.meta.dir, '..', '${LOAD_LOG}'), \`${name} \${Date.now()}\\n\`);\n`,
+        ].join('');
+        /** The runner with a 600 ms silence bound: a fallback wait outlasts a 200 ms hook timeout without taking 4 s. */
+        class ShortSilenceRunner extends BunTestRunner {
+            protected override readonly drainSilenceMs = 600;
+        }
+
+        // The runner forwards the bunfig's [test] timeout to the child's sanitized bunfig, but bun
+        // 1.4.5 did not apply it to tests or hooks when measured; the case stays in case a release does.
+        it.each([
+            ['bun\'s --timeout', { bunArgs: ['--isolate', '--timeout=200'] }, undefined],
+            ['the bunfig\'s [test] timeout', { bunArgs: ['--isolate'] }, '[test]\ntimeout = 200\n'],
+        ] as const)('%s fails no hook, and bun starts no test file before the previous one\'s drain request is answered', async (_how, bun, bunfig) => {
+            // The empty file (no test) can never be proven from the events, so its request, and the
+            // next file's, wait for the silence bound, longer than the 200 ms timeout.
+            await enter(bunfig === undefined ? 'isolate-hook-timeout-flag' : 'isolate-hook-timeout-bunfig', {
+                sources: SOURCES,
+                files:   {
+                    ...bunfig === undefined ? {} : { 'bunfig.toml': bunfig },
+                    'tests/a.test.js': `${TEST_HEAD}${loaded('a')}import { inc } from '../src/a.js';\ntest('inc', () => {\n    expect(inc(1)).toBe(2);\n});\n`,
+                    'tests/b.test.js': `${TEST_HEAD}${loaded('b')}`,
+                    'tests/c.test.js': `${TEST_HEAD}${loaded('c')}import { dec } from '../src/b.js';\ntest('dec', () => {\n    expect(dec(1)).toBe(0);\n});\n`,
+                },
+            });
+            const { logger, logged } = recordingLogger();
+            const settledAt: number[] = [];
+            const debug = logger.debug.bind(logger);
+            logger.debug = (template: string, ...args: unknown[]) => {
+                if(template.startsWith('Drain handler settled via')) {
+                    settledAt.push(Date.now());
+                }
+                debug(template, ...args);
+            };
+            const runner = newRunner(logger, { bun: { ...bun, alwaysImport: 'all' }, runnerClass: ShortSilenceRunner });
+            let result: Awaited<ReturnType<BunTestRunner['dryRun']>>;
+            try {
+                await runner.init();
+                result = await runner.dryRun(DRY_RUN_OPTIONS);
+            } finally {
+                await runner.dispose();
+            }
+
+            // No hook failure: a timed-out hook is a failure in bun's summary, which fails the dry run.
+            expect({ status: result.status, error: logged.error }).toEqual({ status: DryRunStatus.Complete, error: [] });
+            expect(result.status === DryRunStatus.Complete && result.tests.map(test => [test.id, test.status])).toEqual([['tests/a.test.js > inc', 0], ['tests/c.test.js > dec', 0]]);
+            const settledVia = logged.debug.flatMap(line => /^Drain handler settled via (\S+) /.exec(line)?.[1] ?? []);
+            expect(settledVia).toHaveLength(3);
+            expect(settledVia).toContain('silence');
+            expect(logged.warn).toEqual([expect.stringMatching(/^Inspector data looks abnormal after the dry run: drain handshake 3 requests: /)]);
+            // Each file after the first was loaded only once the previous file's drain request was answered.
+            const loadLog = await Bun.file(path.join(process.cwd(), LOAD_LOG)).text();
+            const loads = loadLog.trim().split('\n').map(line => Number(line.split(' ')[1]));
+            expect(loads).toHaveLength(3);
+            expect(settledAt).toHaveLength(3);
+            for(let file = 1; file < loads.length; file++) {
+                expect(loads[file]).toBeGreaterThanOrEqual(settledAt[file - 1]);
+            }
+        }, 90_000);
+    });
+
     it('accepts the plain run of two isolated test files, and publishes both files\' coverage', async () => {
         const { dir, instrumented } = await enter('isolate-two-runs', {
             sources: SOURCES,

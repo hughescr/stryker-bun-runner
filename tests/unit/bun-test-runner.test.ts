@@ -16,6 +16,7 @@ import { awaitChildExit, BunTestRunner, CHILD_EXIT_WAIT_MS } from '../../src/bun
 import * as coverageCollector from '../../src/coverage/collector.js';
 import * as coverageMapper from '../../src/coverage/coverage-mapper.js';
 import * as preloadGenerator from '../../src/coverage/preload-generator.js';
+import { DRAIN_ACK_SILENCE_TIMEOUT_MS } from '../../src/drain-handshake.js';
 import * as dryRunCompleteness from '../../src/dry-run-completeness.js';
 import * as inspectorModule from '../../src/inspector/inspector-client.js';
 import type { UnexpectedCloseContext, RequestStallInfo } from '../../src/inspector/inspector-client.js';
@@ -125,6 +126,7 @@ describe('BunTestRunner', () => {
         getEventCounts:           ReturnType<typeof mock>
         getCloseInfo:             ReturnType<typeof mock>
         getFoundIdCollisionStats: ReturnType<typeof mock>
+        startProgressWindow:      ReturnType<typeof mock>
     };
     let mockMapCoverageToInspectorIds: ReturnType<typeof mock>;
 
@@ -221,6 +223,7 @@ describe('BunTestRunner', () => {
             getEventCounts:           mock().mockReturnValue({ found: 0, start: 0, end: 0 }),
             getCloseInfo:             mock().mockReturnValue({ code: undefined, reason: undefined, wasClean: undefined, msFromLastFrameToClose: undefined }),
             getFoundIdCollisionStats: mock().mockReturnValue({ rawFoundCount: 0, uniqueFoundIdCount: 0, duplicateFoundIdCount: 0 }),
+            startProgressWindow:      mock(),
         };
         // @ts-expect-error - Mocking constructor, type system doesn't understand this pattern
         inspectorClientSpy = spyOn(inspectorModule, 'InspectorClient').mockImplementation(() => mockInspectorClient);
@@ -3331,7 +3334,7 @@ tests/example.test.ts:
                 await runner.init();
                 await runner.dryRun();
 
-                expect(mockSyncServer.setDrainHandler).toHaveBeenCalledWith(expect.any(Function));
+                expect(mockSyncServer.setDrainHandler).toHaveBeenCalledWith(expect.any(Function), expect.any(Function));
                 const drainHandler = mockSyncServer.setDrainHandler.mock.calls[0][0] as () => Promise<void>;
 
                 mockInspectorClient.send.mockClear();
@@ -11697,6 +11700,115 @@ error: Third failure message
               + 'if this recurs, please report it at https://github.com/hughescr/stryker-bun-runner/issues with this message, '
               + `your bun version and a debug log (logLevel: 'debug').\n${OUTPUT_FILE_HINT_LINE}`;
         }
+
+        type DrainHandler = (request?: { startedTests: number | undefined }) => Promise<void>;
+        type DroppedListener = (request: { startedTests: number | undefined }) => void;
+
+        /**
+         * An --isolate dry run of two test files, on the fake clock: the first file's drain
+         * request (a count of 1) is proven by its round trip; the second file's, with
+         * `secondCount`, sees the test events stay at `secondProgress` and falls back to the
+         * silence bound. `beforeSecond` runs between the two, with the listener the runner
+         * registered for requests the sync server drops.
+         */
+        async function isolatedDryRun(setup: {
+            tests:          TestInfo[]
+            executionOrder: number[]
+            stdout:         string
+            secondCount:    number
+            secondProgress: { testStarts: number, testsRunning: number, foundTests: number, unendedTests: number }
+            beforeSecond?:  (onDropped: DroppedListener) => void
+        }): Promise<{ result: Awaited<ReturnType<BunTestRunner['dryRun']>>, getTestProgress: ReturnType<typeof mock> }> {
+            mockInspectorClient.getTests.mockReturnValue(setup.tests);
+            mockInspectorClient.getExecutionOrder.mockReturnValue(setup.executionOrder);
+            mockInspectorClient.send.mockResolvedValue(undefined);
+            mockInspectorClient.getMsSinceLastFrame.mockReturnValue(DRAIN_ACK_SILENCE_TIMEOUT_MS);
+            const getTestProgress = mock().mockReturnValue(setup.secondProgress);
+            Object.assign(mockInspectorClient, { getTestProgress, onProgress: mock().mockReturnValue(() => undefined), hasClosed: false });
+            let resolveRegistered!: (registered: { handler: DrainHandler, onDropped: DroppedListener }) => void;
+            const handlerRegistered = new Promise<{ handler: DrainHandler, onDropped: DroppedListener }>((resolve) => {
+                resolveRegistered = resolve;
+            });
+            mockSyncServer.setDrainHandler.mockImplementation((handler: DrainHandler, onDropped: DroppedListener) => resolveRegistered({ handler, onDropped }));
+            mockRunBunTests.mockImplementation((options: { onInspectorReady?: (url: string) => void }) => {
+                options.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                return (async () => {
+                    const { handler, onDropped } = await handlerRegistered;
+                    // The first file's request: the round trip is answered.
+                    await handler({ startedTests: 1 });
+                    setup.beforeSecond?.(onDropped);
+                    // The second file's: bun answers no command now, and the events never complete.
+                    const second = handler({ startedTests: setup.secondCount });
+                    jest.advanceTimersByTime(DRAIN_ACK_SILENCE_TIMEOUT_MS);
+                    await second;
+                    return { exitCode: 0, stdout: setup.stdout, stderr: '', timedOut: false };
+                })();
+            });
+
+            jest.useFakeTimers();
+            try {
+                const runner = new BunTestRunner(mockLogger, { bun: { bunArgs: ['--isolate'] } } as unknown as StrykerOptions);
+                await runner.init();
+                return { result: await runner.dryRun(), getTestProgress };
+            } finally {
+                jest.useRealTimers();
+            }
+        }
+
+        const ABNORMAL_DRAIN = 'Inspector data looks abnormal after the dry run: %s — test results may be incomplete; enable debug logging for the full drain/close/collision diagnostics';
+
+        it('accepts an --isolate dry run whose second file\'s only frames were found events of a test that never ran or reported (left out by .only), lost after its drain fell back to the silence bound: nothing Stryker is given is missing', async () => {
+            // The first file ran test 1. The second file's found event for a test that .only left out never arrived.
+            const { result } = await isolatedDryRun({
+                tests:          [{ id: 1, name: 'one', fullName: 'one', type: 'test', status: 'pass', url: '/project/tests/a.test.ts' }],
+                executionOrder: [1],
+                stdout:         ' 1 pass\n 0 fail\n',
+                secondCount:    0,
+                secondProgress: { testStarts: 1, testsRunning: 0, foundTests: 0, unendedTests: 0 },
+            });
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(result.status === DryRunStatus.Complete && result.tests.map(test => [test.name, test.status])).toEqual([['/project/tests/a.test.ts > one', 0]]);
+            expect(mockLogger.warn).toHaveBeenCalledWith(ABNORMAL_DRAIN, 'drain handshake 2 requests: ack (1), silence (1)');
+        });
+
+        it('warns when the sync server dropped a drain request unserved, though every request served was proven', async () => {
+            const { result } = await isolatedDryRun({
+                tests:          [{ id: 1, name: 'one', fullName: 'one', type: 'test', status: 'pass', url: '/project/tests/a.test.ts' }],
+                executionOrder: [1],
+                stdout:         ' 1 pass\n 0 fail\n',
+                secondCount:    0,
+                secondProgress: { testStarts: 1, testsRunning: 0, foundTests: 0, unendedTests: 0 },
+                beforeSecond:   (onDropped) => {
+                    onDropped({ startedTests: 0 });
+                },
+            });
+
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(mockLogger.warn).toHaveBeenCalledWith(ABNORMAL_DRAIN, 'drain handshake 2 requests: ack (1), silence (1); 1 dropped unserved');
+        });
+
+        it('still fails an --isolate dry run whose second file lost a TestReporter.end event: that file\'s drain request cannot be proven, falls back to the silence bound, and the gate refuses the run', async () => {
+            // Two test files, one test each; test 2 started but its end event never arrived.
+            const { result, getTestProgress } = await isolatedDryRun({
+                tests: [
+                    { id: 1, name: 'one', fullName: 'one', type: 'test', status: 'pass', url: '/project/tests/a.test.ts' },
+                    { id: 2, name: 'two', fullName: 'two', type: 'test', url: '/project/tests/b.test.ts' },
+                ],
+                executionOrder: [1, 2],
+                stdout:         ' 2 pass\n 0 fail\n',
+                secondCount:    1,
+                secondProgress: { testStarts: 2, testsRunning: 1, foundTests: 1, unendedTests: 1 },
+            });
+
+            expect(getTestProgress).toHaveBeenCalled();
+            expect(result.status).toBe(DryRunStatus.Error);
+            expect(result.status === DryRunStatus.Error && result.errorMessage).toContain('1 test(s) started but never reported a result: their TestReporter.end events were lost');
+            expect(mockLogger.warn).toHaveBeenCalledWith(
+                'Inspector data looks abnormal after the dry run: %s — test results may be incomplete; enable debug logging for the full drain/close/collision diagnostics',
+                'drain handshake 2 requests: ack (1), silence (1)'
+            );
+        });
 
         describe('the complete output of a failed dry run (the bun.dryRunOutputFile option)', () => {
             const LOST_TEST = 'bun\'s summary counts 5 passing test(s), but the Bun inspector reported 4: test events were lost or merged on the way from bun to the runner';

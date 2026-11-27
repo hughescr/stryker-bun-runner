@@ -756,23 +756,65 @@ wait is event-driven: it ends the moment bun prints the URL, the child exits, or
 ### The drain handshake
 
 When the tests are done, the child does not exit straight away. Its final `afterAll` writes the
-coverage file, then sends `drain-request` on the sync socket and waits for `drained`. The runner
-answers only after a `TestReporter.enable` round trip on the same, ordered inspector connection
-the test events arrive on succeeds, which proves it has received and processed every event the
-child sent. Without this, a runner that fell behind on a busy machine would lose whatever it had
-not processed when the child exited. A `drain-request` that arrives before the runner's drain
-handler is registered is queued and answered once the handler is in place. Requests that arrive
-while a round trip is in flight share it; once it is over, the next request gets a round trip of
-its own. Under `--isolate` each test file sends one, so the last file's `drained` follows a round
-trip made after its events.
+coverage file, then sends `drain-request <n>` on the sync socket, `<n>` being the number of times
+the coverage preload's `beforeEach` ran (once per test attempt, retries included; an earlier
+project preload's `beforeEach` that throws can make it smaller, on a run that is failing anyway),
+and waits for `drained`. That `afterAll` has a timeout of its own, 60 s, above the child's 40 s
+fallback for the wait, so neither bun's default per-test timeout nor `--timeout` can fail the hook
+while the runner is still answering (under `--isolate`, bun would then start the next test file
+during the wait); no timeout of the project's tests or hooks changes. The runner answers once it
+has proof that it has received and processed every inspector event the child sent before asking,
+or once its wait gives up (below). Without this, a runner that fell behind on a busy machine would
+lose whatever it had not processed when the child exited. Requests are served one at a time, in
+arrival order; one that arrives before the runner's drain handler is registered is queued and
+served once the handler is in place, and a repeat from a child whose request is still waiting is
+answered with it. A queued request whose child disconnects, or that is still queued when the sync
+server closes, is dropped unserved, and the launch is then not proven. Both proofs rest on the
+events arriving, in order, on one inspector connection:
+
+- **The first request of a launch**: a `TestReporter.enable` round trip. Its reply comes after
+  every event bun sent before it. Without `--isolate` this is the only request.
+- **Each later request**: one per test file under `--isolate`, where bun evaluates the preload
+  again for each file. Once the first file's global object has been replaced, bun answers no
+  inspector command at all (measured on bun 1.4.0 to 1.4.6), while it still sends the test
+  events, so a round trip there could only wait out the silence bound below. The runner proves
+  these requests from the events instead. The counts of all requests so far add up to the test
+  start events the launch has sent (the next file's tests do not start until this request is
+  answered). The request is proven when the start events received reach that sum, no started
+  test is still waiting for its end event, and at least one test was found since the previous
+  request settled and every test found since then has its end event. Within a file bun sends
+  every `TestReporter.found` event before the first start or end event, and every test that is
+  not filtered out by `.only` ends with an end event (skipped, pending and filtered-by-name tests
+  get one with no start). So once one of the file's end events is in, all of its found events
+  are, and once all of its tests have ended, the file's last event, and everything before it,
+  has arrived. That holds only while every earlier request of the launch was proven: after one
+  that was not, a late event of an earlier file could stand in for one of this file's. So once a
+  request of a launch settles without proof (or one is dropped unserved), every later request of
+  that launch waits for the silence bound below, and the launch is reported as not proven. The
+  completeness gate's exact comparison of coverage keys with start events (one each per
+  `beforeEach`) fails any run whose counts would not match.
 
 The runner's wait is progress-based: it keeps waiting while the inspector connection is still
 receiving frames of any kind, and gives up only after 4 s of complete silence, or at an absolute
 ceiling of 30 s. Either way it then sends `drained` at once, so the child is released rather than
-left to time out. The child's own fallback (40 s, above the runner's ceiling) only matters when
-the sync channel itself is dead. After the child exits, the runner gives the inspector socket up to
-1 s to finish closing before it reads the collected data. These bounds are fixed; there are no
-options for them.
+left to time out. A wait on the events also ends at once if the inspector connection closes.
+Under `--isolate`, a file waits for the silence bound when it can never meet the proof (a test
+file with no tests, or one with a test that is found and then neither run nor skipped: left out
+by `.only`, or under a failed `beforeAll`), and so does every file after it in the same launch.
+The child's own fallback (40 s, above the runner's ceiling) only matters when the sync channel
+itself is dead. After the child exits, the runner gives the inspector socket up to 1 s to finish
+closing before it reads the collected data. These bounds are fixed; there are no options for
+them.
+
+What a wait that gives up does not prove is that every inspector frame arrived. The dry run does
+not need that, and does not promise it: it is refused whenever a test result or a test's coverage
+could be missing or credited to the wrong test, which is what the completeness gate below checks
+against bun's summary and the preload's coverage keys. A lost end event of a test that ran is
+caught there (the test started and has no result), and so is a lost start or a test missing from
+the events. Frames whose loss changes nothing Stryker is given are not: a `TestReporter.found`
+event of a test that never ran and never reported a result (left out by `.only`, say) can be lost
+after a wait that gave up, and the dry run is still accepted, with the one abnormal-drain warning
+(see [Inspector diagnostics](#inspector-diagnostics)).
 
 Mutant runs are not held open this way: they run small, filtered subsets, and the completeness
 gate does not apply to them.
@@ -789,6 +831,12 @@ followed by every problem found, joined by `; `. The test registry is not persis
 workers cannot load a corrupted one. The gate only runs when no test failed; a dry run with
 failing tests is reported as such, and Stryker stops on it. With `coverageAnalysis: 'off'` the
 per-test keys carry no hits, and are compared all the same.
+
+What the gate guarantees is that the dry run is refused when any test result or any test's
+coverage could be missing or misattributed. It does not promise that every inspector frame
+arrived: a lost `TestReporter.found` event of a test that never ran and never reported a result
+leaves nothing that Stryker is given missing, and is not refused (see
+[The drain handshake](#the-drain-handshake)).
 
 | Problem in the message | What was lost | Likely cause |
 |---|---|---|
@@ -916,14 +964,19 @@ wrong about.
 
 A healthy dry run is quiet about the handshakes at warn. The detail is at debug
 (`Drain-request received`, `Drain handler settled via ...`, `Post-drain inspector snapshot`,
-`Post-drain inspector close/collision diagnostics`): how the drain settled (`ack`, `silence`,
-`ceiling` or `send-rejected`), the event counts seen during the wait, any gaps in bun's test ids,
-the WebSocket close code, reason and timing, and raw versus unique `TestReporter.found` counts.
+`Post-drain inspector close/collision diagnostics`, and under `--isolate` a `Drain-request <n> of
+this launch` line for each request after the first): how each drain request settled (`ack` for
+the round trip, `events` for the proof from the test events, or `silence`, `ceiling`,
+`send-rejected` or `closed`), with a count per way for a launch that made several, the event
+counts seen during the wait, any gaps in bun's test ids, the WebSocket close code, reason and
+timing, and raw versus unique `TestReporter.found` counts.
 
 At warn, the dry run logs one `Inspector data looks abnormal after the dry run:` line, only when
-the drain did not settle via `ack` (or never happened), gaps in the found ids remain, or a found id
-was reused (the Bun `TestReporter` id-collision bug, in which two interleaved id sequences merge two
-tests under one id; on an otherwise passing run the completeness gate also fails it). The
+a drain request did not settle via `ack` or `events` (or none was made, or one was dropped
+unserved), gaps in the found ids
+remain, or a found id was reused (the Bun `TestReporter` id-collision bug, in which two interleaved
+id sequences merge two tests under one id; on an otherwise passing run the completeness gate also
+fails it). The
 WebSocket close code is not a condition: bun closes the inspector socket with code 1006 (`wasClean`
 false, reason `Connection ended`) a few milliseconds after the drain acknowledgment on every
 healthy run. A close with reason `ERR_WEBSOCKET_TIMEOUT` mid-run, on a roughly 252-second cadence,

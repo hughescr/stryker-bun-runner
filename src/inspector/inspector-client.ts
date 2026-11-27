@@ -88,6 +88,22 @@ export interface FoundIdCollisionStats {
     duplicateFoundIdCount: number
 }
 
+/**
+ * How far the test events have got, for the drain handshake's proof that it
+ * has every event of a test file — see {@link InspectorClient.getTestProgress}.
+ * Describe blocks are left out throughout.
+ */
+export interface TestProgress {
+    /** TestReporter.start events received for tests, one per attempt (retries included). */
+    testStarts:   number
+    /** Tests that have received a start event and no end event since. */
+    testsRunning: number
+    /** Tests among the TestReporter.found events received from the given position on. */
+    foundTests:   number
+    /** How many of those tests have not received their end event. */
+    unendedTests: number
+}
+
 /** Payload for {@link InspectorEventHandlers.onRequestStall}. */
 export interface RequestStallInfo {
     /** The inspector protocol method that has gone unanswered (e.g. 'TestReporter.enable'). */
@@ -252,6 +268,15 @@ export class InspectorClient {
     /** Running total of TestReporter.end events received. See {@link getEventCounts}. */
     private endCount = 0;
 
+    /** Tests found since {@link startProgressWindow} was last called (or since construction). See {@link getTestProgress}. */
+    private windowTests = 0;
+    /** Of those, the ones with no end event yet; a reused id's earlier entity stays here, as it can no longer end. */
+    private readonly windowUnended = new Set<TestInfo>();
+    /** Tests that have a start event and no end event yet. See {@link getTestProgress}. */
+    private readonly runningTests = new Set<number>();
+    /** Called after every inspector event and when the connection closes. See {@link onProgress}. */
+    private readonly progressListeners = new Set<() => void>();
+
     /**
    * WebSocket close code/reason/wasClean and the ms gap between the last
    * received frame and the close event, captured unconditionally the instant
@@ -325,7 +350,7 @@ export class InspectorClient {
    * @param params Parameters for the method
    * @param timeoutMs Optional per-call override of the constructor-level requestTimeout — used by the
    * drain handshake, whose progress-extended wait must not be cut short by the fixed per-request timer
-   * (see bun-test-runner.ts DRAIN_ACK_ABSOLUTE_CEILING_MS).
+   * (see DRAIN_ACK_ABSOLUTE_CEILING_MS in src/drain-handshake.ts).
    * @returns Promise that resolves with the response result
    * @throws {InspectorTimeoutError} if request times out
    */
@@ -357,7 +382,7 @@ export class InspectorClient {
                     const msSinceLastFrame = this.getMsSinceLastFrame();
                     // Distinguishes "other traffic still arriving" (this signal) from total
                     // silence (a DIFFERENT signal, already covered by raceAgainstSilence in
-                    // bun-test-runner.ts) — see 'does not fire onRequestStall when no frames
+                    // src/drain-handshake.ts) — see 'does not fire onRequestStall when no frames
                     // have arrived at all'.
                     if(msSinceLastFrame < REQUEST_STALL_WARN_MS) {
                         this.handlers.onRequestStall!({ method, id, msUnanswered: REQUEST_STALL_WARN_MS, msSinceLastFrame });
@@ -424,6 +449,37 @@ export class InspectorClient {
         }
 
         this.ws = null;
+        // No event can arrive any more: a wait on the events must stop now (see onProgress).
+        this.notifyProgress();
+    }
+
+    /**
+   * True once the connection has closed, or {@link close} has been called: no
+   * further event can arrive.
+   */
+    get hasClosed(): boolean {
+        return this.wsClosed || this.isClosing;
+    }
+
+    /**
+   * Call `listener` after every inspector event is processed, and when the
+   * connection closes (see {@link hasClosed}), until the returned function is
+   * called. The drain handshake waits on the test events this way instead of
+   * polling (see {@link getTestProgress}).
+   */
+    onProgress(listener: () => void): () => void {
+        this.progressListeners.add(listener);
+        return () => {
+            this.progressListeners.delete(listener);
+        };
+    }
+
+    private notifyProgress(): void {
+        // A listener may unsubscribe itself while being called: deleting the
+        // current entry of a Set during for…of is safe.
+        for(const listener of this.progressListeners) {
+            listener();
+        }
     }
 
     /**
@@ -520,7 +576,7 @@ export class InspectorClient {
    * Milliseconds since the last frame of ANY kind was received on this
    * connection (or since connect()/construction if none yet). Proves the
    * socket's read side is alive and making progress — consumed by the drain
-   * handler's silence-based wait (bun-test-runner.ts step 6.5).
+   * handler's silence-based wait (src/drain-handshake.ts).
    */
     getMsSinceLastFrame(): number {
         return Date.now() - this.lastFrameReceivedAt;
@@ -529,6 +585,31 @@ export class InspectorClient {
     /** Running totals of TestReporter.* events received, for computing backlog deltas around the drain handshake. */
     getEventCounts(): { found: number, start: number, end: number } {
         return { found: this.foundCount, start: this.startCount, end: this.endCount };
+    }
+
+    /**
+   * How far the test events have got: test starts so far, tests started and
+   * not yet ended, and the tests found since {@link startProgressWindow} was
+   * last called, with how many of those have not ended. Kept up to date as
+   * the events arrive, so reading it costs nothing however many tests there are.
+   */
+    getTestProgress(): TestProgress {
+        return {
+            testStarts:   this.executionOrder.length,
+            testsRunning: this.runningTests.size,
+            foundTests:   this.windowTests,
+            unendedTests: this.windowUnended.size,
+        };
+    }
+
+    /**
+   * Start counting found tests afresh (see {@link getTestProgress}): the drain
+   * handshake calls this as each drain request settles, so the next request
+   * looks only at the tests found after it.
+   */
+    startProgressWindow(): void {
+        this.windowTests = 0;
+        this.windowUnended.clear();
     }
 
     /**
@@ -626,6 +707,7 @@ export class InspectorClient {
             } else if(isTestReporterEndEvent(message)) {
                 this.handleTestEnd(message.params);
             }
+            this.notifyProgress();
         } catch (error) {
             this.handleError(error instanceof Error ? error : new Error(String(error)));
         }
@@ -650,6 +732,10 @@ export class InspectorClient {
         };
 
         this.testHierarchy.set(params.id, testInfo);
+        if(testInfo.type === 'test') {
+            this.windowTests++;
+            this.windowUnended.add(testInfo);
+        }
 
         if(this.handlers.onTestFound) {
             this.handlers.onTestFound(testInfo);
@@ -670,6 +756,7 @@ export class InspectorClient {
         // Only track execution order for actual tests, not describe blocks
         if(testInfo.type === 'test') {
             this.executionOrder.push(params.id);
+            this.runningTests.add(params.id);
         }
 
         if(this.handlers.onTestStart) {
@@ -688,6 +775,8 @@ export class InspectorClient {
             return;
         }
 
+        this.runningTests.delete(params.id);
+        this.windowUnended.delete(testInfo);
         // Update test info with results
         testInfo.status = params.status;
         testInfo.elapsed = params.elapsed;
@@ -764,6 +853,7 @@ export class InspectorClient {
         for(const finish of waiters) {
             finish();
         }
+        this.notifyProgress();
 
         // Stryker disable next-line all: early return when intentionally closing (or when
         // the caller already called expectClose()) prevents duplicate error handling,

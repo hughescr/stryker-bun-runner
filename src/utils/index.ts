@@ -1,7 +1,7 @@
 export { assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs } from './bun-args.js';
 export { checkBunVersion, MIN_BUN_VERSION } from './bun-version.js';
 export { SyncServer } from './sync-server.js';
-export type { SyncServerOptions } from './sync-server.js';
+export type { SyncServerOptions, DrainRequest } from './sync-server.js';
 export { generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, readBunfigTestPreloads, readBunfigForScan } from './bunfig-sanitizer.js';
 export type { DroppedBunfigKey } from './bunfig-sanitizer.js';
 export { normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName } from './test-name.js';
