@@ -361,6 +361,17 @@ gate('gate-ts-alias', {
     tsconfig:   { compilerOptions: { baseUrl: '.', paths: { '@flag': ['./src/flag.js'] } } },
     importLine: "import { loadFlag } from './helpers/loader.js';",
 }, { answer: 'dynamic', mandatory: ['src/gate.js'], named: [], reason: 'can load src/flag.js' });
+// The loader guarded by a value that bun's transpiler folds differently from `bun test` (NODE_ENV "development" or the
+// runner's own; process.browser true): read folded, the guarded import() vanished and the scan answered static. This
+// process has NODE_ENV "test", which the helper inherits; the test after the table runs the first under other values.
+gate('gate-node-env-test', {
+    files:      { 'helpers/loader.js': "export const loadFlag = () => process.env.NODE_ENV === 'test' ? import('../src/flag.js') : Promise.resolve({ value: true });\n" },
+    importLine: "import { loadFlag } from './helpers/loader.js';",
+}, { answer: 'dynamic', mandatory: ['src/gate.js'], named: [], reason: 'can load src/flag.js' });
+gate('gate-not-browser', {
+    files:      { 'helpers/loader.js': "export const loadFlag = () => !process.browser ? import('../src/flag.js') : Promise.resolve({ value: true });\n" },
+    importLine: "import { loadFlag } from './helpers/loader.js';",
+}, { answer: 'dynamic', mandatory: ['src/gate.js'], named: [], reason: 'can load src/flag.js' });
 gate('gate-cli-preload', {
     files:      { 'pre.mjs': "globalThis.loadFlag = () => import('./src/flag.js');\n" },
     roots:      ['pre.mjs'],
@@ -650,6 +661,28 @@ describe('the import scan helper on the fixture table (real bun, launched as the
 
         await expect(readFile(path.join(macro.dir, 'MACRO-RAN'), 'utf8')).rejects.toThrow();
         await expect(readFile(path.join(bunfig.dir, 'PRELOAD-RAN'), 'utf8')).rejects.toThrow();
+    });
+
+    it('keeps the NODE_ENV guard (gate-node-env-test) whatever NODE_ENV and BUN_ENV the runner has, which bun\'s transpiler would fold it to', async () => {
+        const { dir, input } = fixtures.get('gate-node-env-test')!;
+        const saved = { NODE_ENV: process.env.NODE_ENV, BUN_ENV: process.env.BUN_ENV };
+        const answers: string[][] = [];
+        try {
+            for(const env of [{}, { NODE_ENV: 'test' }, { NODE_ENV: 'production' }, { NODE_ENV: 'test', BUN_ENV: 'production' }]) {
+                delete process.env.NODE_ENV;
+                delete process.env.BUN_ENV;
+                Object.assign(process.env, env);
+                // eslint-disable-next-line no-await-in-loop -- one environment after another
+                const report = await runImportScan(input, { bunPath: process.execPath, workDir });
+                answers.push([relative(dir, report.result).answer, ...report.result.reasons]);
+            }
+        } finally {
+            restoreEnv('NODE_ENV', saved.NODE_ENV);
+            restoreEnv('BUN_ENV', saved.BUN_ENV);
+        }
+
+        const expected = ['dynamic', 'project code can load src/flag.js through a literal import() or require() outside the test files and preloads (from helpers/loader.js)'];
+        expect(answers).toEqual([expected, expected, expected, expected]);
     });
 
     it('the control: bun run from the project directory does run its bunfig preload, so the b-bunfig sentinel works', async () => {

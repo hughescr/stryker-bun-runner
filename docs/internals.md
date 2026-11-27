@@ -617,6 +617,17 @@ reads:
 | the same in any other file; a literal `require.resolve()` of a file of E | a possible load |
 | a computed, aliased or passed `import()` or `require`, a member-accessed `require`, computed access on `module`, `import.meta` or a loader alias, a call through a computed key that is not a literal (a string, a number, a plain template, `true`, `false` or `null`) on `globalThis`, `global`, `self` or `window` (`globalThis[k](…)`, also inside grouping parentheses such as `(globalThis?.[k])(…)`, and `new window[k]` when that member is itself the constructor, not `new window[k].C()`; reading, writing or deleting such a key, as a copy of jsdom's globals does, loads nothing), `module.constructor._load`, `createRequire`, `eval`, the `Function` constructor (aliased, passed or called) other than the instrumentation header's exact `new Function("return this")`, `Bun.plugin`, a `plugin` from `bun`, an import of `node:module` or `node:vm`, a macro import; a file it cannot read or tokenize | unknown |
 
+The transpiler replaces some expressions with constants and drops the branch a constant condition
+rules out, with every load in it. Three of those constants are not what a `bun test` child sees, so
+the scan keeps them as written: `process.env.NODE_ENV` and `process.env.BUN_ENV`, which it would
+print as the scan process's own `BUN_ENV` or `NODE_ENV`, else "development" (the child reads its own,
+with `NODE_ENV` "test" when unset), and `process.browser`, which it would print as `true` (the child
+sees `false`). Both branches of a condition on them then stay in the output, and a literal load in
+either is read as above (folded, `if (process.env.NODE_ENV === 'test') require('./x.js')` vanished,
+and a mutated file the tests load could be left out with no message). The other folds among the
+expressions probed on bun 1.4.5, `typeof require` and `import.meta.hot`, print the value every
+`bun test` child has; `tests/unit/import-scan-folds.test.ts` fails when bun folds another of them.
+
 Each specifier is resolved with bun's resolver from the importing file, both as an import and as a
 require. A built-in, a non-code asset or package code (a real path with a `node_modules` segment) is
 not followed; project code is (after realpath; a workspace package linked into `node_modules` is

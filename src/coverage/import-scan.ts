@@ -888,6 +888,23 @@ function real(file: string): string {
     }
 }
 
+/**
+ * Expressions that bun's transpiler, at the scan's options (target "browser"),
+ * replaces with a value of its own that a `bun test` child does not see, mapped
+ * to themselves so that they stay unfolded. Folded, a condition on one of them is
+ * a constant, and the branch it rules out is dropped from the output with every
+ * load in it: the transpiler prints both `process.env.NODE_ENV` and
+ * `process.env.BUN_ENV` as the scan process's `BUN_ENV`, else its `NODE_ENV`, else
+ * "development", where the child reads its own variables (with `NODE_ENV` "test"
+ * when unset), which a `.env` file or a preload can also set; it prints
+ * `process.browser` as `true`, where the child sees `false`. Kept as
+ * written, both branches stay in the output, and a literal load in either is read
+ * by the usual rules. The only other folds of bun 1.4.5 among the expressions
+ * tests/unit/import-scan-folds.test.ts probes, `typeof require` ("function") and
+ * `import.meta.hot` (undefined), print the one value every `bun test` child has.
+ */
+export const SCAN_DEFINE: Readonly<Record<string, string>> = Object.fromEntries(['process.env.NODE_ENV', 'process.env.BUN_ENV', 'process.browser'].map(key => [key, key]));
+
 /** One run of the scan over one input. */
 class ImportScan {
     private readonly projectReal: string;
@@ -901,7 +918,8 @@ class ImportScan {
     private tsconfig:             string | undefined;
     /** One transpiler per loader and `autoImportJSX` setting. */
     private readonly transpilers = new Map<string, Bun.Transpiler>();
-    private readonly outputScanner = new Bun.Transpiler({ loader: 'js' });
+    /** Its define matches the transpilers', so that it keeps the same branches when it reads their output. */
+    private readonly outputScanner = new Bun.Transpiler({ loader: 'js', define: SCAN_DEFINE });
     private readonly resolutions = new Map<string, Resolution>();
     /** A `require` for each directory resolved from (resolution depends on the directory only). */
     private readonly requires = new Map<string, NodeJS.Require>();
@@ -1035,7 +1053,7 @@ class ImportScan {
         const key = `${loader} ${autoImportJSX}`;
         let transpiler = this.transpilers.get(key);
         if(transpiler === undefined) {
-            const options = { loader, trimUnusedImports: loader === 'ts' || loader === 'tsx', autoImportJSX };
+            const options = { loader, trimUnusedImports: loader === 'ts' || loader === 'tsx', autoImportJSX, define: SCAN_DEFINE };
             try {
                 transpiler = new Bun.Transpiler({ ...options, ...this.tsconfig === undefined ? {} : { tsconfig: this.tsconfig } });
             } catch (error) {

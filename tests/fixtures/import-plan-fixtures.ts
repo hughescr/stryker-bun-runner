@@ -303,6 +303,16 @@ export const GATE_TS_ALIAS = gate('import { loadFlag } from \'./helpers/loader.j
     'tsconfig.json':     JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@flag': ['./src/flag.js'] } } }),
 });
 
+/** The loader in project code, guarded by `process.env.NODE_ENV === 'test'`, which bun's transpiler folds to the scan process's NODE_ENV or "development". */
+export const GATE_NODE_ENV = gate('import { loadFlag } from \'./helpers/loader.js\';', {
+    'helpers/loader.js': 'export const loadFlag = () => process.env.NODE_ENV === \'test\' ? import(\'../src/flag.js\') : Promise.resolve({ value: true });\n',
+});
+
+/** The loader in project code, guarded by `!process.browser`, which bun's transpiler folds to false. */
+export const GATE_NOT_BROWSER = gate('import { loadFlag } from \'./helpers/loader.js\';', {
+    'helpers/loader.js': 'export const loadFlag = () => !process.browser ? import(\'../src/flag.js\') : Promise.resolve({ value: true });\n',
+});
+
 /** A preload the user passes in bun.bunArgs provides the loader: a root of the scan. */
 export const GATE_CLI_PRELOAD = gate('const loadFlag = () => globalThis.loadFlag();', {
     'pre.mjs': 'globalThis.loadFlag = () => import(\'./src/flag.js\');\n',

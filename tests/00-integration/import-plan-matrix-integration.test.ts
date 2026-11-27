@@ -71,6 +71,13 @@ async function watchedFiles(dir: string): Promise<string[]> {
     return (campaign?.watchList ?? []).map(file => path.relative(dir, file));
 }
 
+/** Put NODE_ENV back as it was before a test unset it. */
+function restoreNodeEnv(saved: string | undefined): void {
+    if(saved !== undefined) {
+        process.env.NODE_ENV = saved;
+    }
+}
+
 /** The M1 line of a one-run publication of two files that imports one, for the reason `why`, and leaves out `left`. */
 const oneRunList = (why: string, left: string): string => `Dry run: of the 2 files matched by mutate, the runner imports 1 before the tests: 1 ${why}. `
   + `It does not import the other 1 itself: ${left}. If the tests do load one of those in a way the runner cannot see (through a package, a worker or a child process), add it to bun.alwaysImport.`;
@@ -260,6 +267,27 @@ describe('the reviewer\'s gate / flag / probe-adapter counterexample and its var
         expect(runsOf(logged)).toEqual({ plain: 1, inspected: 1 });
         expect(result.status).toBe(DryRunStatus.Complete);
         expect(publishedOf(result), bothDiagnosis).toEqual(publishedOf(all));
+    }, 60_000);
+
+    it.each([
+        ['node-env', F.GATE_NODE_ENV],
+        ['not-browser', F.GATE_NOT_BROWSER],
+    ] as const)('%s: a guard bun\'s transpiler folds otherwise than the tests see it stays in the scan: `dynamic`, two runs, flag.js covered as with bun.alwaysImport \'all\'', async (name, fixture) => {
+        // Unset, as in a runner started from a shell: the scan's transpiler would fold it to "development", and the tests see "test".
+        const saved = process.env.NODE_ENV;
+        delete process.env.NODE_ENV;
+        try {
+            const { dir, instrumented, result, logged, all, bothDiagnosis } = await againstAll(`gate-${name}`, fixture);
+            const [flagValue] = idsIn(instrumented, dir, 'src/flag.js');
+
+            expect(scanAnswerOf(logged)).toBe('dynamic');
+            expect(runsOf(logged)).toEqual({ plain: 1, inspected: 1 });
+            expect(result.status).toBe(DryRunStatus.Complete);
+            expect(coveredIds(result).has(flagValue), bothDiagnosis).toBe(true);
+            expect(publishedOf(result), bothDiagnosis).toEqual(publishedOf(all));
+        } finally {
+            restoreNodeEnv(saved);
+        }
     }, 60_000);
 
     it.each([
