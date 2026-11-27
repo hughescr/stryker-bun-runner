@@ -197,6 +197,25 @@ export async function discoverTestFiles(
     logger?: Pick<Logger, 'warn' | 'debug'>,
     sourceBunfig?: string
 ): Promise<string[] | undefined> {
+    const walkRoot = (await readBunfigTestRoot(cwd, sourceBunfig)) ?? cwd;
+    const results = await walkTestFiles(walkRoot, cwd, logger);
+
+    if(results.length === 0) {
+        // Stryker disable next-line StringLiteral: diagnostic logging message
+        logger?.warn('discoverTestFiles: no test files found in %s; falling back to Bun discovery', walkRoot);
+        return undefined;
+    }
+
+    // Stryker disable next-line StringLiteral: diagnostic logging message
+    logger?.debug('discoverTestFiles: found %d test files in %s', results.length, cwd);
+    return results;
+}
+
+/**
+ * The test files below `walkRoot`, found by bun's rules (see
+ * {@link discoverTestFiles}), relative to `cwd` and sorted.
+ */
+async function walkTestFiles(walkRoot: string, cwd: string, logger?: Pick<Logger, 'warn' | 'debug'>): Promise<string[]> {
     const results: string[] = [];
     // Track real (resolved) directory paths to prevent infinite loops via symlinks.
     const visitedRealPaths = new Set<string>();
@@ -234,21 +253,47 @@ export async function discoverTestFiles(
         }
     }
 
-    const walkRoot = (await readBunfigTestRoot(cwd, sourceBunfig)) ?? cwd;
     await walk(walkRoot);
-
-    if(results.length === 0) {
-        // Stryker disable next-line StringLiteral: diagnostic logging message
-        logger?.warn('discoverTestFiles: no test files found in %s; falling back to Bun discovery', walkRoot);
-        return undefined;
-    }
 
     // Already sorted because we sorted entries inside each directory and the
     // recursive walk visits directories in sorted order.  An explicit top-level
     // sort ensures stability even if the walk order ever changes.
     // Stryker disable next-line MethodExpression: equivalent on macOS APFS/HFS+ — walk order is already alphabetical; sort is a no-op here but ensures portability on Linux
     results.sort((a, b) => a.localeCompare(b));
-    // Stryker disable next-line StringLiteral: diagnostic logging message
-    logger?.debug('discoverTestFiles: found %d test files in %s', results.length, cwd);
     return results;
+}
+
+/**
+ * The test files that `entries`, the test-file arguments the runner hands
+ * `bun test`, make bun run: absolute paths, each once, in the order the entries
+ * give them. An entry is resolved against `cwd`, as the runner spells it to bun
+ * (see buildTestFileArgs): a file is itself, a directory is every test file bun
+ * finds below it (walked by the rules of {@link discoverTestFiles}).
+ *
+ * An entry that is neither an existing file nor an existing directory makes the
+ * set unknowable here (bun would report it, or read it some other way), and is
+ * returned as the problem instead.
+ */
+export async function expandTestFileEntries(
+    entries: readonly string[],
+    cwd: string,
+    logger?: Pick<Logger, 'warn' | 'debug'>
+): Promise<{ readonly files: string[] } | { readonly problem: string }> {
+    const expanded = await Promise.all(entries.map(async (entry) => {
+        const absolute = path.resolve(cwd, entry);
+        const stat = await tryStat(absolute);
+        if(stat?.isFile()) {
+            return [absolute];
+        }
+        if(stat?.isDirectory()) {
+            const found = await walkTestFiles(absolute, cwd, logger);
+            return found.map(file => path.resolve(cwd, file));
+        }
+        return entry;
+    }));
+    const missing = expanded.find(item => typeof item === 'string');
+    if(missing !== undefined) {
+        return { problem: `the test file entry ${missing} is neither an existing file nor an existing directory` };
+    }
+    return { files: [...new Set((expanded as string[][]).flat())] };
 }

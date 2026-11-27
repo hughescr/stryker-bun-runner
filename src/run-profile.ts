@@ -121,8 +121,10 @@ export interface RunRecord {
     files?:        number
     /** UTF-8 bytes of the --test-name-pattern; absent without one. */
     patternBytes?: number
-    /** bun children spawned (2 for a zero-match retry, 0 when none could be). */
+    /** bun children spawned (2 for a zero-match retry, 0 when none could be); in a dry run, those of the launch whose result is returned. */
     spawns:        number
+    /** Dry run only: how many runs of the tests it launched (up to three); the record describes the last inspected one. */
+    launches?:     number
     /** Whether the last child ran with --bail. */
     bail?:         boolean
     /** What the last child's decisive line was; absent when it printed none (killed, crashed). */
@@ -337,6 +339,7 @@ export class RunProfile {
     private scope?:        RunScope;
     private files?:        number;
     private patternBytes?: number;
+    private launches = 0;
 
     constructor(
         private readonly owner: WorkerProfiler,
@@ -346,6 +349,24 @@ export class RunProfile {
     ) {
         this.requestedAt = clock.now();
         this.scope = kind === 'dry' ? 'dry' : undefined;
+    }
+
+    /** The dry run starts another run of the tests: count it. */
+    public countLaunch(): void {
+        this.launches++;
+    }
+
+    /**
+     * The dry run starts an inspected run of the tests: forget the children and the finer
+     * timings an earlier one recorded (a discarded attempt), so that the record describes
+     * the launch whose result is returned, with no first-wins point of one launch beside a
+     * count of another. The time before it stays in the record, as its `prep` phase.
+     */
+    public restartLaunch(): void {
+        this.spawnStates.length = 0;
+        for(const name of Object.keys(this.details)) {
+            delete this.details[name];
+        }
     }
 
     /** Which tests the next spawn runs (see {@link mutantRunScope}); the last call wins. */
@@ -486,6 +507,7 @@ export class RunProfile {
             files:        this.files,
             patternBytes: this.patternBytes,
             spawns:       this.spawnStates.length,
+            launches:     this.kind === 'dry' ? this.launches : undefined,
             bail:         last?.bail,
             decisive:     last?.decisive,
             fileHeaders:  last?.fileHeaders,

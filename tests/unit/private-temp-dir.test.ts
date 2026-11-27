@@ -889,6 +889,26 @@ describe('private-temp-dir', () => {
             }
         });
 
+        it('removes a finished run\'s directory whatever the digits of its slot number', () => {
+            const slots = [0, 7, 12, 105].map(slot => runDir(DEAD, { slot }));
+
+            expect(removeFinishedRunTempDirs({ baseDir: root, isAlive }).toSorted(byName)).toEqual(slots.toSorted(byName));
+
+            for(const p of slots) {
+                expect(existsSync(p)).toBe(false);
+            }
+        });
+
+        it('leaves a directory whose name only ends like a run directory\'s, with text before the prefix', () => {
+            const prefixed = path.join(root, `x-${path.basename(runTempDirPrefix({ baseDir: root, cwd: '/sandbox/one', ppid: DEAD, uid }))}-0`);
+            mkdirSync(prefixed, { mode: 0o700 });
+            age(prefixed);
+
+            expect(removeFinishedRunTempDirs({ baseDir: root, isAlive })).toEqual([]);
+
+            expect(existsSync(prefixed)).toBe(true);
+        });
+
         it('never judges a directory from another pid space (a container sharing the temp directory): its pids are not ours, even one equal to the exiting pid', () => {
             const other = pidSpace().tag === 'ffffffff' ? 'fffffffe' : 'ffffffff';
             const foreignDead = runDir(DEAD, { pidSpace: other });

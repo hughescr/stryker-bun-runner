@@ -27,8 +27,90 @@ import {
     type SkippedTestResult
 } from '@stryker-mutator/api/test-runner';
 import {
+    ABORT_MARKER_FILE,
+    campaignFingerprint,
+    newGeneration,
+    newLaunchFile,
+    newRecordFile,
+    parseCampaignState,
+    readAbortMarker,
+    readRecordFile,
+    readRegistryCampaign,
+    removeQuietly,
+    watchListFileFor,
+    writeAbortMarker,
+    type CampaignState
+} from './coverage/dry-run-files.js';
+import {
+    LISTED_ENTRIES,
+    budgetMessage,
+    discoveryAfterFailedRunMessage,
+    displayError,
+    displayName,
+    discoveryFailedMessage,
+    eagerFailureMessage,
+    importListOneRunMessage,
+    importListTwoRunMessage,
+    lateLoadEntries,
+    lateLoadMessage,
+    listOverflow,
+    listText,
+    loadedByListMessage,
+    lostMessage,
+    missMessage,
+    namedMessage,
+    publishedFailedMessage,
+    refuseMessage,
+    scanMessage,
+    scanUnusableMessage,
+    shownPath,
+    unpublishedCampaignMessage,
+    witnessMessage,
+    type RunOrdinal
+} from './coverage/dry-run-messages.js';
+import {
+    acceptDiscovery,
+    budgetWarning,
+    correctStrykerTimeout,
+    decideFromScan,
+    discoveryPlan,
+    eagerFailuresOf,
+    legacyReason,
+    lostIds,
+    oneRunOutcome,
+    ownRecord,
+    publishPlan,
+    readDiscoveryRecord,
+    readObservationRecord,
+    readWatchListProblem,
+    readWitnessReport,
+    scanLaunchArguments,
+    selectAlways,
+    selectList,
+    timeoutCorrection,
+    twoRunOutcome,
+    unscannedTestFiles,
+    watchList,
+    type AlwaysImportOption,
+    type CandidateObservation,
+    type DiscoveryRecord,
+    type DryRunPlan,
+    type DiscoveryVerdict,
+    type ImportDiscoveryOption,
+    type ImportScanInput,
+    type LegacyDecision,
+    type ListDecision,
+    type ObservationRecord,
+    type PublishedRunFacts,
+    type RecordRead,
+    type ScanDecision
+} from './coverage/dry-run-plan.js';
+import { failedScanResult, runImportScan } from './coverage/import-scan-runner.js';
+import {
     generatePreloadScript,
     cleanupPreloadScript,
+    writeDryRunPlan,
+    writeWatchList,
     collectCoverage,
     collectLateHits,
     cleanupCoverageFile,
@@ -45,7 +127,7 @@ import { parseBunTestOutput, type ParsedTestResults } from './parsers/console-pa
 import { describeUnhandledErrors } from './parsers/unhandled-errors.js';
 import { runBunTests, stripAnsi, STDIO_CLOSE_GRACE_MS, type BunProcessResult } from './process-runner.js';
 import { createWorkerProfiler, mutantRunScope, profileInspectorHandlers, type RunProfile, type WorkerProfiler } from './run-profile.js';
-import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery, saveDryRunOutput, errorText, redactSecrets, cleanDiagnosticText, escapeControlCharacters, resolveAgainstProject, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
+import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, readBunfigForScan, expandTestFileEntries, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery, saveDryRunOutput, errorText, redactSecrets, cleanDiagnosticText, escapeControlCharacters, resolveAgainstProject, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
 
 /**
  * Event-driven wait for the inspector URL bun prints on startup.
@@ -216,11 +298,12 @@ function formatSpawnErrorMessage(spawnError: string): string {
  * what is needed to act on it without digging through logs: the timeout and the
  * option that controls it, how the child ended, and the TAIL of stderr (where
  * e.g. `spawn bun ENOENT` or a preload resolution error lands — the head is
- * usually just startup banner).
+ * usually just startup banner), without secrets ({@link formatStderrTail}).
  */
 function formatInspectorTimeoutMessage(
     inspectorTimeoutMs: number,
-    child:              { exitCode: number | null, signal?: NodeJS.Signals | null, stderr: string, spawnError?: string, timedOut?: boolean, outputIncomplete?: true }
+    child:              { exitCode: number | null, signal?: NodeJS.Signals | null, stderr: string, spawnError?: string, timedOut?: boolean, outputIncomplete?: true },
+    secrets:            readonly string[]
 ): string {
     // The child never ran, so "exit code none" and a stderr tail would bury the real cause.
     if(child.spawnError !== undefined) {
@@ -232,18 +315,20 @@ function formatInspectorTimeoutMessage(
         ended = 'killed by the runner after the run timeout (bun.timeout)';
     }
     const prefix = `Timeout waiting for inspector URL after ${inspectorTimeoutMs}ms (raise bun.inspectorTimeout if bun is slow to start)`;
-    return `${prefix}; bun test ${ended}; last stderr: ${formatStderrTail(child)}`;
+    return `${prefix}; bun test ${ended}; last stderr: ${formatStderrTail(child, secrets)}`;
 }
 
 /**
  * The last 1000 characters of a child's stderr, trimmed, for a dry-run error:
  * the tail is where a child's own reason for exiting lands, the head is usually
- * just startup banner. When the run's result was taken before the child's
- * output closed ({@link BunProcessResult.outputIncomplete}), it says so: the
- * tail may then be missing its end.
+ * just startup banner. The whole stderr is cleaned first ({@link cleanDiagnosticText}:
+ * the inspector's addresses and `secrets` redacted), so that a cut through an
+ * address cannot leave part of it unredacted. When the run's result was taken
+ * before the child's output closed ({@link BunProcessResult.outputIncomplete}),
+ * it says so: the tail may then be missing its end.
  */
-function formatStderrTail(child: { stderr: string, outputIncomplete?: true }): string {
-    const tail = child.stderr.trim().slice(-1000) || '(empty)';
+function formatStderrTail(child: { stderr: string, outputIncomplete?: true }, secrets: readonly string[]): string {
+    const tail = cleanDiagnosticText(child.stderr, secrets).trim().slice(-1000) || '(empty)';
     return child.outputIncomplete
         ? `${tail} (possibly cut short: ${formatOutputIncomplete()})`
         : tail;
@@ -271,8 +356,8 @@ function formatOutputIncomplete(): string {
  * runner is lost, and whether the enable is refused or left unanswered is down
  * to timing; either way the child's stderr says why, so its tail goes with it.
  */
-function formatInspectorConnectMessage(error: string, child: { stderr: string, outputIncomplete?: true }): string {
-    return `Failed to connect to Bun inspector: ${error}; last stderr: ${formatStderrTail(child)}`;
+function formatInspectorConnectMessage(error: string, child: { stderr: string, outputIncomplete?: true }, secrets: readonly string[]): string {
+    return `Failed to connect to Bun inspector: ${error}; last stderr: ${formatStderrTail(child, secrets)}`;
 }
 
 /**
@@ -343,18 +428,18 @@ const OUTPUT_FILE_HINT = 'To save the full output of the bun test process when t
  * version, and the reader safely degrades to the lossy pattern path.
  */
 interface RegistryFileV2 {
-    version:            number
-    writtenAt:          number
-    cachedTestNames:    string[]
-    baseNameIndex:      [string, string[]][]
-    testNameIndex:      [string, string][]
+    version:              number
+    writtenAt:            number
+    cachedTestNames:      string[]
+    baseNameIndex:        [string, string[]][]
+    testNameIndex:        [string, string][]
     /**
      * The exact (absolute) test files Stryker's `testFiles` option selected for the
      * dry run, so workers that never ran dryRun keep to the same selection in their
      * full-suite runs. Optional and additive: absent when Stryker selected none, and
      * ignored when not a non-empty array of strings.
      */
-    testFiles?:         string[]
+    testFiles?:           string[]
     /**
      * How long each test file's tests took in the dry run, in ms (project-relative file,
      * the id prefix, → the sum of its tests' durations), so every worker can hand bun a
@@ -362,7 +447,7 @@ interface RegistryFileV2 {
      * without it (or with a malformed one) still loads, and its mutant runs keep the
      * alphabetical file order.
      */
-    testFileDurations?: [string, number][]
+    testFileDurations?:   [string, number][]
     /**
      * Which test files' tests executed which mutants in the dry run, static mutants
      * included (see TestFileCoverage): a table of project-relative test files, and per
@@ -371,11 +456,132 @@ interface RegistryFileV2 {
      * likely killers first. Optional and additive, like testFileDurations: without it
      * (or with a malformed one) the files are ranked by name only.
      */
-    mutantTestFiles?:   TestFileCoverageJson
+    mutantTestFiles?:     TestFileCoverageJson
+    /**
+     * How much each mutant run takes off Stryker's per-mutant timeout for the dry run's
+     * extra work (the import scan, a discarded run, a discovery run; see timeoutCorrection
+     * in src/coverage/dry-run-plan.ts), in ms. Optional and additive: without a usable
+     * value Stryker's timeout is used unchanged.
+     */
+    timeoutCorrectionMs?: number
+    /**
+     * The campaign the publishing dry run started: its generation, the files every mutant
+     * run's witness watches, and the fingerprint of the files matched by mutate (see
+     * src/coverage/dry-run-files.ts). Optional and additive: without it no mutant run
+     * watches anything, and no abort marker stops an init().
+     */
+    campaign?:            CampaignState
 }
+
+/** The registry's file name in the run's private directory. */
+const REGISTRY_FILE = 'registry.json';
 
 /** Union of the per-test result shapes the runner produces for Stryker. */
 type RunnerTestResult = SuccessTestResult | FailedTestResult | SkippedTestResult;
+
+/** What one dry run's launches of the tests share (see BunTestRunner.executeDryRun). */
+interface DryRunContext {
+    readonly options:          DryRunOptions | undefined
+    readonly coverageAnalysis: CoverageAnalysis | undefined
+    /** The working directory when the dry run started: the project (or sandbox) directory. */
+    readonly cwd:              string
+    /** E: every file matched by mutate. */
+    readonly eager:            readonly string[]
+    /** K: the files of E that bun.alwaysImport keeps. */
+    readonly always:           readonly string[]
+    /** The run's private directory, where the launches' records go. */
+    readonly runDir:           string
+    /** performance.now() when Stryker called dryRun. */
+    readonly startedAt:        number
+    readonly profile:          RunProfile | undefined
+    /** d (rule 3.6): monotonic ms spent on the import scan, on a discarded run and on a discovery run. */
+    extraMs:                   number
+    /** How many runs of the tests this dry run has launched. */
+    launches:                  number
+}
+
+/** What persisting a Complete published run needs (see BunTestRunner.publishDryRun). */
+interface Publication {
+    readonly tests:            RunnerTestResult[]
+    readonly testNameIndex:    Map<string, string>
+    readonly testFileCoverage: TestFileCoverage | undefined
+    /** The coverage as the preload recorded it, before mapping (for rule 3.3's lost ids). */
+    readonly rawCoverage:      MutantCoverage | undefined
+    /** Coverage key (`<file>@@test-<n>`) → test name, for the messages. */
+    readonly testNames:        ReadonlyMap<string, string>
+    readonly processResult:    { exitCode: number | null, stderr: string }
+    readonly parsed:           ParsedTestResults
+    readonly totalElapsedMs:   number
+}
+
+/** One published run, once its child has exited: the result earlier versions' dry run returned for it, held back until the rules pass. */
+interface PublishedPass {
+    readonly result:       DryRunResult
+    /** Set for a Complete result only. */
+    readonly publication?: Publication
+}
+
+/** A published run with the plan it ran under. */
+interface PublishedLaunch extends PublishedPass {
+    /** L: what it imported first. */
+    readonly list:      readonly string[]
+    /** Its record, when its plan asked for one. */
+    readonly record:    RecordRead<ObservationRecord> | undefined
+    /** Monotonic ms from writing its plan to reading its record. */
+    readonly elapsedMs: number
+}
+
+/** The files of one launch of the tests in the dry run, removed when it is done. */
+interface LaunchFiles {
+    /** Its plan, or undefined without a preload (init() never ran). */
+    readonly planFile:   string | undefined
+    readonly recordFile: string
+}
+
+/** A discovery run, once its child has exited. */
+interface DiscoveryLaunch {
+    readonly result:  BunProcessResult
+    readonly verdict: DiscoveryVerdict
+    /** The executable and arguments it was spawned with, once it was. */
+    readonly command: readonly string[] | undefined
+}
+
+/** Why the two-run path runs: the scan said so, or the one run was discarded (M-miss), or it failed with named files (step 3c). */
+type TwoRunCause
+    = | { readonly kind: 'scan' }
+      | { readonly kind: 'miss' }
+      | { readonly kind: 'failed', readonly attempt: PublishedLaunch, readonly named: readonly string[] };
+
+/** What the scan can decide once the legacy shortcut has been ruled out. */
+type ShapeDecision = Exclude<ScanDecision, LegacyDecision>;
+
+/** A write of the dry run's shared state that failed, with the file it was writing; its message is the cause's. */
+class WriteFailure extends Error {
+    constructor(readonly file: string, cause: unknown) {
+        // Stryker disable next-line ObjectLiteral: equivalent — buildAndPersistTestRegistry catches every WriteFailure and reads only file and message, never cause
+        super(errorText(cause), { cause });
+    }
+}
+
+/** Run `write`, turning its failure into a {@link WriteFailure} naming `file`. */
+async function writingTo<T>(file: string, write: () => Promise<T>): Promise<T> {
+    try {
+        return await write();
+    } catch (error) {
+        throw new WriteFailure(file, error);
+    }
+}
+
+/** M-refuse's problem when the published run of the two-run path left no coverage to check rule 3.3 with. */
+const MISSING_COVERAGE_FOR_RULE_3_3 = 'the run that publishes left no coverage data, so the runner cannot check that it reached every mutant the plain run of the tests reached';
+
+/** The words for the first, second and third run of the tests in one dry run. */
+const RUN_ORDINALS: readonly RunOrdinal[] = ['first', 'second', 'third'];
+
+/** Whether a published run is green: Complete, with no failed test. */
+function isGreen(result: DryRunResult): boolean {
+    return result.status === DryRunStatus.Complete && !result.tests.some(test => test.status === TestStatus.Failed);
+}
 
 /**
  * Zip per-execution-order bun names onto FINAL test ids.
@@ -412,6 +618,30 @@ function buildTestNameIndex(
  */
 // Stryker disable next-line Regex: version-coupled to bun's exact wording; see the doc comment above and mutantRun/checkRuntimeError's behavioral tests
 export const ZERO_MATCH_TEST_PATTERN_RE = /matched 0 tests\./;
+
+/**
+ * How long the dry run's cleanup waits for an aborted child to exit before it removes the files
+ * the child writes: past process-runner's SIGTERM-to-SIGKILL escalation and its stdio grace.
+ */
+export const CHILD_EXIT_WAIT_MS = 5000;
+
+/**
+ * Wait until `child` (a launch's promise, already aborted) settles, or `limitMs` passes, whichever
+ * comes first, so that the files a child writes (its record, its coverage) are not removed while it
+ * may still write them. Resolves at once for no child. Never rejects.
+ */
+export async function awaitChildExit(child: Promise<unknown> | undefined, limitMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        await Promise.race([child, new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, limitMs);
+        })]);
+    } catch{
+        // A child whose promise rejects has settled too.
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 /** What a failed test says when neither bun's console recap nor the inspector says why. */
 function defaultFailureMessage(testInfo: TestInfo): string {
@@ -604,7 +834,9 @@ function newHitLimitToken(): string {
  * The active mutant's hit count, if the coverage preload reported it past its
  * hit limit on the child's stderr; undefined otherwise. Only the preload's own
  * line counts: alone on its line and carrying `token`, the secret this run's
- * child was given, so test output cannot forge it.
+ * child was given, so test output that happens to have its shape is not taken for
+ * it (project code set on forging it, such as a project preload that reads the
+ * environment first, is not guarded against).
  */
 function readReportedHitCount(stderr: string, token: string): number | undefined {
     const match = new RegExp(String.raw`^${HIT_LIMIT_SENTINEL} ${token} (\d+)$`, 'm').exec(stderr);
@@ -770,6 +1002,26 @@ export class BunTestRunner implements TestRunner {
     private fullSuiteFallbacks = 0;
     /** Times every run when STRYKER_BUN_PROFILE names a file; undefined otherwise (see src/run-profile.ts). */
     private readonly profiler?:           WorkerProfiler;
+    /** `bun.alwaysImport` as given: the files of the eager list every dry run imports first. */
+    private readonly alwaysImport?:       AlwaysImportOption;
+    /** `bun.importDiscovery` as given (undefined is the default, 'scan'). */
+    private readonly importDiscovery?:    ImportDiscoveryOption;
+    /** Stryker's `incremental` option: the messages that name a remedy then add the --force advice. */
+    private readonly incremental:         boolean;
+    /** Stryker's `inPlace` option: campaigns of one process then share the run directory (see dry-run-files.ts). */
+    private readonly inPlace:             boolean;
+    /**
+     * What mutant runs take off Stryker's per-mutant timeout (rule 3.6), as this worker's dry
+     * run computed it or the registry held it (unchecked: see correctStrykerTimeout); undefined
+     * without either.
+     */
+    private timeoutCorrectionMs?:         unknown;
+    /** True once the "no usable timeout correction" debug line has been logged; it is shown once per runner. */
+    private loggedUnusableCorrection = false;
+    /** The campaign of this worker's dry run or of the registry, the run directory its files are in, and its watch list as a set (built once, for every mutant run's witness check). */
+    private campaign?:                    CampaignState & { readonly dir: string, readonly watched: ReadonlySet<string> };
+    /** True once a mutant run's unusable watch list has been warned about; it is shown once per runner. */
+    private warnedWatchListProblem = false;
 
     /**
    * AbortController for whichever `dryRun`/`mutantRun` child process is
@@ -817,6 +1069,10 @@ export class BunTestRunner implements TestRunner {
         this.coverageAnalysis = (options as { coverageAnalysis?: CoverageAnalysis }).coverageAnalysis;
         // Likewise declared non-optional (Stryker defaults it to false) but absent in partial options.
         this.disableBail = (options as { disableBail?: boolean }).disableBail;
+        this.incremental = (options as { incremental?: boolean }).incremental === true;
+        this.inPlace = (options as { inPlace?: boolean }).inPlace === true;
+        this.alwaysImport = bunOptions.alwaysImport;
+        this.importDiscovery = bunOptions.importDiscovery;
         this.mutantWarnings = new MutantWarnAggregator(logger);
         this.profiler = createWorkerProfiler(logger);
 
@@ -907,7 +1163,7 @@ export class BunTestRunner implements TestRunner {
      */
     private async resolveRegistryPath(): Promise<string> {
         this.assertRunOwnerIsParent();
-        return path.join(await resolveRunTempDir(), 'registry.json');
+        return path.join(await resolveRunTempDir(), REGISTRY_FILE);
     }
 
     /**
@@ -1434,6 +1690,8 @@ export class BunTestRunner implements TestRunner {
         const tempDir = await this.ensureRunTempDir();
         // init() just wrote files in it, so the directory is fresh as of now.
         this.tempDirTouchedAt = Date.now();
+        // The worker's coverage path: each inspected launch of the dry run takes a fresh coverage
+        // file of its own in the same directory (see runInspectedPass).
         this.coverageFilePath = path.join(tempDir, `coverage-${Date.now()}.json`);
 
         // Stryker disable next-line StringLiteral: logging message only
@@ -1458,10 +1716,14 @@ export class BunTestRunner implements TestRunner {
             this.logger.debug('Resolved %d eager modules from mutate globs', this.cachedEagerModules.length);
         }
 
+        // A worker Stryker starts to replace one whose mutant run the witness stopped must not
+        // take the campaign's mutants up again: see rejectIfCampaignStopped.
+        await this.rejectIfCampaignStopped(tempDir, this.cachedEagerModules);
+
+        // No dry-run plan yet: the dry run writes one beside the preload for each of its runs.
         this.preloadScriptPath = await generatePreloadScript({
             tempDir,
             coverageFile: this.coverageFilePath,
-            eagerModules: this.cachedEagerModules,
         });
         // Stryker disable next-line StringLiteral: logging message only
         this.logger.debug('Preload script generated at: %s', this.preloadScriptPath);
@@ -1478,6 +1740,44 @@ export class BunTestRunner implements TestRunner {
         // re-glob from the new cwd before returning.
         const testFiles = await testFilesPending;
         this.logStartSummary(testFiles);
+    }
+
+    /**
+     * Reject init() with the witness's message (M-witness) while the run directory holds an
+     * abort marker of the current campaign.
+     *
+     * Stryker answers a rejected mutant run by disposing the worker, starting a new one and
+     * calling its init(); a rejection there ends the campaign without a report or an
+     * incremental file (measured on every supported core). So the worker whose mutant run
+     * the witness stopped leaves a marker, and every init() of the same campaign rejects.
+     *
+     * The marker counts only for the campaign that wrote it: its generation must be the
+     * registry's. Without inPlace that settles it, since every campaign has a run directory
+     * of its own. With inPlace the files matched by mutate must also be the ones that
+     * campaign's dry run saw (the fingerprint the registry then holds, see
+     * dry-run-files.ts): that is what lets a later campaign in the same run directory start,
+     * as Stryker starts its workers before its dry run replaces the generation, and it has
+     * written the instrumented files anew.
+     *
+     * Costs one failed read per init() when there is no marker.
+     */
+    private async rejectIfCampaignStopped(runDir: string, eager: readonly string[]): Promise<void> {
+        const marker = await readAbortMarker(runDir);
+        if(marker === undefined) {
+            return;
+        }
+        const campaign = await readRegistryCampaign(path.join(runDir, REGISTRY_FILE));
+        if(campaign?.generation !== marker.generation) {
+            this.logger.debug('Ignoring the abort marker in %s: it belongs to an earlier campaign', runDir);
+            return;
+        }
+        // Only an inPlace campaign stores a fingerprint.
+        if(campaign.fingerprint !== null && campaign.fingerprint !== await campaignFingerprint(eager)) {
+            this.logger.debug('Ignoring the abort marker in %s: the files matched by mutate changed since its campaign\'s dry run, so this is a new campaign', runDir);
+            return;
+        }
+        this.logger.error('%s', marker.message);
+        throw new Error(marker.message);
     }
 
     /** Create/verify the run's private temp directory (see src/utils/private-temp-dir.ts) and remember it as this worker's tempDir. */
@@ -1602,6 +1902,10 @@ export class BunTestRunner implements TestRunner {
             }
             this.testFileDurations = parseTestFileDurations(parsed.testFileDurations);
             this.setTestFileCoverage(TestFileCoverage.fromJson(parsed.mutantTestFiles));
+            // Both optional and additive, like the fields above; correctStrykerTimeout checks the correction where it is used.
+            this.timeoutCorrectionMs = parsed.timeoutCorrectionMs;
+            const campaign = parseCampaignState(parsed.campaign);
+            this.campaign = campaign === undefined ? undefined : { ...campaign, dir: path.dirname(registryPath), watched: new Set(campaign.watchList) };
             // Stryker disable next-line StringLiteral: diagnostic logging message
             this.logger.debug('Loaded dryRun registry from %s (%d entries)', registryPath, this.cachedTestNames.size);
         } catch (err) {
@@ -1840,10 +2144,11 @@ export class BunTestRunner implements TestRunner {
     }
 
     /**
-   * Run all tests (dry run). Stryker always passes `options`; only its
+   * Run all tests (dry run). Stryker always passes `options`; its
    * `coverageAnalysis` is read (to judge missing coverage, see
-   * checkCoverageData), falling back to the Stryker options' value. bun.timeout,
-   * not `options.timeout` (dryRunTimeoutMinutes), bounds the child.
+   * checkCoverageData), falling back to the Stryker options' value, and its
+   * `timeout` (dryRunTimeoutMinutes) only to warn when another run of the tests
+   * might not fit (M-budget). bun.timeout bounds each child.
    */
     public async dryRun(options?: DryRunOptions): Promise<DryRunResult> {
         const profile = this.profiler?.startRun('dry');
@@ -1852,8 +2157,26 @@ export class BunTestRunner implements TestRunner {
         return result;
     }
 
-    /** The dry run itself; split from {@link dryRun} so its many returns all reach the profile. */
+    /**
+     * The dry run itself; split from {@link dryRun} so its many returns all reach the profile.
+     *
+     * Which files of the eager list (E) the run that publishes results imports before the
+     * tests, and how that is established:
+     *
+     * 1. E is empty, or bun.alwaysImport keeps all of it: earlier versions' run, no scan.
+     * 2. Otherwise the import scan reads the tests' imports (see decideShape) and answers:
+     *    - `full`: what the tests import covers E; one run with E imported first
+     *      ({@link runFullShape});
+     *    - `static`: something is left out and nothing could load it; one run with the
+     *      shortened list, watched by the load sensors ({@link runStaticShape});
+     *    - `dynamic`, or bun.importDiscovery 'run': a plain run of the tests is observed
+     *      first, then the run that publishes ({@link runTwoRuns}).
+     *
+     * Every published run is earlier versions' inspected run with its result held back
+     * until the rules pass; nothing is persisted before that ({@link publishDryRun}).
+     */
     private async executeDryRun(options: DryRunOptions | undefined, profile: RunProfile | undefined): Promise<DryRunResult> {
+        const startedAt = performance.now();
         const coverageAnalysis = this.resolveCoverageAnalysis(options);
         // Stryker's own `testFiles` option, when set, decides which files this dry run (and the
         // "run everything" fallbacks of later mutant runs) cover; see applyDryRunTestFiles.
@@ -1861,6 +2184,591 @@ export class BunTestRunner implements TestRunner {
         // Stryker disable next-line StringLiteral: logging message only
         this.logger.debug('Running dry run with inspector-based coverage collection...');
 
+        const cwd = process.cwd();
+        const eager = this.cachedEagerModules ?? [];
+        const always = this.selectAlwaysImported(eager, cwd);
+        const ctx: DryRunContext = {
+            options,
+            coverageAnalysis,
+            cwd,
+            eager,
+            always,
+            runDir:   this.tempDir ?? tmpdir(),
+            startedAt,
+            profile,
+            extraMs:  0,
+            launches: 0,
+        };
+        if(this.inPlace && this.tempDir !== undefined) {
+            // inPlace campaigns of one process share the run directory, so a marker of an earlier
+            // campaign may be there: once this campaign's dry run has started, it stops nothing.
+            await removeQuietly(path.join(this.tempDir, ABORT_MARKER_FILE));
+        }
+        const legacy = legacyReason(eager, always);
+        if(legacy !== null) {
+            this.logger.debug('Dry run: %s, so the runner imports all of them before the tests, with no import scan', legacy === 'empty' ? 'mutate matches no file' : 'bun.alwaysImport keeps every file mutate matches');
+            const launch = await this.runPublished(ctx, eager);
+            this.warnEagerFailures(ctx, launch.record);
+            return this.publishDryRun(ctx, launch);
+        }
+        const { decision, roots } = await this.decideShape(ctx);
+        if(decision.kind === 'full') {
+            return this.runFullShape(ctx, decision);
+        }
+        if(decision.kind === 'static') {
+            return this.runStaticShape(ctx, decision, roots);
+        }
+        return this.runTwoRuns(ctx, { kind: 'scan' });
+    }
+
+    /** K: the files of E that bun.alwaysImport keeps, with a warning for each pattern that keeps none. */
+    private selectAlwaysImported(eager: readonly string[], cwd: string): readonly string[] {
+        const selection = selectAlways(eager, this.alwaysImport, cwd);
+        for(const pattern of selection.unmatched) {
+            this.logger.warn('bun.alwaysImport pattern %s matches none of the %d files matched by mutate', JSON.stringify(pattern), eager.length);
+        }
+        return selection.files;
+    }
+
+    /** `file` relative to the dry run's project directory, as the messages show it (quoted when it must be, see displayName). */
+    private projectPathsOf(ctx: DryRunContext, files: readonly string[]): string[] {
+        return files.map(file => shownPath(file, ctx.cwd));
+    }
+
+    /** Log `message` at `level`, and at debug, for each list it shortened, the entries it left out (see listText). */
+    private logListed(level: 'info' | 'warn' | 'error', message: string, lists: readonly (readonly [what: string, entries: readonly string[]])[]): void {
+        this.logger[level]('%s', message);
+        for(const [what, entries] of lists) {
+            const overflow = listOverflow(entries);
+            if(overflow.length > 0) {
+                this.logger.debug('The rest of %s: %s', what, overflow.join(', '));
+            }
+        }
+    }
+
+    /**
+     * The import scan's verdict for this dry run (the design's step 2), and its M-scan line.
+     * The scan is not even started when the runner cannot name its roots or the command line
+     * can change what it would model; either way the answer is then `dynamic`. Its time,
+     * whatever the outcome, counts towards d (rule 3.6).
+     */
+    private async decideShape(ctx: DryRunContext): Promise<{ readonly decision: ShapeDecision, readonly roots: readonly string[] }> {
+        const started = performance.now();
+        try {
+            const input = await this.importScanInput(ctx);
+            if('problem' in input) {
+                this.logger.debug('%s', scanUnusableMessage(input.problem, false));
+                // Stryker disable next-line ArrayDeclaration: equivalent — a failed scan's answer is dynamic, and only runStaticShape reads roots
+                return { decision: decideFromScan(failedScanResult(input.problem), ctx.eager, ctx.always, this.importDiscovery) as ShapeDecision, roots: [] };
+            }
+            const report = await runImportScan(input.input, { bunPath: this.bunPath, workDir: ctx.runDir });
+            // executeDryRun took the legacy shortcut already, and decideFromScan's legacy test is the same one.
+            const decision = decideFromScan(report.result, ctx.eager, ctx.always, this.importDiscovery) as ShapeDecision;
+            if(report.failure === null) {
+                this.logger.debug('%s', scanMessage({
+                    answer:       report.result.answer,
+                    wallMs:       report.wallMs,
+                    scannedFiles: report.result.scannedFiles,
+                    matched:      ctx.eager.length,
+                    statically:   this.projectPathsOf(ctx, decision.sources.statically),
+                    named:        this.projectPathsOf(ctx, decision.sources.named),
+                    always:       this.projectPathsOf(ctx, decision.sources.always),
+                    reasons:      decision.kind === 'dynamic' ? decision.reasons : report.result.reasons,
+                    notes:        report.result.notes,
+                    next:         decision.kind,
+                }));
+            } else {
+                this.logger.info('%s', scanUnusableMessage(report.failure, true));
+            }
+            return { decision, roots: input.input.roots };
+        } finally {
+            ctx.extraMs += performance.now() - started;
+        }
+    }
+
+    /**
+     * The import scan's input: E, K, the tsconfig, and the roots (the test files bun will
+     * run, the project's `[test].preload` files and the user's `--preload` files); or why the
+     * runner cannot name them exactly, or why its command line, its environment or its bunfig
+     * (see bunfigScanProblem) can change what the tests load in a way the scan does not model.
+     */
+    private async importScanInput(ctx: DryRunContext): Promise<{ readonly input: ImportScanInput } | { readonly problem: string }> {
+        const { testFiles } = await this.dryRunFiles(ctx.cwd);
+        if(testFiles === undefined) {
+            return { problem: 'the dry run hands bun no list of test files (bun finds them itself), so the runner cannot name the test files to scan' };
+        }
+        const launch = scanLaunchArguments(this.bunArgs ?? [], { ...process.env, ...this.env }, ctx.cwd);
+        if('problem' in launch) {
+            return launch;
+        }
+        const expanded = await expandTestFileEntries(testFiles, ctx.cwd, this.logger);
+        if('problem' in expanded) {
+            return expanded;
+        }
+        let bunfig: Awaited<ReturnType<typeof readBunfigForScan>>;
+        try {
+            bunfig = await readBunfigForScan(ctx.cwd, this.sourceBunfig);
+        } catch (error) {
+            return { problem: `the bunfig's [test].preload cannot be read (${errorText(error)})` };
+        }
+        if(bunfig.problem !== undefined) {
+            return { problem: bunfig.problem };
+        }
+        const { preloads } = bunfig;
+        return {
+            input: {
+                eager:      ctx.eager,
+                roots:      [...new Set([...expanded.files, ...preloads, ...launch.preloads])],
+                always:     ctx.always,
+                tsconfig:   await this.applicableTsconfig(ctx.cwd),
+                projectDir: ctx.cwd,
+            },
+        };
+    }
+
+    /** The project's tsconfig.json (or, without one, its jsconfig.json), or null when it has neither. */
+    private async applicableTsconfig(cwd: string): Promise<string | null> {
+        for(const name of ['tsconfig.json', 'jsconfig.json']) {
+            const file = path.join(cwd, name);
+            // eslint-disable-next-line no-await-in-loop -- the second is looked for only without the first
+            const stat = await fsPromises.stat(file).catch(() => undefined);
+            if(stat?.isFile()) {
+                return file;
+            }
+        }
+        return null;
+    }
+
+    /** The sanitized bunfig and the test-file arguments every run of this dry run hands bun (see the inspected run's own resolution of both). */
+    private async dryRunFiles(cwd: string): Promise<{ readonly bunfigPath: string, readonly testFiles: string[] | undefined }> {
+        const bunfigPath = await this.ensureSanitizedBunfig();
+        const listed = this.testFilesCacheHit(cwd) ?? await this.getOrDiscoverTestFiles();
+        return { bunfigPath, testFiles: this.fitTestFiles(listed, this.explicitTestFilesSource(cwd)) };
+    }
+
+    /** Before each run of the tests: count it, and warn (M-budget) before a second or third when the rest of Stryker's budget may not hold it. */
+    private beforeLaunch(ctx: DryRunContext): void {
+        const budgetMs = ctx.options?.timeout;
+        const warning = ctx.launches === 0 ? undefined : budgetWarning(performance.now() - ctx.startedAt, budgetMs);
+        if(warning !== undefined) {
+            this.logger.warn('%s', budgetMessage(warning.usedMs, warning.remainingMs, budgetMs! / 60_000, warning.suggestedMinutes));
+        }
+        ctx.launches++;
+        ctx.profile?.countLaunch();
+    }
+
+    /**
+     * Launch a published run with `list` (L) imported first: write its plan (the load
+     * sensors watch E outside L; a fresh record file), run earlier versions' inspected dry
+     * run, and read its record back.
+     */
+    private async runPublished(ctx: DryRunContext, list: readonly string[]): Promise<PublishedLaunch> {
+        this.beforeLaunch(ctx);
+        const started = performance.now();
+        const files = this.launchFiles(ctx);
+        const nonce = newGeneration();
+        const plan = publishPlan(ctx.eager, list, files.recordFile, nonce);
+        try {
+            // A plan that imports, watches and records nothing is what no plan at all gives the preload.
+            const written = plan.eager.length === 0 && plan.candidates === null ? { planFile: undefined } : await this.writePlan(files.planFile, plan);
+            if('result' in written) {
+                return { result: written.result, list, record: undefined, elapsedMs: performance.now() - started };
+            }
+            const pass = await this.runInspectedPass(ctx, list, written.planFile);
+            const record = plan.recordFile === null ? undefined : ownRecord(await this.readRecord(plan.recordFile, text => readObservationRecord(text, ctx.eager)), nonce);
+            return { ...pass, list, record, elapsedMs: performance.now() - started };
+        } finally {
+            await this.removeLaunchFiles(files);
+        }
+    }
+
+    /**
+     * Fresh paths for one launch's plan (beside the preload, in the run's private directory)
+     * and record: no launch ever follows another's plan or reads another's record.
+     */
+    private launchFiles(ctx: DryRunContext): LaunchFiles {
+        return {
+            planFile:   this.preloadScriptPath === undefined ? undefined : newLaunchFile(path.dirname(this.preloadScriptPath), 'dry-run-plan'),
+            recordFile: newRecordFile(ctx.runDir),
+        };
+    }
+
+    /** Remove a launch's plan and record, and the record's temporary file (see writePrivateFileAtomically in preload-logic.ts), however the launch ended. */
+    private async removeLaunchFiles(files: LaunchFiles): Promise<void> {
+        const plan = files.planFile === undefined ? [] : [files.planFile];
+        await Promise.all([...plan, files.recordFile, `${files.recordFile}.tmp`].map(async file => removeQuietly(file)));
+    }
+
+    /**
+     * Write `plan` to `planFile`, for the next child of the dry run; without a preload
+     * (init() never ran, so no plan path) there is nothing to give it to. A plan that cannot
+     * be written is an Error.
+     */
+    private async writePlan(planFile: string | undefined, plan: DryRunPlan): Promise<{ readonly planFile: string | undefined } | { readonly result: DryRunResult }> {
+        if(planFile === undefined) {
+            return { planFile };
+        }
+        try {
+            await writeDryRunPlan(planFile, plan);
+            return { planFile };
+        } catch (error) {
+            const errorMessage = `stryker-bun-runner: cannot write the dry-run plan ${planFile} (${errorText(error)})`;
+            this.logger.error('%s', errorMessage);
+            return { result: { status: DryRunStatus.Error, errorMessage } };
+        }
+    }
+
+    /** Read a launch's record and remove its file. */
+    private async readRecord<T>(file: string, parse: (text: string) => RecordRead<T>): Promise<RecordRead<T>> {
+        const read = await readRecordFile(file);
+        await removeQuietly(file);
+        return 'problem' in read ? read : parse(read.text);
+    }
+
+    /** What the rules need to know about a published launch. */
+    private launchFacts(ctx: DryRunContext, launch: PublishedLaunch): PublishedRunFacts {
+        return { list: launch.list, watched: launch.list.length < ctx.eager.length, record: launch.record, green: isGreen(launch.result) };
+    }
+
+    /** M-eager: warn about each import of the eager loop that threw (the first ten; the rest at debug). */
+    private warnEagerFailures(ctx: DryRunContext, record: RecordRead<ObservationRecord> | undefined): void {
+        const failures = eagerFailuresOf(record);
+        for(const failure of failures.slice(0, LISTED_ENTRIES)) {
+            this.logger.warn('%s', eagerFailureMessage(shownPath(failure.file, ctx.cwd), failure.error));
+        }
+        const rest = failures.slice(LISTED_ENTRIES);
+        if(rest.length > 0) {
+            this.logger.warn('%d more imports before the tests failed (listed at debug)', rest.length);
+            this.logger.debug('The other imports before the tests that failed: %s', rest.map(failure => `${shownPath(failure.file, ctx.cwd)}: ${displayError(failure.error)}`).join('; '));
+        }
+    }
+
+    /**
+     * `full` (step 3, after `full` only 3c and 3d apply): one run with E imported first. A
+     * run that is not green goes to discovery when the test files name files in a literal
+     * `import()` or `require()` (one of those may be an entry point that breaks the run), and
+     * is otherwise returned as earlier versions returned it.
+     */
+    private async runFullShape(ctx: DryRunContext, decision: ListDecision): Promise<DryRunResult> {
+        const launch = await this.runPublished(ctx, decision.list);
+        if(isGreen(launch.result) || decision.sources.named.length === 0) {
+            this.warnEagerFailures(ctx, launch.record);
+            return this.publishDryRun(ctx, launch);
+        }
+        ctx.extraMs += launch.elapsedMs;
+        return this.runTwoRuns(ctx, { kind: 'failed', attempt: launch, named: decision.sources.named });
+    }
+
+    /**
+     * `static` (step 3): one run with the scan's list imported first and the rest watched, judged by {@link oneRunOutcome}.
+     *
+     * @param roots - The scan's roots: a test file that ran and is not among them was never read by the scan
+     */
+    private async runStaticShape(ctx: DryRunContext, decision: ListDecision, roots: readonly string[]): Promise<DryRunResult> {
+        const launch = await this.runPublished(ctx, decision.list);
+        const testFiles = launch.result.status === DryRunStatus.Complete ? launch.result.tests.map(test => test.fileName) : [];
+        const outcome = oneRunOutcome(this.launchFacts(ctx, launch), unscannedTestFiles(testFiles, roots, ctx.cwd), decision.sources.named);
+        if(outcome.kind === 'refuse') {
+            return this.refuseDryRun(outcome.problems);
+        }
+        if(outcome.kind === 'miss') {
+            const files = this.projectPathsOf(ctx, outcome.files.map(observation => observation.file));
+            const unscanned = outcome.testFiles.map(file => displayName(file));
+            this.logListed('warn', missMessage(files, unscanned, this.incremental), [['the files loaded outside the list', files], ['the test files the runner did not scan', unscanned]]);
+            ctx.extraMs += launch.elapsedMs;
+            return this.runTwoRuns(ctx, { kind: 'miss' });
+        }
+        if(outcome.kind === 'failed' && outcome.discover) {
+            ctx.extraMs += launch.elapsedMs;
+            return this.runTwoRuns(ctx, { kind: 'failed', attempt: launch, named: decision.sources.named });
+        }
+        this.warnEagerFailures(ctx, launch.record);
+        if(outcome.kind === 'publish') {
+            const left = this.projectPathsOf(ctx, ctx.eager.filter(file => !decision.list.includes(file)));
+            this.logListed('info', importListOneRunMessage(
+                { matched: ctx.eager.length, left, incremental: this.incremental },
+                { statically: decision.sources.statically.length, named: decision.sources.named.length, always: decision.sources.always.length }
+            ), [['the files the runner does not import', left]]);
+        }
+        return this.publishDryRun(ctx, launch);
+    }
+
+    /**
+     * The two-run path (step 4): a plain run of the tests is observed, and the run that
+     * publishes imports what it was seen to load (with K); then the rules of section 3.
+     * After a failed first run with named files (step 3c), a plain run that is not accepted
+     * hands back that first run's own result instead of an Error.
+     */
+    private async runTwoRuns(ctx: DryRunContext, cause: TwoRunCause): Promise<DryRunResult> {
+        this.beforeLaunch(ctx);
+        const discoveryOrdinal = RUN_ORDINALS[ctx.launches - 1];
+        // From the plan's write to the removal of its files: all of it is the discovery run's extra time (rule 3.6).
+        const started = performance.now();
+        const files = this.launchFiles(ctx);
+        const nonce = newGeneration();
+        let discovery: DiscoveryLaunch;
+        try {
+            const written = await this.writePlan(files.planFile, discoveryPlan(ctx.eager, files.recordFile, nonce));
+            if('result' in written) {
+                return written.result;
+            }
+            discovery = await this.runDiscovery(ctx, written.planFile, files.recordFile, nonce);
+        } finally {
+            await this.removeLaunchFiles(files);
+            ctx.extraMs += performance.now() - started;
+        }
+        if(discovery.verdict.kind === 'refused') {
+            return this.refuseDryRun(discovery.verdict.problems);
+        }
+        if(discovery.verdict.kind === 'rejected') {
+            if(cause.kind === 'failed') {
+                this.logger.warn('%s', discoveryAfterFailedRunMessage(discovery.verdict.reasons));
+                this.warnEagerFailures(ctx, cause.attempt.record);
+                return this.publishDryRun(ctx, cause.attempt);
+            }
+            return this.discoveryError(ctx, discovery, discoveryOrdinal, discovery.verdict.reasons);
+        }
+        return this.runAfterDiscovery(ctx, cause, discovery.verdict.record, discoveryOrdinal);
+    }
+
+    /** The published run of the two-run path, judged by {@link twoRunOutcome} (rule 3.5). */
+    private async runAfterDiscovery(ctx: DryRunContext, cause: TwoRunCause, discovered: DiscoveryRecord, discoveryOrdinal: RunOrdinal): Promise<DryRunResult> {
+        const observed = new Set(discovered.observed.map(observation => observation.file));
+        const list = selectList(ctx.eager, [observed, new Set(ctx.always)]);
+        const launch = await this.runPublished(ctx, list);
+        const publishedOrdinal = RUN_ORDINALS[ctx.launches - 1];
+        const facts = this.launchFacts(ctx, launch);
+        const rawCoverage = launch.publication?.rawCoverage;
+        // Rule 3.3 compares a run that imported less than all of E; one without coverage is refused below.
+        const lost = facts.watched && rawCoverage !== undefined ? lostIds(discovered.reached, rawCoverage) : [];
+        const outcome = twoRunOutcome(facts, lost);
+        if(outcome.kind === 'refuse') {
+            return this.refuseDryRun(outcome.problems);
+        }
+        if(outcome.kind === 'late') {
+            return this.lateLoadError(ctx, launch, outcome.files, publishedOrdinal, discoveryOrdinal);
+        }
+        if(outcome.kind === 'failed') {
+            const failures = eagerFailuresOf(launch.record).map(failure => `${shownPath(failure.file, ctx.cwd)}: ${displayError(failure.error)}`);
+            const imported = this.projectPathsOf(ctx, list);
+            const fromObservation = list.filter(file => observed.has(file)).length;
+            this.logListed('error', publishedFailedMessage(publishedOrdinal, discoveryOrdinal, imported, fromObservation, failures), [['the files imported first', imported], ['the imports that threw', failures]]);
+            this.warnEagerFailures(ctx, launch.record);
+            return this.publishDryRun(ctx, launch);
+        }
+        if(outcome.kind === 'lost') {
+            return this.lostError(ctx, outcome.ids, list, list.filter(file => !observed.has(file)).length, publishedOrdinal);
+        }
+        if(facts.watched && rawCoverage === undefined) {
+            // Rule 3.3 cannot be checked. Every coverageAnalysis mode gets the preload's coverage (as
+            // in earlier versions); 'perTest' without it is already an Error (checkCoverageData), and
+            // 'all' and 'off' must not publish a shortened list unchecked either.
+            return this.refuseDryRun([MISSING_COVERAGE_FOR_RULE_3_3]);
+        }
+        const early = outcome.early.map(observation => observation.file);
+        this.reportTwoRunPublication(ctx, { cause, list, observed, early, watched: facts.watched }, publishedOrdinal, discoveryOrdinal);
+        this.warnEagerFailures(ctx, launch.record);
+        return this.publishDryRun(ctx, launch, early);
+    }
+
+    /** The messages of a two-run publication: M-G3a, M1 (when something is left out) and, after step 3c, M-named. */
+    private reportTwoRunPublication(
+        ctx: DryRunContext,
+        run: { readonly cause: TwoRunCause, readonly list: readonly string[], readonly observed: ReadonlySet<string>, readonly early: readonly string[], readonly watched: boolean },
+        publishedOrdinal: RunOrdinal,
+        discoveryOrdinal: RunOrdinal
+    ): void {
+        if(run.early.length > 0) {
+            const files = this.projectPathsOf(ctx, run.early);
+            this.logListed('warn', loadedByListMessage(files), [['the files loaded before the tests', files]]);
+        }
+        const kept = new Set(run.list);
+        if(run.watched) {
+            const left = this.projectPathsOf(ctx, ctx.eager.filter(file => !kept.has(file)));
+            const fromObservation = run.list.filter(file => run.observed.has(file)).length;
+            this.logListed('info', importListTwoRunMessage(
+                { matched: ctx.eager.length, left, incremental: this.incremental },
+                { observed: fromObservation, always: run.list.length - fromObservation },
+                publishedOrdinal,
+                discoveryOrdinal
+            ), [['the files the runner does not import', left]]);
+        }
+        if(run.cause.kind === 'failed') {
+            // Not loaded is what the plain run did not load; bun.alwaysImport may still keep some.
+            const unloaded = run.cause.named.filter(file => !run.observed.has(file));
+            const notLoaded = this.projectPathsOf(ctx, unloaded);
+            const keptAnyway = this.projectPathsOf(ctx, unloaded.filter(file => kept.has(file)));
+            this.logListed('warn', namedMessage(run.cause.named.length, notLoaded, keptAnyway, this.incremental), [
+                ['the named files the plain run did not load', notLoaded],
+                ['the named files bun.alwaysImport keeps', keptAnyway],
+            ]);
+        }
+    }
+
+    /**
+     * Launch the discovery run (the design's section 2.2): the published run's `bun test`
+     * command line, bunfig and preloads, without the inspector and the sync server, nothing
+     * imported first, the sensors watching E, bounded by bun.timeout; and judge it with
+     * {@link acceptDiscovery}.
+     */
+    private async runDiscovery(ctx: DryRunContext, planFile: string | undefined, recordFile: string, nonce: string): Promise<DiscoveryLaunch> {
+        const { bunfigPath, testFiles } = await this.dryRunFiles(ctx.cwd);
+        const abortController = new AbortController();
+        this.currentAbortController = abortController;
+        const spawned: { command?: readonly string[] } = {};
+        let result: BunProcessResult;
+        try {
+            result = await runBunTests({
+                bunPath:               this.bunPath,
+                timeout:               this.timeout,
+                env:                   this.env,
+                bunArgs:               this.bunArgs,
+                bunfigPath,
+                preloadScript:         this.preloadScriptPath,
+                dryRunPlan:            planFile,
+                sequentialMode:        true,
+                testFiles,
+                signal:                abortController.signal,
+                smol:                  this.smol,
+                maxChildRss:           this.maxChildRss,
+                rssCheckIntervalMs:    this.rssCheckIntervalMs,
+                maxSpawnDepth:         this.maxSpawnDepth,
+                onMemoryLimitExceeded: (rssBytes: number) => {
+                    this.logger.warn('bun test child exceeded maxChildRss (%d bytes observed) during the dry run\'s plain run of the tests — killing it', rssBytes);
+                },
+                onSpawn: (command) => {
+                    spawned.command = command;
+                },
+            });
+        } finally {
+            // Tracked only so that dispose() can kill the child while it runs; it has exited by now.
+            // Stryker disable next-line ConditionalExpression,EqualityOperator,BlockStatement: clears the in-flight tracking, as the published run does
+            if(this.currentAbortController === abortController) {
+                this.currentAbortController = undefined;
+            }
+        }
+        const parsed = parseBunTestOutput(result.stdout, result.stderr);
+        const record = await this.readRecord(recordFile, text => readDiscoveryRecord(text, ctx.eager));
+        const verdict = acceptDiscovery({
+            exitCode:            result.exitCode,
+            signal:              result.signal ?? null,
+            timedOut:            result.timedOut,
+            memoryLimitExceeded: result.memoryLimitExceeded === true,
+            spawnError:          result.spawnError,
+            summaryPrinted:      parsed.summaryPrinted,
+            summaryPassed:       parsed.summaryPassed,
+            summaryFailed:       parsed.summaryFailed,
+            summaryErrors:       parsed.summaryErrors,
+            record,
+            nonce,
+        });
+        this.logger.debug('Dry run: the plain run of the tests ended with exit code %s (%d pass, %d fail): %s', String(result.exitCode), parsed.summaryPassed, parsed.summaryFailed, verdict.kind);
+        return { result, verdict, command: spawned.command };
+    }
+
+    /** M-refuse: the load sensors cannot be trusted. Nothing is persisted. */
+    private refuseDryRun(problems: readonly string[]): DryRunResult {
+        const errorMessage = refuseMessage(problems, this.incremental);
+        this.logger.error('%s', errorMessage);
+        return { status: DryRunStatus.Error, errorMessage };
+    }
+
+    /**
+     * M-P1: the plain run of the tests was not accepted. The message carries bun's own
+     * output through the diagnostics the completeness error uses: the "Unhandled error
+     * between tests" blocks, else the tail of the output, and the line about
+     * bun.dryRunOutputFile.
+     */
+    private async discoveryError(ctx: DryRunContext, discovery: DiscoveryLaunch, ordinal: RunOrdinal, reasons: readonly string[]): Promise<DryRunResult> {
+        const { result } = discovery;
+        const unhandled = describeUnhandledErrors(result.stderr, [], []);
+        const tail = cleanDiagnosticText([result.stdout, result.stderr].join('\n')).trim().slice(-500) || '(empty)';
+        const output = unhandled ?? `Last 500 chars of its output:\n${tail}`;
+        const outputLine = await this.saveFailedDryRunOutput(result, { command: discovery.command, cwd: ctx.cwd, syncToken: '' });
+        const errorMessage = `${discoveryFailedMessage(ordinal, reasons)}\n${output}\n${outputLine}`;
+        this.logger.error('%s', errorMessage);
+        return { status: DryRunStatus.Error, errorMessage };
+    }
+
+    /** M-G3b: candidates the plain run did not load were loaded after the published run's imports. */
+    private lateLoadError(ctx: DryRunContext, launch: PublishedLaunch, late: readonly CandidateObservation[], published: RunOrdinal, discovery: RunOrdinal): DryRunResult {
+        const names = launch.publication?.testNames;
+        const loads = late.map(observation => ({
+            file:   shownPath(observation.file, ctx.cwd),
+            test:   observation.testKey === null ? null : (names?.get(observation.testKey) ?? observation.testKey),
+            sensor: observation.sensor,
+        }));
+        const errorMessage = lateLoadMessage(loads, published, discovery, this.incremental);
+        this.logListed('error', errorMessage, [['the files loaded late', lateLoadEntries(loads)]]);
+        return { status: DryRunStatus.Error, errorMessage };
+    }
+
+    /**
+     * M-lost: mutant ids the plain run reached and the published run did not; their files are read from the instrumented sources.
+     *
+     * @param always - How many files of `list` only bun.alwaysImport kept
+     */
+    private async lostError(ctx: DryRunContext, ids: readonly string[], list: readonly string[], always: number, published: RunOrdinal): Promise<DryRunResult> {
+        const lost = new Set(ids);
+        const holding = await Promise.all(ctx.eager.map(async (file) => {
+            const read = fsPromises.readFile(file, 'utf8');
+            // Stryker disable next-line StringLiteral: equivalent — the stand-in text of an unreadable file holds no mutant id, whatever it says
+            const content = await read.catch(() => '');
+            return [...mutantIdsInInstrumentedSource(content)].some(id => lost.has(id));
+        }));
+        const kept = new Set(list);
+        const report = {
+            ids,
+            files:       this.projectPathsOf(ctx, ctx.eager.filter((_file, index) => holding[index])),
+            imported:    list.length,
+            always,
+            leftOut:     this.projectPathsOf(ctx, ctx.eager.filter(file => !kept.has(file))),
+            published,
+            incremental: this.incremental,
+        };
+        const errorMessage = lostMessage(report);
+        this.logListed('error', errorMessage, [['the lost mutant ids', ids], ['the files of the lost mutants', report.files], ['the files left out', report.leftOut]]);
+        return { status: DryRunStatus.Error, errorMessage };
+    }
+
+    /**
+     * Hand Stryker a published run's result: persist the registry (for a green run with the
+     * timeout correction and the campaign: a new generation, the watch list W of the files E
+     * outside L and `seen`) and give the warnings of a completed run, then return it. Only
+     * a Complete result has anything to persist; any other is returned as it is. A run whose
+     * watch list cannot be published with its registry is an Error instead.
+     *
+     * @param seen - Files of E outside L the run's sensors saw (and so loaded): not watched; none by default
+     */
+    // Stryker disable next-line ArrayDeclaration: equivalent — watchList only drops the files of E found in seen, and E holds absolute paths, never "Stryker was here"
+    private async publishDryRun(ctx: DryRunContext, launch: PublishedLaunch, seen: readonly string[] = []): Promise<DryRunResult> {
+        const { publication } = launch;
+        if(publication === undefined) {
+            return launch.result;
+        }
+        const { tests, testNameIndex, testFileCoverage, processResult, parsed, totalElapsedMs } = publication;
+        const correction = timeoutCorrection(ctx.extraMs, performance.now() - ctx.startedAt, tests.map(test => test.timeSpentMs));
+        ctx.profile?.at('coverageChecked');
+        // A result with failing tests starts no campaign (Stryker stops on it): its registry is the one
+        // earlier versions wrote, with no correction, no generation and no watch list.
+        const campaign = isGreen(launch.result) ? { timeoutCorrectionMs: correction, watched: watchList(ctx.eager, launch.list, seen), eager: ctx.eager } : undefined;
+        const unpublished = await this.buildAndPersistTestRegistry(tests, testNameIndex, testFileCoverage, campaign);
+        ctx.profile?.at('registryWritten');
+        if(unpublished !== undefined) {
+            this.logger.error('%s', unpublished);
+            return { status: DryRunStatus.Error, errorMessage: unpublished };
+        }
+        this.warnOnUnidentifiedDryRunFailure(processResult, parsed, tests);
+        this.warnOnTightDryRunTimeout(totalElapsedMs);
+        return launch.result;
+    }
+
+    /**
+     * Earlier versions' inspected dry run, once: the sync server, the `bun test` child with
+     * the inspector, the completeness gate and the mapper. It writes nothing that outlives
+     * it: the result comes back with what persisting it needs (see {@link publishDryRun}).
+     */
+    private async runInspectedPass(ctx: DryRunContext, list: readonly string[], planFile: string | undefined): Promise<PublishedPass> {
         // Create an AbortController so we can kill the child process if the inspector
         // connection fails before the test run completes.  Without this, a failed
         // inspector.connect() would leave the child process running until its own
@@ -1869,6 +2777,44 @@ export class BunTestRunner implements TestRunner {
         // runner is disposed while the run is still in flight.
         const abortController = new AbortController();
         this.currentAbortController = abortController;
+        // The profile describes the inspected launch whose result is returned, not a discarded one.
+        ctx.profile?.restartLaunch();
+        // A coverage file of this launch's own, removed when it is done, whatever the outcome: the
+        // preload appends to the file and the collector sums every line in it, so a file shared with
+        // an earlier launch of the same dry run (a discarded attempt, killed or failed before its
+        // coverage was read) would add that launch's hits to this one's.
+        const coverageFile = this.coverageFilePath === undefined ? undefined : newLaunchFile(path.dirname(this.coverageFilePath), 'coverage');
+        // The child, once started (runInspectedChild sets it).
+        const launched: { child?: Promise<unknown> } = {};
+        try {
+            return await this.runInspectedChild(ctx, list, planFile, coverageFile, abortController, launched);
+        } catch (error) {
+            // A step threw while the child may still run: runInspectedChild aborted it. Let it exit
+            // (bounded) before the files it writes (its coverage here, its record in runPublished) are
+            // removed, then go on throwing.
+            await awaitChildExit(launched.child, CHILD_EXIT_WAIT_MS);
+            throw error;
+        } finally {
+            if(coverageFile !== undefined) {
+                await cleanupCoverageFile(coverageFile);
+            }
+        }
+    }
+
+    /**
+     * {@link runInspectedPass} with its coverage file: everything from the sync server to the result.
+     *
+     * @param launched - Where it puts the child's promise once the child is started
+     */
+    private async runInspectedChild(
+        ctx: DryRunContext,
+        list: readonly string[],
+        planFile: string | undefined,
+        coverageFile: string | undefined,
+        abortController: AbortController,
+        launched: { child?: Promise<unknown> }
+    ): Promise<PublishedPass> {
+        const { coverageAnalysis, profile } = ctx;
 
         // 1-2. Start the sync server. Neither it nor bun's inspector (see inspect
         // below) is given a port chosen in advance: each binds port 0 and reports
@@ -1886,8 +2832,10 @@ export class BunTestRunner implements TestRunner {
             // Stryker disable next-line StringLiteral: logging message only
             this.logger.error('Failed to start sync server: %s', errorMsg);
             return {
-                status:       DryRunStatus.Error,
-                errorMessage: `Failed to start sync server: ${errorMsg}`,
+                result: {
+                    status:       DryRunStatus.Error,
+                    errorMessage: `Failed to start sync server: ${errorMsg}`,
+                },
             };
         }
 
@@ -1941,7 +2889,8 @@ export class BunTestRunner implements TestRunner {
                 bunArgs:               this.bunArgs,
                 bunfigPath,
                 preloadScript:         this.preloadScriptPath,
-                coverageFile:          this.coverageFilePath,
+                dryRunPlan:            planFile, // What the preload imports before the tests, and what it watches
+                coverageFile,
                 inspect:               true,
                 sequentialMode:        true,  // Critical for correlation
                 syncPort, // Pass sync port to preload script via env var
@@ -1964,6 +2913,7 @@ export class BunTestRunner implements TestRunner {
                 },
                 profile,
             });
+            launched.child = testProcess;
 
             // 4. Wait for inspector URL with timeout (or until the child is gone)
             const inspectorUrl = await inspectorUrlWaiter.wait(testProcess, this.inspectorTimeout);
@@ -1980,10 +2930,11 @@ export class BunTestRunner implements TestRunner {
                 // once and says why on stderr, which the diagnostics below include.
                 await syncServer.close();
                 const diagnosticResult = await testProcess;
-                // Stryker disable next-line MethodExpression: equivalent mutant — slice(0,1000) vs full string is only observable in diagnostic log output, not in test behavior
-                const stdoutPreview = diagnosticResult.stdout.slice(0, 1000);
-                // Stryker disable next-line MethodExpression: equivalent mutant — slice(0,1000) vs full string is only observable in diagnostic log output, not in test behavior
-                const stderrPreview = diagnosticResult.stderr.slice(0, 1000);
+                // Each preview is cleaned whole, then cut, as formatStderrTail does: a cut
+                // through the inspector's address or the sync token cannot leave part of it.
+                const secrets = [syncServer.token];
+                const stdoutPreview = cleanDiagnosticText(diagnosticResult.stdout, secrets).slice(0, 1000);
+                const stderrPreview = cleanDiagnosticText(diagnosticResult.stderr, secrets).slice(0, 1000);
                 // Stryker disable StringLiteral: logging message format strings — not behaviorally tested
                 this.logger.error(
                     'Failed to get inspector URL within timeout (%dms).\nexit=%s timedOut=%s\n'
@@ -1993,14 +2944,14 @@ export class BunTestRunner implements TestRunner {
                     String(diagnosticResult.exitCode),
                     String(diagnosticResult.timedOut),
                     // Stryker restore StringLiteral
-                    // Stryker disable next-line ConditionalExpression,LogicalOperator,StringLiteral: equivalent mutant — '(empty)' fallback only affects diagnostic log message content
                     stdoutPreview || '(empty)',
-                    // Stryker disable next-line ConditionalExpression,LogicalOperator,StringLiteral: equivalent mutant — '(empty)' fallback only affects diagnostic log message content
                     stderrPreview || '(empty)'
                 );
                 return {
-                    status:       DryRunStatus.Error,
-                    errorMessage: formatInspectorTimeoutMessage(this.inspectorTimeout, diagnosticResult),
+                    result: {
+                        status:       DryRunStatus.Error,
+                        errorMessage: formatInspectorTimeoutMessage(this.inspectorTimeout, diagnosticResult, secrets),
+                    },
                 };
             }
 
@@ -2062,7 +3013,8 @@ export class BunTestRunner implements TestRunner {
                 // Stryker disable next-line StringLiteral: logging message only
                 this.logger.debug('Inspector connected and TestReporter enabled');
             } catch (error) {
-                const errorMsg = error instanceof Error ? error.message : String(error);
+                // An error raised while opening the socket can name its address.
+                const errorMsg = cleanDiagnosticText(error instanceof Error ? error.message : String(error), [syncServer.token]);
                 // Stryker disable next-line StringLiteral: logging message only
                 this.logger.error('Failed to connect inspector: %s', errorMsg);
                 // Kill the orphaned child process — without aborting it, the bun test
@@ -2074,8 +3026,10 @@ export class BunTestRunner implements TestRunner {
                 // just aborted, so its stderr can say why.
                 const child = await testProcess;
                 return {
-                    status:       DryRunStatus.Error,
-                    errorMessage: formatInspectorConnectMessage(errorMsg, child),
+                    result: {
+                        status:       DryRunStatus.Error,
+                        errorMessage: formatInspectorConnectMessage(errorMsg, child, [syncServer.token]),
+                    },
                 };
             }
 
@@ -2236,18 +3190,18 @@ export class BunTestRunner implements TestRunner {
             // 10–12. Handle timeout and process errors; parse output
             const parsed = parseBunTestOutput(result.stdout, result.stderr);
             markStep('outputParsed');
-            const earlyResult = this.checkDryRunProcessResult(result, parsed, testHierarchy);
+            const earlyResult = this.checkDryRunProcessResult(result, parsed, testHierarchy, [syncServer.token]);
             if(earlyResult) {
-                return earlyResult;
+                return { result: earlyResult };
             }
 
-            // 13–16. Collect/remap coverage, build tests, run the completeness gate, and
-            // (if it passes) persist the registry — extracted to keep dryRun()'s own
-            // complexity under the lint threshold; see buildGatedDryRunResult's doc comment.
+            // 13–16. Collect/remap coverage, build tests and run the completeness gate —
+            // extracted to keep this method's own complexity under the lint threshold; see
+            // buildGatedDryRunResult's doc comment. The registry is persisted by publishDryRun.
             return await this.buildGatedDryRunResult(
                 result, parsed, testHierarchy, executionOrder, totalElapsedMs,
                 { wasClosedUnexpectedly, closeInfo, duplicateFoundIdCount: collisionStats.duplicateFoundIdCount },
-                coverageAnalysis,
+                { coverageAnalysis, imported: list, coverageFile },
                 { command: spawned.command, cwd, syncToken: syncServer.token },
                 profile
             );
@@ -2291,14 +3245,13 @@ export class BunTestRunner implements TestRunner {
 
     /**
    * Post-child-exit dry-run pipeline: collect/remap coverage, build tests
-   * from inspector data, sort them for incremental-mode determinism, run the
-   * completeness gate, and — only if the gate passes — persist the test
-   * registry. Returns the gate's Error result when it fires, otherwise the
-   * Complete result.
+   * from inspector data, sort them for incremental-mode determinism, and run
+   * the completeness gate. Returns the gate's Error result when it fires,
+   * otherwise the Complete result with what persisting it needs: the registry
+   * is written only once the dry run's rules pass (see publishDryRun).
    *
-   * Extracted from dryRun() purely to keep dryRun()'s own cyclomatic
-   * complexity under the lint threshold; this is a pure code move — same call
-   * order and same early-return-on-gate-failure semantics as before.
+   * Extracted from runInspectedPass() purely to keep its own cyclomatic
+   * complexity under the lint threshold.
    */
     private async buildGatedDryRunResult(
         result:                { exitCode: number | null, signal?: NodeJS.Signals | null, stdout: string, stderr: string, outputIncomplete?: true },
@@ -2307,12 +3260,12 @@ export class BunTestRunner implements TestRunner {
         executionOrder:        number[],
         totalElapsedMs:        number,
         inspectorState:        { wasClosedUnexpectedly: boolean, closeInfo: InspectorCloseInfo, duplicateFoundIdCount: number },
-        coverageAnalysis:       CoverageAnalysis | undefined,
-        spawnInfo:              SpawnInfo,
-        profile?:               RunProfile
-    ): Promise<DryRunResult> {
+        run:                   { coverageAnalysis: CoverageAnalysis | undefined, imported: readonly string[], coverageFile: string | undefined },
+        spawnInfo:             SpawnInfo,
+        profile?:              RunProfile
+    ): Promise<PublishedPass> {
         // 13. Collect and remap coverage data
-        const { coverage: mutantCoverage, inspectorIdToProjectFile, coverageKeys, testFileCoverage } = await this.collectAndRemapCoverage(testHierarchy, executionOrder, profile);
+        const { coverage: mutantCoverage, inspectorIdToProjectFile, coverageKeys, testFileCoverage, rawCoverage, counterKeyToTestName } = await this.collectAndRemapCoverage(run.coverageFile, testHierarchy, executionOrder, profile);
         profile?.at('coverageMapped');
 
         // 14. Build test results from inspector data: one result per test. A retried
@@ -2339,33 +3292,37 @@ export class BunTestRunner implements TestRunner {
             resultTestIds:         tests.map(t => t.id),
             duplicateFoundIdCount: inspectorState.duplicateFoundIdCount,
         };
-        const gateReasons = this.findCompletenessProblems(facts, parsed.summaryFailed, tests, result.stderr, this.cachedEagerModules ?? [], [spawnInfo.syncToken]);
+        const gateReasons = this.findCompletenessProblems(facts, parsed.summaryFailed, tests, result.stderr, run.imported, [spawnInfo.syncToken]);
         profile?.at('gateChecked');
         if(gateReasons.length > 0) {
             // Only a run that fails here has anything to save; the message is bounded, the file is not.
             const outputLine = await this.saveFailedDryRunOutput(result, spawnInfo);
-            return this.completenessError(gateReasons, inspectorState.wasClosedUnexpectedly, inspectorState.closeInfo, outputLine);
+            return { result: this.completenessError(gateReasons, inspectorState.wasClosedUnexpectedly, inspectorState.closeInfo, outputLine) };
         }
 
         // Like the gate, before the registry is persisted: a dry run failed for missing
         // coverage must not leave a registry behind for other workers.
-        const coverageResult = this.checkCoverageData(mutantCoverage, tests, coverageAnalysis, result.stderr);
+        const coverageResult = this.checkCoverageData(mutantCoverage, tests, run.coverageAnalysis, result.stderr, run.coverageFile);
         if(coverageResult) {
-            return coverageResult;
+            return { result: coverageResult };
         }
 
-        // Cache test names and persist registry for killedBy resolution in mutantRun
-        profile?.at('coverageChecked');
-        await this.buildAndPersistTestRegistry(tests, testNameIndex, testFileCoverage);
-        profile?.at('registryWritten');
-
-        this.warnOnUnidentifiedDryRunFailure(result, parsed, tests);
-        this.warnOnTightDryRunTimeout(totalElapsedMs);
-
         return {
-            status: DryRunStatus.Complete,
-            tests,
-            mutantCoverage,
+            result: {
+                status: DryRunStatus.Complete,
+                tests,
+                mutantCoverage,
+            },
+            publication: {
+                tests,
+                testNameIndex,
+                testFileCoverage,
+                rawCoverage,
+                testNames:     counterKeyToTestName,
+                processResult: result,
+                parsed,
+                totalElapsedMs,
+            },
         };
     }
 
@@ -2401,7 +3358,8 @@ export class BunTestRunner implements TestRunner {
         coverage:         MutantCoverage | undefined,
         tests:            readonly RunnerTestResult[],
         coverageAnalysis: CoverageAnalysis | undefined,
-        stderr:           string
+        stderr:           string,
+        coverageFile:     string | undefined
     ): DryRunResult | null {
         const preloadLines = extractPreloadCoverageDiagnostics(stderr);
         const coverageMissing = coverage === undefined && coverageAnalysis !== 'off';
@@ -2419,9 +3377,9 @@ export class BunTestRunner implements TestRunner {
             return null;
         }
 
-        const coverageDir = this.coverageFilePath === undefined ? tmpdir() : path.dirname(this.coverageFilePath);
+        const coverageDir = coverageFile === undefined ? tmpdir() : path.dirname(coverageFile);
         const parts = [
-            `stryker-bun-runner: the dry run produced no mutant coverage data — the coverage file ${this.coverageFilePath ?? '(none configured)'} was missing, unreadable or empty. `
+            `stryker-bun-runner: the dry run produced no mutant coverage data — the coverage file ${coverageFile ?? '(none configured)'} was missing, unreadable or empty. `
             + 'Without it Stryker runs the full test suite for every mutant, which is far slower than running each mutant\'s covering tests. '
             + 'Likely causes: the coverage preload never ran (check for a [test].preload in bunfig.toml or bun.bunArgs that replaces or bypasses it), '
             + `${coverageDir} is not writable, or the bun test child exited before its final afterAll hook wrote the file (e.g. a test calls process.exit).`,
@@ -2468,12 +3426,28 @@ export class BunTestRunner implements TestRunner {
    *
    * Writing to a .tmp path then renaming is atomic on POSIX: readers always see
    * either the previous complete file or the new one — never a partial write.
+   *
+   * With `campaignInput` (a green run) the registry also starts the campaign (see
+   * src/coverage/dry-run-files.ts): a new generation, which makes every abort marker of
+   * an earlier one stale (the stale marker is removed once the registry is in place),
+   * and, when the list was shortened, the watch list W the mutant runs' witness reads,
+   * written under the generation's own name before the registry that names it is
+   * renamed into place, last. And it carries the timeout correction every worker's
+   * mutant runs apply. Without it (a run with failing tests) the registry is the one
+   * earlier versions wrote.
+   *
+   * A registry that cannot be written is only warned about, as in earlier versions,
+   * unless the campaign has a watch list: its mutant runs would then not watch what the
+   * dry run left out, so the failure is returned, as the dry run's Error message.
+   *
+   * @returns Undefined, or the Error message when a campaign with a watch list could not be published
    */
     private async buildAndPersistTestRegistry(
         tests: RunnerTestResult[],
         testNameIndex: Map<string, string>,
-        testFileCoverage?: TestFileCoverage
-    ): Promise<void> {
+        testFileCoverage: TestFileCoverage | undefined,
+        campaignInput: { readonly timeoutCorrectionMs: number, readonly watched: readonly string[], readonly eager: readonly string[] } | undefined
+    ): Promise<string | undefined> {
         this.cachedTestNames = new Set(tests.map(t => t.name));
         // Stryker disable all: defensive check — buildTestsFromInspector always deduplicates names, so tests.length === cachedTestNames.size in normal operation; this entire block is unreachable defensive code
         if(tests.length !== this.cachedTestNames.size) {
@@ -2523,41 +3497,122 @@ export class BunTestRunner implements TestRunner {
         this.testFileDurations = sumDurationsByFile(tests);
         this.logger.debug('Recorded dry-run durations for %d test file(s) to order mutant runs cheapest-first', this.testFileDurations.size);
         this.setTestFileCoverage(testFileCoverage);
-
-        try {
-            // registryPath lives in the run's private temp directory, resolved (created/verified)
-            // now rather than reused from init (cwd may differ from init's). Safe to call
-            // concurrently: an existing directory is re-verified, not an error.
-            const registryPath = await this.resolveRegistryPath();
-            const tmpPath = `${registryPath}.tmp`;
-            const registryData = JSON.stringify({
-                version:           2,
-                writtenAt:         Date.now(),
-                // Stryker disable next-line ArrayDeclaration: equivalent mutant — prepending "Stryker was here" leaves all real test names in place; killedBy resolution is unaffected
-                cachedTestNames:   [...this.cachedTestNames],
-                baseNameIndex:     [...this.baseNameIndex.entries()],
-                testNameIndex:     [...testNameIndex.entries()],
-                // Omitted (JSON drops undefined) when Stryker selected no files.
-                testFiles:         this.selectedTestFilesFor(process.cwd()),
-                testFileDurations: [...this.testFileDurations.entries()],
-                // Omitted when the dry run collected no per-test coverage.
-                mutantTestFiles:   testFileCoverage?.toJSON(),
-            } satisfies RegistryFileV2);
-            // The tmp file is created owner-only and exclusively, replacing anything at its path.
-            await writePrivateFile(tmpPath, registryData);
-            this.lastRegistryTmpPath = tmpPath;
-            await fsPromises.rename(tmpPath, registryPath);
-            // Clear lastRegistryTmpPath now that the rename succeeded — the .tmp file
-            // no longer exists on disk.  dispose() will skip the unlink attempt so it
-            // doesn't try to delete a file that was already renamed away.
-            this.lastRegistryTmpPath = undefined;
-            // Stryker disable next-line StringLiteral: diagnostic logging message
-            this.logger.debug('Wrote dryRun registry to %s (%d entries)', registryPath, this.cachedTestNames.size);
-        } catch (error) {
-            // Non-fatal: the worker that did dryRun still has its in-memory copy.
-            // Other workers will fall back to raw names and log a warning.
-            this.warnRegistryWriteFailed(error instanceof Error ? error.message : String(error));
+        this.timeoutCorrectionMs = campaignInput?.timeoutCorrectionMs;
+        if(campaignInput !== undefined) {
+            this.logger.debug('Mutant runs take %d ms off Stryker\'s per-mutant timeout for the dry run\'s extra work', campaignInput.timeoutCorrectionMs);
         }
+        // No witness, on this worker either, until the files it needs are written.
+        this.campaign = undefined;
+        try {
+            const indexes = { cachedTestNames: this.cachedTestNames, baseNameIndex: this.baseNameIndex, testNameIndex, testFileDurations: this.testFileDurations };
+            await this.writeRegistry(indexes, testFileCoverage, campaignInput);
+            return undefined;
+        } catch (error) {
+            return this.registryWriteFailed(error, campaignInput?.watched.length ?? 0);
+        }
+    }
+
+    /**
+     * A registry write failed: the dry run's Error message (M-publish) when the campaign has a
+     * watch list, naming the file that could not be written; otherwise a warning, as in
+     * earlier versions (the worker that ran the dry run still has its in-memory copy; other
+     * workers fall back to raw names and log a warning), and undefined.
+     */
+    private registryWriteFailed(error: unknown, watched: number): string | undefined {
+        if(watched > 0) {
+            return error instanceof WriteFailure
+                ? unpublishedCampaignMessage(error.file, error.message, watched)
+                : unpublishedCampaignMessage('the run\'s temporary directory', errorText(error), watched);
+        }
+        this.warnRegistryWriteFailed(errorText(error));
+        return undefined;
+    }
+
+    /**
+     * {@link buildAndPersistTestRegistry}'s writes: the campaign's watch list (when it has one),
+     * then the registry, renamed into place last, then the stale marker's removal. A write that
+     * fails is a {@link WriteFailure} naming its file; a watch list no registry names is removed.
+     */
+    private async writeRegistry(
+        indexes: {
+            readonly cachedTestNames:   ReadonlySet<string>
+            readonly baseNameIndex:     ReadonlyMap<string, string[]>
+            readonly testNameIndex:     ReadonlyMap<string, string>
+            readonly testFileDurations: ReadonlyMap<string, number>
+        },
+        testFileCoverage: TestFileCoverage | undefined,
+        campaignInput: { readonly timeoutCorrectionMs: number, readonly watched: readonly string[], readonly eager: readonly string[] } | undefined
+    ): Promise<void> {
+        // registryPath lives in the run's private temp directory, resolved (created/verified)
+        // now rather than reused from init (cwd may differ from init's). Safe to call
+        // concurrently: an existing directory is re-verified, not an error.
+        const registryPath = await this.resolveRegistryPath();
+        const runDir = path.dirname(registryPath);
+        const campaign = campaignInput === undefined ? undefined : await this.writeCampaignFiles(runDir, campaignInput);
+        const tmpPath = `${registryPath}.tmp`;
+        const registryData = JSON.stringify({
+            version:             2,
+            writtenAt:           Date.now(),
+            // Stryker disable next-line ArrayDeclaration: equivalent mutant — prepending "Stryker was here" leaves all real test names in place; killedBy resolution is unaffected
+            cachedTestNames:     [...indexes.cachedTestNames],
+            baseNameIndex:       [...indexes.baseNameIndex.entries()],
+            testNameIndex:       [...indexes.testNameIndex.entries()],
+            // Omitted (JSON drops undefined) when Stryker selected no files.
+            testFiles:           this.selectedTestFilesFor(process.cwd()),
+            testFileDurations:   [...indexes.testFileDurations.entries()],
+            // Omitted when the dry run collected no per-test coverage.
+            mutantTestFiles:     testFileCoverage?.toJSON(),
+            // Both omitted for a run with failing tests.
+            timeoutCorrectionMs: campaignInput?.timeoutCorrectionMs,
+            campaign,
+        } satisfies RegistryFileV2);
+        try {
+            // The tmp file is created owner-only and exclusively, replacing anything at its path.
+            await writingTo(tmpPath, async () => writePrivateFile(tmpPath, registryData));
+            this.lastRegistryTmpPath = tmpPath;
+            await writingTo(registryPath, async () => fsPromises.rename(tmpPath, registryPath));
+        } catch (error) {
+            if(campaign?.watchListFile) {
+                await removeQuietly(path.join(runDir, campaign.watchListFile));
+            }
+            throw error;
+        }
+        // Clear lastRegistryTmpPath now that the rename succeeded — the .tmp file
+        // no longer exists on disk.  dispose() will skip the unlink attempt so it
+        // doesn't try to delete a file that was already renamed away.
+        this.lastRegistryTmpPath = undefined;
+        if(campaign !== undefined) {
+            // The registry now names a new generation: an earlier campaign's marker is stale.
+            await removeQuietly(path.join(runDir, ABORT_MARKER_FILE));
+            this.campaign = { ...campaign, dir: runDir, watched: new Set(campaign.watchList) };
+        }
+        // Stryker disable next-line StringLiteral: diagnostic logging message
+        this.logger.debug('Wrote dryRun registry to %s (%d entries)', registryPath, indexes.cachedTestNames.size);
+    }
+
+    /**
+     * A new campaign's state for the registry: a new generation, W, and (inPlace only) the
+     * fingerprint of E; W is written first, under the generation's own name.
+     */
+    private async writeCampaignFiles(
+        runDir: string,
+        campaignInput: { readonly watched: readonly string[], readonly eager: readonly string[] }
+    ): Promise<CampaignState> {
+        const { watched } = campaignInput;
+        const generation = newGeneration();
+        const watchListFile = watched.length === 0 ? null : watchListFileFor(generation);
+        const campaign: CampaignState = {
+            generation,
+            watchList:   [...watched],
+            watchListFile,
+            // Only inPlace campaigns share a run directory (see rejectIfCampaignStopped).
+            fingerprint: watchListFile === null || !this.inPlace ? null : await campaignFingerprint(campaignInput.eager),
+        };
+        if(watchListFile !== null) {
+            const file = path.join(runDir, watchListFile);
+            await writingTo(file, async () => writeWatchList(file, watched));
+        }
+        return campaign;
     }
 
     /**
@@ -2700,7 +3755,7 @@ export class BunTestRunner implements TestRunner {
         // so it is the principled limit; bun.timeout only governs the dry run, and is
         // the fallback when Stryker supplies no timeout.
         const strykerTimeoutMs = isUsableTimeout(options.timeout) ? options.timeout : undefined;
-        const limitMs = strykerTimeoutMs === undefined ? this.timeout : limitFromStrykerTimeout(strykerTimeoutMs);
+        const limitMs = strykerTimeoutMs === undefined ? this.timeout : limitFromStrykerTimeout(this.correctedStrykerTimeout(strykerTimeoutMs));
 
         // A run with no covering ids runs every file (or every file Stryker selected): rank
         // the ones that exercise the mutated source file first (see orderForMutantRun).
@@ -2723,6 +3778,87 @@ export class BunTestRunner implements TestRunner {
         this.mutantRunsByStatus[result.status]++;
         profile?.finish(result.status);
         return result;
+    }
+
+    /**
+   * Stryker's per-mutant timeout less the dry run's correction (rule 3.6), once, before the
+   * runner's own margin: Stryker sizes the timeout from the dry run's overhead, which the
+   * import scan, a discarded run and a discovery run would otherwise lengthen. A missing or
+   * unusable correction leaves Stryker's value as it is, and says so once at debug.
+   */
+    private correctedStrykerTimeout(strykerTimeoutMs: number): number {
+        const corrected = correctStrykerTimeout(strykerTimeoutMs, this.timeoutCorrectionMs);
+        if(!corrected.applied && !this.loggedUnusableCorrection) {
+            this.loggedUnusableCorrection = true;
+            this.logger.debug('No usable dry-run timeout correction (%s); mutant runs use Stryker\'s per-mutant timeout unchanged', String(this.timeoutCorrectionMs));
+        }
+        return corrected.timeoutMs;
+    }
+
+    /** The watch list every mutant run's child gets: the campaign's, when it watches anything. */
+    private watchListForMutantRuns(): string | undefined {
+        const { campaign } = this;
+        return campaign?.watchListFile ? path.join(campaign.dir, campaign.watchListFile) : undefined;
+    }
+
+    /**
+     * The witness's verdict on a mutant run's child, which comes before the child's own
+     * (Killed, Survived, Timeout): a valid line, signed with this spawn's token and naming
+     * only files of W, means a watched file was in bun's module cache when the mutant first
+     * executed. The worker then writes the abort marker for its campaign and rejects the
+     * mutant run with M-witness; Stryker's recovery init() then rejects too (see
+     * rejectIfCampaignStopped), which ends the campaign. An unusable watch list the child
+     * reported is warned about once, and the run's own verdict stands.
+     */
+    private async enforceWitness(stderr: string, hitLimitToken: string, ctx: MutantRunContext, testNamePattern: string | undefined): Promise<void> {
+        const { campaign } = this;
+        // A campaign that watches nothing passes no list, so its children report nothing either.
+        if(campaign === undefined) {
+            return;
+        }
+        const problem = readWatchListProblem(stderr, hitLimitToken);
+        if(problem !== undefined && !this.warnedWatchListProblem) {
+            this.warnedWatchListProblem = true;
+            this.logger.warn('A mutant run could not use its watch list (%s), so it could not check for files the dry run missed; its result stands. This warning is shown once.', displayError(problem));
+        }
+        const loaded = readWitnessReport(stderr, hitLimitToken, campaign.watched);
+        if(loaded === undefined) {
+            return;
+        }
+        const cwd = process.cwd();
+        const files = loaded.map(file => shownPath(file, cwd));
+        const scope = this.witnessScope(ctx, testNamePattern);
+        const message = witnessMessage({
+            files,
+            mutantId:    ctx.options.activeMutant.id,
+            scope:       scope.text,
+            incremental: this.incremental,
+        });
+        const lists: (readonly [string, readonly string[]])[] = [['the watched files found loaded', files]];
+        if(scope.tests !== undefined) {
+            lists.push(['the covering tests', scope.tests]);
+        }
+        this.logListed('error', message, lists);
+        try {
+            await writeAbortMarker(campaign.dir, { generation: campaign.generation, message });
+        } catch (error) {
+            this.logger.error('Could not write the abort marker in %s (%s): a worker Stryker starts in this one\'s place will not know the campaign was stopped', campaign.dir, errorText(error));
+        }
+        throw new Error(message);
+    }
+
+    /** The tests a mutant run selected, in M-witness's words, and the covering tests it lists when it ran those (the rest of a long list goes to debug). */
+    private witnessScope(ctx: MutantRunContext, testNamePattern: string | undefined): { readonly text: string, readonly tests?: readonly string[] } {
+        if(ctx.testFileScope !== undefined) {
+            return { text: `the tests of ${ctx.testFileScope.length} file(s) Stryker's testFiles option selected` };
+        }
+        if(testNamePattern === undefined) {
+            return { text: ctx.coveringTestCount === 0 ? 'the whole suite' : `the whole suite, in place of its ${ctx.coveringTestCount} covering test(s)` };
+        }
+        // Stryker disable next-line ArrayDeclaration: equivalent — never reached: mutantRun builds a pattern only from a non-empty testFilter
+        const ids = ctx.options.testFilter ?? [];
+        const tests = ids.map(id => displayName(id));
+        return { text: `${tests.length} covering test(s): ${listText(tests)}`, tests };
     }
 
     /**
@@ -2812,6 +3948,7 @@ export class BunTestRunner implements TestRunner {
                 activeMutant:          options.activeMutant.id,
                 hitLimit:              options.hitLimit, // Arms the instrumenter's infinite-loop protection in the preload
                 hitLimitToken, // The preload signs its hit-limit report with it; see readReportedHitCount
+                watchList:             this.watchListForMutantRuns(), // The witness's files, signed with the same token; see enforceWitness
                 bail:                  !options.disableBail, // Bail on first failure unless Stryker's disableBail is set
                 sequentialMode:        true,            // Match dryRun's serialized execution for deterministic results
                 preloadScript:         this.preloadScriptPath, // Needed to set globalThis.__stryker__.activeMutant
@@ -2839,6 +3976,9 @@ export class BunTestRunner implements TestRunner {
                 this.currentAbortController = undefined;
             }
         }
+
+        // Before any verdict of the child's own: a watched file loaded before the mutant ran stops the campaign.
+        await this.enforceWitness(result.stderr, hitLimitToken, ctx, testNamePattern);
 
         const runawayResult = this.classifyRunawayMutantRun(result, ctx, testNamePattern, hitLimitToken);
         if(runawayResult) {
@@ -3227,11 +4367,14 @@ export class BunTestRunner implements TestRunner {
     /**
    * Check for dry run process failures (timeout or non-zero exit).
    * Returns a DryRunResult to short-circuit if the process failed, or null to proceed.
+   * The child's stderr goes into the message as the diagnostics show it ({@link cleanDiagnosticText}):
+   * it can carry an inspector address, the run's secrets, or an import error that holds either.
    */
     private checkDryRunProcessResult(
         result:        { timedOut: boolean, memoryLimitExceeded?: boolean, exitCode: number | null, signal?: NodeJS.Signals | null, stderr: string, spawnError?: string },
         parsed:        { failed: number },
-        testHierarchy: TestInfo[]
+        testHierarchy: TestInfo[],
+        secrets:       readonly string[]
     ): DryRunResult | null {
         if(result.timedOut) {
             // A maxChildRss kill also sets timedOut; onMemoryLimitExceeded already warned about it.
@@ -3250,7 +4393,7 @@ export class BunTestRunner implements TestRunner {
         if(result.spawnError !== undefined) {
             return {
                 status:       DryRunStatus.Error,
-                errorMessage: `${formatSpawnErrorMessage(result.spawnError)}\n${result.stderr}`,
+                errorMessage: `${formatSpawnErrorMessage(result.spawnError)}\n${cleanDiagnosticText(result.stderr, secrets)}`,
             };
         }
         // Non-zero exit with 0 parsed failures means the process itself failed
@@ -3272,7 +4415,7 @@ export class BunTestRunner implements TestRunner {
             if(failureDetails) {
                 messageParts.push(failureDetails);
             }
-            messageParts.push(result.stderr);
+            messageParts.push(cleanDiagnosticText(result.stderr, secrets));
             return {
                 status:       DryRunStatus.Error,
                 errorMessage: messageParts.join('\n'),
@@ -3546,6 +4689,7 @@ export class BunTestRunner implements TestRunner {
    * dry-run-only by construction — mutant runs never reach this code.
    */
     private async collectAndRemapCoverage(
+        coverageFile:   string | undefined,
         testHierarchy:  TestInfo[],
         executionOrder: number[],
         profile?:       RunProfile
@@ -3555,6 +4699,10 @@ export class BunTestRunner implements TestRunner {
         coverageKeys:             CoverageKeyCounts | undefined
         /** Which test files' tests executed which mutants (see TestFileCoverage); undefined without per-test coverage. */
         testFileCoverage?:        TestFileCoverage
+        /** The coverage as the preload recorded it, keyed by coverage key; undefined without coverage. */
+        rawCoverage?:             MutantCoverage
+        /** Coverage key → test name (see mapCoverageToInspectorIds); empty without coverage. */
+        counterKeyToTestName:     Map<string, string>
     }> {
         const testMap = new Map(testHierarchy.map(t => [t.id, t]));
 
@@ -3562,19 +4710,19 @@ export class BunTestRunner implements TestRunner {
         // its afterAll write) has no keys for the completeness gate to count, so
         // coverageKeys is undefined. It is judged separately, by checkCoverageData: Stryker
         // would otherwise silently run the full suite for every mutant.
-        if(!this.coverageFilePath) {
-            return { coverage: undefined, inspectorIdToProjectFile: new Map(), coverageKeys: undefined };
+        if(!coverageFile) {
+            return { coverage: undefined, inspectorIdToProjectFile: new Map(), coverageKeys: undefined, counterKeyToTestName: new Map() };
         }
         // Read coverage and lateHits together, before cleanup deletes the file. Called
         // together, the two share one read and parse of the file (see collectLateHits).
         const [rawCoverage, lateHits] = await Promise.all([
-            collectCoverage(this.coverageFilePath, this.logger),
-            collectLateHits(this.coverageFilePath, this.logger),
+            collectCoverage(coverageFile, this.logger),
+            collectLateHits(coverageFile, this.logger),
         ]);
         profile?.at('coverageRead');
-        await cleanupCoverageFile(this.coverageFilePath);
+        await cleanupCoverageFile(coverageFile);
         if(!rawCoverage) {
-            return { coverage: undefined, inspectorIdToProjectFile: new Map(), coverageKeys: undefined };
+            return { coverage: undefined, inspectorIdToProjectFile: new Map(), coverageKeys: undefined, counterKeyToTestName: new Map() };
         }
 
         // From the raw keys, before mapping: they name each test's file, and still hold the
@@ -3595,6 +4743,8 @@ export class BunTestRunner implements TestRunner {
             inspectorIdToProjectFile,
             coverageKeys: { keyCount: rawKeyCount, unmatchedKeyCount: orphanedKeyCount },
             testFileCoverage,
+            rawCoverage,
+            counterKeyToTestName,
         };
     }
 

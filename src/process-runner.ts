@@ -4,7 +4,7 @@
  */
 
 import { type ChildProcess, type SpawnOptions, spawn } from 'node:child_process';
-import { LIFELINE_FD_ENV, PRELOAD_TIMINGS_ENV, SYNC_TOKEN_ENV } from './coverage/preload-logic.js';
+import { DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, PRELOAD_TIMINGS_ENV, SYNC_TOKEN_ENV, WATCH_LIST_ENV } from './coverage/preload-logic.js';
 import type { RunProfile } from './run-profile.js';
 import { killProcessGroup } from './utils/process-group.js';
 import { getProcessRssBytes } from './utils/process-rss.js';
@@ -148,6 +148,22 @@ export interface BunTestRunOptions {
    * Path where coverage data should be written (set as __STRYKER_COVERAGE_FILE__ env var)
    */
     coverageFile?: string
+
+    /**
+   * The dry-run plan file the coverage preload follows (set as DRY_RUN_PLAN_ENV):
+   * what it imports before the tests, and whether it watches and records loads.
+   * Only a dry-run child gets one. When undefined the variable is removed, so a
+   * child never inherits another run's plan.
+   */
+    dryRunPlan?: string
+
+    /**
+   * A mutant run's watch list file (set as WATCH_LIST_ENV): the files the
+   * preload's witness looks for in the module cache when the active mutant first
+   * executes. When undefined the variable is removed, so a child never inherits
+   * another run's list.
+   */
+    watchList?: string
 
     /**
    * Path to sanitized bunfig.toml (passed as --config to bun test)
@@ -516,8 +532,10 @@ function buildChildEnv(options: BunTestRunOptions, spawnDepth: number): Record<s
     // inherits the outer child's values through process.env: an inherited active
     // mutant switches off the nested dry run's coverage collection, an inherited
     // hit limit arms it in the wrong run (and an inherited token would let it sign
-    // a sentinel the outer runner accepts), and an inherited coverage file or sync
-    // port and token point the nested preload at the outer run's file and sync server.
+    // a sentinel the outer runner accepts), an inherited coverage file or sync
+    // port and token point the nested preload at the outer run's file and sync
+    // server, and an inherited plan or watch list makes it import, record or watch
+    // for the outer run.
     const preloadVars: Record<string, string | undefined> = {
         __STRYKER_ACTIVE_MUTANT__:   options.activeMutant === '' ? undefined : options.activeMutant,
         __STRYKER_HIT_LIMIT__:       options.hitLimit === undefined ? undefined : String(options.hitLimit),
@@ -525,6 +543,8 @@ function buildChildEnv(options: BunTestRunOptions, spawnDepth: number): Record<s
         __STRYKER_COVERAGE_FILE__:   options.coverageFile === '' ? undefined : options.coverageFile,
         __STRYKER_SYNC_PORT__:       options.syncPort ? String(options.syncPort) : undefined,
         [SYNC_TOKEN_ENV]:            options.syncToken,
+        [DRY_RUN_PLAN_ENV]:          options.dryRunPlan,
+        [WATCH_LIST_ENV]:            options.watchList,
         [LIFELINE_FD_ENV]:           String(LIFELINE_FD),
     };
     for(const [name, value] of Object.entries(preloadVars)) {

@@ -12,6 +12,8 @@ coverage so that each mutant runs only the tests that reach it.
 - **Honest scoring**: a crash or a run that proves nothing is an Error, not a kill; a test file
   that a mutant stops from loading is a kill; an infinite loop is stopped early and scored Timeout.
 - **A strict dry run** that fails loudly rather than hand Stryker incomplete coverage.
+- **Only the files your tests load are imported**, so a file that no test loads, such as an app's
+  entry point, cannot break the dry run.
 - **Works with** Stryker's incremental mode, `testFiles`, `disableBail`, `ignoreStatic` and the
   TypeScript checker, with a helper that keeps your tests out of the type check.
 
@@ -21,6 +23,7 @@ coverage so that each mutant runs only the tests that reach it.
   - [Before you start](#before-you-start) · [Install](#1-install) · [Configure](#2-configure) ·
     [Run](#3-run) · [Reading the output](#reading-the-output) ·
     [Optional: skip mutants that do not compile](#optional-skip-mutants-that-do-not-compile)
+- [Upgrading: the dry run imports only what your tests load](#upgrading-the-dry-run-imports-only-what-your-tests-load)
 - [Upgrading from 1.5](#upgrading-from-15)
 - [Upgrading from 1.4](#upgrading-from-14)
 - [Terms](#terms)
@@ -28,6 +31,16 @@ coverage so that each mutant runs only the tests that reach it.
 - [Configuration](#configuration)
   - [Example with every option](#example-with-every-option) · [bun.bunArgs](#bunbunargs) ·
     [Choosing the test files](#choosing-the-test-files) · [Your bunfig.toml](#your-bunfigtoml)
+- [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports)
+  - [Tests run twice](#if-the-dry-run-runs-your-tests-twice) ·
+    [A file fails when imported first](#if-a-mutated-file-fails-when-it-is-imported-before-the-tests) ·
+    [The plain run fails](#if-the-first-plain-run-of-the-tests-fails) ·
+    [A test loads a file late](#if-a-test-loads-a-mutated-file-late) ·
+    [A mutant run stops the campaign](#if-a-mutant-run-stops-the-campaign) ·
+    [`mock.module()`](#if-a-test-replaces-a-mutated-file-with-mockmodule) ·
+    [Workers and child processes](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process) ·
+    [A preload's last `afterAll`](#if-one-of-your-preloads-loads-a-mutated-file-at-the-very-end) ·
+    [The earlier behaviour](#if-you-want-the-earlier-behaviour)
 - [How it works](#how-it-works)
   - [How results are scored](#how-results-are-scored) · [Timeouts](#timeouts)
 - [Speeding up runs](#speeding-up-runs)
@@ -164,6 +177,40 @@ export default await withTestFilesExcludedFromTypeCheck({
 });
 ```
 
+## Upgrading: the dry run imports only what your tests load
+
+Most projects need no config change.
+
+Before the dry run's tests start, the runner imports the mutated files, so that their module-level
+code (constants, top-level setup) runs outside any test. Earlier versions imported every file that
+your `mutate` globs match. The runner now imports only the mutated files that your tests load, and
+leaves the others alone. So a file that no test loads, such as an app's entry point that fails
+when it is imported outside a browser, no longer breaks the dry run
+([#3](https://github.com/hughescr/stryker-bun-runner/issues/3)). How the runner finds the files,
+and what to do in the rare cases where it needs help:
+[Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports).
+
+What can change after you upgrade:
+
+- **Some results change.** Mutants in the module-level code of a file that no test loads used to be
+  [static mutants](#terms), tested against the whole suite (or skipped with `ignoreStatic`). Now
+  they are NoCoverage. Where another file's module-level code depended
+  on such a file, results in that other file can change in either direction. To keep importing a
+  file as before, list it in `bun.alwaysImport`. To go back to the earlier behaviour for every file,
+  set `bun.alwaysImport: 'all'` ([how](#if-you-want-the-earlier-behaviour)).
+- **With `incremental`, run once with `--force`** (`bunx stryker run --force`) after upgrading, and
+  again each time you change `bun.alwaysImport`. Stryker reuses saved results for mutants that only
+  run while a file loads, and one file's module-level code can change the results of mutants in
+  other files, so re-running only the files that you changed is not enough.
+- **The dry run may run your tests twice.** When your code could load a mutated file in a way that
+  the runner cannot work out from the import statements, it first runs your tests once with nothing
+  imported, to see which files they load ([details](#if-the-dry-run-runs-your-tests-twice)).
+- **A test that passed only because a file was imported first** can now fail, and the dry run
+  stops ([what to do](#if-the-first-plain-run-of-the-tests-fails)).
+- **A file that only a package, a worker or a child process loads** is not seen by the runner.
+  List it in `bun.alwaysImport`. If a mutant run later finds that a package loaded such a file, it
+  stops the Stryker run and names the file ([what to do](#if-a-mutant-run-stops-the-campaign)).
+
 ## Upgrading from 1.5
 
 Most projects need no config change, but these differ from 1.5:
@@ -258,6 +305,9 @@ Most projects need no config change, but these differ from 1.4:
   and finish.
 - **Drain handshake**: at the end of the dry run, the test process waits until the runner confirms
   it has received every test event, so none are lost on a busy machine.
+- **Plain run**: a run of your tests that the dry run sometimes makes first, with no mutated file
+  imported before the tests, only to see which mutated files the tests load. Its results are not
+  reported to Stryker ([when it happens](#if-the-dry-run-runs-your-tests-twice)).
 
 ## Requirements and compatibility
 
@@ -286,6 +336,8 @@ Runner options go under `bun` in your Stryker config. Stryker validates them: an
 | `bun.env` | `object` of strings | none | Extra environment variables for every `bun test` process (and for the startup `bun --version` check). |
 | `bun.bunArgs` | `string[]` | none | Extra `bun test` flags. Some are rejected, removed or handled specially; see [bun.bunArgs](#bunbunargs). |
 | `bun.testFiles` | `string[]` (non-empty) | none | The test files or directories to run, instead of auto-discovery. See [Choosing the test files](#choosing-the-test-files). |
+| `bun.alwaysImport` | `'all'` or `string[]` of globs | none | Mutated files that the dry run imports before the tests even when no test loads them, so that their module-level code runs before any test. `'all'` imports every file that `mutate` matches, in one run of the tests, as earlier versions did. A glob is matched against the project-relative paths of the files that `mutate` matches (dot files and dot directories included), so it cannot add a file that `mutate` leaves out. Negated (`!`) globs are rejected, and the runner warns about a glob that matches none of the files. See [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports). |
+| `bun.importDiscovery` | `'scan'` or `'run'` | `'scan'` | How the dry run finds out which mutated files the tests load. `'scan'`: by reading the import statements of the test files and preloads, with a [plain run](#terms) of the tests first only when the import statements cannot settle it. `'run'`: always with a plain run of the tests first, which also finds files that a package loads, at the cost of a second run of your suite. When the tests' imports and `bun.alwaysImport` together cover every mutated file, there is nothing to find out, and either value gives one run. |
 | `bun.smol` | `boolean` | `false` | Pass Bun's `--smol` to every process: a smaller JavaScriptCore heap at some cost to speed. |
 | `bun.maxChildRss` | `number` (bytes, >= 0) | none | Soft memory ceiling per `bun test` process. One that exceeds it is killed and that run scored Timeout. |
 | `bun.rssCheckIntervalMs` | `number` (ms, >= 0) | `1000` | How often to check `maxChildRss`. |
@@ -307,6 +359,8 @@ export default {
     env: { NODE_ENV: 'test' },
     bunArgs: ['--randomize'],      // the dry run randomizes; mutant runs never do
     testFiles: ['tests'],          // a directory: every test file below it (omit to auto-discover)
+    alwaysImport: ['src/plugins/**'], // imported before the tests even if no test loads them; 'all' for every mutated file
+    importDiscovery: 'scan',       // 'run': always make a plain run of the tests first
     smol: true,
     maxChildRss: 1_500_000_000,    // about 1.5 GB per bun test process
     rssCheckIntervalMs: 1000,
@@ -371,13 +425,345 @@ lists only failing tests. Your `[test].preload` files run before the runner's ow
 [preload](#terms). Details:
 [the sanitized config](docs/internals.md#your-bunfigtoml-the-sanitized-config).
 
+## Which mutated files the dry run imports
+
+**In the normal case you need to do nothing.** Before the dry run's tests start, the runner imports
+the mutated files that your tests load, so that their module-level code runs outside any test and
+its mutants are [static mutants](#terms), the same on every run. It does not import a file that no
+test loads, and a mutant there that no test reaches is NoCoverage. That way a file that fails when
+it is imported on its own, such as an app's entry point, does not break the dry run.
+
+To find the files, the runner reads the import statements of your test files and preloads
+(`[test].preload` in your bunfig, and `--preload` in `bun.bunArgs`), with a short `bun` process
+that runs none of your code. Then:
+
+- If the tests import every mutated file, the runner imports all of them first and runs the tests
+  once, as earlier versions did.
+- If some files are left out and nothing in your code could load them, the runner imports the rest
+  and runs the tests once, while it checks that the left-out files really do not load.
+- If your code could load a left-out file in a way that the import statements do not show, the
+  runner first makes a [plain run](#terms) of the tests with nothing imported, notes which mutated
+  files load, and then makes the dry run proper with those files imported first
+  ([details](#if-the-dry-run-runs-your-tests-twice)).
+
+When some files are left out, an info line after the dry run says which ones, for example:
+
+> `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests: <M> that the test files or preloads import statically. It does not import the other <K> itself: <files>. If the tests do load one of those in a way the runner cannot see (through a package, a worker or a child process), add it to bun.alwaysImport.`
+
+The two options that change what is imported are `bun.alwaysImport` and `bun.importDiscovery`
+([options table](#configuration)). With Stryker's `incremental` set, every message below that
+names `bun.alwaysImport` ends with:
+`Results saved before the change are reused: run once with --force over the whole mutate scope, not only the files named here.`
+How the runner decides, in full:
+[Which mutated files are imported first](docs/internals.md#which-mutated-files-are-imported-first).
+
+The rest of this section walks through the cases where you might need to act.
+
+### If the dry run runs your tests twice
+
+**The situation.** Your tests, or the code that they load, can reach a mutated file in a way that
+the runner cannot read from the import statements, for example:
+
+- an `import()` or `require()` whose path is computed rather than written as a string;
+- `createRequire`, `eval`, `new Function`, or a loader such as `Bun.plugin`;
+- an `import()` or `require()` of a mutated file in your source code rather than in a test file or
+  preload (lazy routes, say).
+
+Some settings stop the runner from reading the imports at all: in your bunfig, a `[loader]`
+section, any of `jsx`, `jsxImportSource`, `jsxFactory` and `jsxFragment`, a `define` whose value is
+not a literal, or `[test].pathIgnorePatterns`; in `bun.bunArgs`, flags such as `--loader`,
+`--define`, `--conditions` or `--tsconfig-override`. `bun.importDiscovery: 'run'` has the same
+effect on purpose.
+
+In each case, unless the tests' imports and `bun.alwaysImport` already cover every mutated file,
+the runner makes a plain run of your tests first, with nothing imported, to see which mutated files
+they load, and then the dry run proper, with those files imported first.
+
+**The message.** When some files are left out, the info line says "before the tests of the second
+run":
+
+> `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests of the second run: the <M> that a first run of the tests was seen to load. It does not import the other <K> itself: <files>. If the tests do load one of those in a way the runner cannot see (through a package, a worker or a child process), add it to bun.alwaysImport.`
+
+If what is left of Stryker's time budget for the dry run looks too short for the next run, a
+warning says so:
+
+> `The dry run has used <x> s and <y> s remain of dryRunTimeoutMinutes (<n>); it now runs the tests again. If the initial test run times out, raise dryRunTimeoutMinutes to at least <m>.`
+
+**What it means.** One more run of your suite, in the dry run only, so the dry run takes about
+twice as long. Each run is limited by `bun.timeout`. Mutant runs are unchanged, and the extra run
+does not make their timeouts longer.
+
+**What to do.**
+
+1. To see why, run `bunx stryker run --logLevel debug` and look for the line that starts
+   `Import scan: dynamic` (its `reasons:` name the file and what the runner could not read),
+   `The import scan was not started:` (it names the setting) or, at info,
+   `The import scan gave no usable answer:`.
+2. If you can, change what the reason names: write the path as a string, or choose the test files
+   with `[test].root` or `bun.testFiles` instead of `[test].pathIgnorePatterns`.
+3. Otherwise, the runner makes one run only when every mutated file is either imported by the tests
+   or listed in `bun.alwaysImport`. Listing only the file that the computed `import()` loads is not
+   enough while other files are still left out. If the files that the info line lists can be
+   imported safely before the tests, list them all:
+
+   ```javascript
+   bun: {
+     alwaysImport: ['src/routes/**', 'src/jobs/**'],
+   },
+   ```
+
+   Do not list a file that fails when it is imported outside its real environment, such as an
+   app's entry point. If no test is meant to cover such a file, you can leave it out of `mutate`
+   instead (with a `'!src/main.ts'` entry, say). When the runner cannot read the imports at all
+   (the bunfig and `bun.bunArgs` settings above), only a `bun.alwaysImport` that keeps every mutated
+   file, such as `'all'`, gives one run.
+4. Or accept the extra run. If the dry run then times out, raise Stryker's `dryRunTimeoutMinutes`.
+   Both runs must run the same code, so if you use `--randomize`, also give a `--seed`.
+
+### If a mutated file fails when it is imported before the tests
+
+**The situation.** This is the problem that the change fixed for files that no test loads
+([#3](https://github.com/hughescr/stryker-bun-runner/issues/3)). It can still happen for a file
+that a test does load, or that you list in `bun.alwaysImport`, when the file needs something that a
+test sets up first: a DOM, a global, an environment variable.
+
+**The message.** A warning for each import that threw:
+
+> `Importing <file> before the tests failed: <error>. The dry run continued, as earlier versions did without saying so. A test that loads this file afterwards gets the same error.`
+
+The tests that load the file then usually fail, and Stryker lists them. When the dry run made a
+plain run first, and that passed, an error names the files that it imported:
+
+> `The second run of the dry run failed although the first, a plain run of the same tests, passed. The second run imports the <n> mutated files the plain run loaded before the tests, so that their module-level code is not credited to whichever test loads them first; one of those imports probably broke the tests: <files>. Imports that threw: <file>: <error>. Make that file importable before the tests, or remove it from mutate.`
+
+(The `Imports that threw:` sentence appears only when an import threw. If some of the files were
+imported only because `bun.alwaysImport` lists them, the message counts those separately.)
+
+If the file fails a little later instead (an error from a timer, or a promise that rejects), the
+dry run fails its [completeness check](#the-dry-run-fails), and the message may name your file from
+a stack frame in one of bun's `Unhandled error between tests` blocks. A named file alone does not
+prove that it caused the error.
+
+**What it means.** Importing that file before any test ran broke it, or broke the tests that use
+it.
+
+**What to do.**
+
+1. If no test loads the file and it is in `bun.alwaysImport`, take it out of `bun.alwaysImport`.
+2. If the file needs a setup that your tests do, move that setup into a preload. Code at the top
+   level of a `[test].preload` file runs before the runner imports anything:
+
+   ```toml
+   # bunfig.toml
+   [test]
+   preload = ["./tests/setup-dom.ts"]
+   ```
+
+3. Otherwise, make the file importable on its own (move its side effects into a function that the
+   app calls), or leave it out of `mutate`.
+
+A related case fixes itself. When a test file names a file in an `import()` or `require()` that
+never runs (a dead branch, a skipped test), the runner imports that file first too. If the dry run
+then fails, the runner makes a plain run, and if that passes, it leaves out the files that the plain
+run did not load and tries again. It warns:
+
+> `The first run of the dry run failed while the runner imported first, among others, <n> files that test files or preloads reach only through a literal import() or require(). A plain run of the tests then passed without loading <k> of them, the likely cause: <files>. The runner no longer imports them. This took three runs; remove the import() or require() that never runs, or set bun.importDiscovery to 'run'.`
+
+### If the first, plain run of the tests fails
+
+**The situation.** The dry run made a [plain run](#terms) of your tests first, and it failed. A
+test that passed only because earlier versions imported every mutated file before the tests fails
+here, because nothing is imported first.
+
+**The message.** An error, followed by bun's own output:
+
+> `stryker-bun-runner: the first run of the dry run (a plain run of the tests, with no mutated file imported first) did not complete cleanly: <reasons>. The second run was not made.`
+
+(After a discarded run it says `the second run` and `The third run was not made.`)
+
+**What it means.** The plain run failed a test, raised an error outside any test, exited without
+bun's summary (a test called `process.exit`), was killed (by `bun.timeout` or `bun.maxChildRss`),
+or left no record that it finished. The reasons say which.
+
+**What to do.**
+
+1. Run `bun test --max-concurrency=1`, which runs the tests one at a time with nothing imported
+   first, as the plain run does, and fix what fails.
+2. If a test depends on a mutated file that it never imports (it relies on that file's side
+   effects), import the file in the test or in a preload. The runner then sees it in the import
+   statements.
+3. Or avoid the plain run with `bun.alwaysImport: 'all'`
+   ([the earlier behaviour](#if-you-want-the-earlier-behaviour)).
+
+### If a test loads a mutated file late
+
+**The situation.** A test loads a mutated file inside a test or a hook rather than through the
+imports at the top of a test file. That is fine when the runner can read the load: a literal
+`import('../src/x')` in a test file, or one that leads to a plain run first
+([above](#if-the-dry-run-runs-your-tests-twice)). It needs help when the load goes through code
+that the runner does not read, such as a package (a mocking helper given a path, a framework that
+loads files from a directory).
+
+**The message.** If the runner ran the tests once and saw the file load, it warns, throws that run
+away and starts again:
+
+> `<file> was loaded during the dry run, but the scan of the test files' imports found no route to it. The run is discarded, and the dry run starts again with a plain run of the tests that observes what they load; if that run is accepted, the runner attempts a third run to publish the results. To avoid that, add the file to bun.alwaysImport or set bun.importDiscovery to 'run'.`
+
+If the plain run did not load the file but the dry run proper did, after the runner's imports, the
+dry run stops:
+
+> `stryker-bun-runner: <file> was loaded during the second run of the dry run (<where>) but not during the first, so the runner had not imported it before the tests. Add it to bun.alwaysImport. No mutant was scored.`
+
+`<where>` is `inside test "<test>"`, `after the imports, outside a test`, or `after the imports`.
+After a discarded run, the message says `third` and `second` instead of `second` and `first`.
+
+**What it means.** The first message costs time but nothing else: the runner recovers, with three
+runs of your tests instead of one. The second means that the two runs did not run the same code:
+importing the other files first changed what the tests do, or the tests run in a random order
+without a seed. Its coverage would be credited to whichever test happened to load the file, so the
+runner stops rather than report that.
+
+**What to do.**
+
+1. Add the file to `bun.alwaysImport`, so that it is imported before the tests:
+
+   ```javascript
+   bun: {
+     alwaysImport: ['src/plugins/payments.ts'],
+   },
+   ```
+
+   For the first message you can instead set `bun.importDiscovery: 'run'`, which gives two runs
+   instead of three.
+2. If you use `--randomize`, also give a `--seed`.
+3. With `incremental`, run once with `bunx stryker run --force`.
+
+### If a mutant run stops the campaign
+
+**The situation.** In a mutant run, a test loaded a mutated file that the dry run neither imported
+nor saw load. A package may have loaded it, while in the dry run it did not, because importing the
+other files first changed what the tests did. Or a test replaced the file with `mock.module()`,
+which looks the same in bun's module cache ([see below](#if-a-test-replaces-a-mutated-file-with-mockmodule)).
+Either way, the mutants in that file may have been planned without all of their covering tests, so
+the runner stops the whole Stryker run rather than report results that may be wrong.
+
+**The message.** An error, and then Stryker stops with
+`Unexpected error occurred while running Stryker` and exit code 1:
+
+> `stryker-bun-runner: <file> was present in bun's module cache in this mutant run (mutant <id>, tests: <tests>) when the mutant first executed, and the dry run neither imported it before the tests nor saw it load. The coverage plan for this run may be incomplete, so the run is stopped: Stryker writes no final report and no incremental file for it (results already reported for earlier mutants, and files from earlier runs, are left as they are). Add <file> to bun.alwaysImport, or set bun.importDiscovery to 'run', and run again; a mock.module() of that file that only some tests make has the same effect and the same remedy.`
+
+With `incremental` set, `and run again` is followed by
+`with --force over the whole mutate scope, not only the files named here`.
+
+**What it means.** The Stryker run has stopped, with no final report and no incremental file.
+Results that reporters already received for earlier mutants, and files from earlier runs, are as
+they were.
+
+**What to do.**
+
+1. Add the file to `bun.alwaysImport`, so that the dry run imports it before the tests:
+
+   ```javascript
+   bun: {
+     alwaysImport: ['src/plugins/payments.ts'],
+   },
+   ```
+
+   Or set `bun.importDiscovery: 'run'`, so that the dry run always makes a plain run first and sees
+   what the tests load, at the cost of a second run of your suite.
+2. With `incremental`, run once with `bunx stryker run --force`: Stryker would otherwise reuse saved
+   results for mutants that only run while the file loads.
+3. If a test replaces the file with `mock.module()`, read the next case too.
+
+If an error `Could not write the abort marker in <dir> (<error>)` follows the message, the runner
+could not save the note that stops the rest of the Stryker run, so the run may go on: treat its
+results as incomplete.
+
+### If a test replaces a mutated file with `mock.module()`
+
+**The situation and what it means.** There are two cases.
+
+- **The dry run imports the file before the tests**, because the tests load it (the test file
+  itself, another test, or the code under test imports it). A `mock.module()` of it at the top of a
+  test file or in `beforeAll` then has no effect on code that has already imported it: the test
+  sees the real module, and can fail in the dry run. No message says so.
+- **The dry run does not import the file, and some tests mock it.** Bun's module cache shows a
+  mocked file as if it were loaded, so a mutant run of one of those tests can stop the Stryker run
+  with the message in [the previous case](#if-a-mutant-run-stops-the-campaign).
+
+**What to do.**
+
+1. Instead of replacing a mutated file with `mock.module()`, pass the dependency in (dependency
+   injection), wrap it in a small module of the test's own, or use `spyOn()` on its methods.
+   `mock.module()` of modules outside `mutate` (`node:fs`, packages, files that you do not mutate)
+   is not affected.
+2. If a mutant run stopped, follow [the previous case](#if-a-mutant-run-stops-the-campaign). Once
+   the file is imported before the tests, the first case above applies to it.
+
+### If a test runs a mutated file in a worker or a child process
+
+**The situation.** A test runs a mutated file only inside a `Worker` or a child process. The runner
+sees only what loads in the test process, so it does not import that file before the tests.
+
+**The message.** None. The file's mutants that no test reaches in the test process are NoCoverage.
+
+**What to do.** Add the file to `bun.alwaysImport`, which imports it before the tests as earlier
+versions did:
+
+```javascript
+bun: {
+  alwaysImport: ['src/workers/resize.ts'],
+},
+```
+
+### If one of your preloads loads a mutated file at the very end
+
+**The situation.** One of your own preloads has an `afterAll` hook that loads a mutated file for
+the first time, and bun runs that hook after the runner's own last `afterAll`. Nothing of the
+runner runs after its own hook, so it never sees the load. Mutant runs do not see it either: they
+check for missed files only at the moment that a mutant first runs, which is normally earlier.
+
+**The message.** None. The file is not imported before the tests, and its mutants are NoCoverage.
+
+**What to do.** Add the file to `bun.alwaysImport`:
+
+```javascript
+bun: {
+  alwaysImport: ['src/report-writer.ts'],
+},
+```
+
+### If you want the earlier behaviour
+
+**The situation.** You want every file that `mutate` matches imported before the tests, as earlier
+versions did, whether or not a test loads it.
+
+**What to do.**
+
+1. Set `bun.alwaysImport` to `'all'`:
+
+   ```javascript
+   export default {
+     appendPlugins: ['@hughescr/stryker-bun-runner'],
+     testRunner: 'bun',
+     bun: { alwaysImport: 'all' },
+   };
+   ```
+
+2. With `incremental`, run once with `bunx stryker run --force`.
+
+The runner then reads no import statements and runs your tests once. A file that fails when it is
+imported outside its real environment, such as an app's entry point, can break the dry run again.
+
 ## How it works
 
 1. **Startup.** Each Stryker worker checks Bun's version, validates `bun.bunArgs`, writes its
    coverage preload and sanitized bunfig to a private temporary directory, and finds the test files.
 2. **Dry run.** One `bun test` run of the whole suite, one test at a time (`--max-concurrency=1`,
    with `test.concurrent` tests run in turn too), so every mutant reached can be credited to the
-   test that reached it. The runner follows each test through Bun's inspector while the preload
+   test that reached it. Before the tests, the preload imports the mutated files the tests load
+   ([which ones](#which-mutated-files-the-dry-run-imports); establishing that can take a plain run of
+   the tests first). The runner follows each test through Bun's inspector while the preload
    records which mutants each test reached, and how often. Bun's summary, the inspector's events and
    the coverage records must agree exactly, or the dry run fails
    ([the completeness gate](docs/internals.md#the-completeness-gate)).
@@ -598,14 +984,21 @@ Every log message: [Log output](docs/internals.md#log-output).
 | Message | Cause | Fix |
 |---|---|---|
 | Stryker lists failing tests | Your suite fails under Stryker, which runs one test at a time. A test that exceeds Bun's `[test].timeout` counts as failed. Each failure message includes the stack from Bun's inspector when Bun reports one. | Run `bun test --max-concurrency=1`. If it fails there too, you have an order-dependent or concurrency-dependent test; fix it. |
-| `Timeout waiting for inspector URL after <N>ms (raise bun.inspectorTimeout if bun is slow to start)` | Bun did not start in time, or exited first; the message ends with bun's last stderr. | Read that stderr (a preload that fails to resolve, say); raise `bun.inspectorTimeout` on a slow machine. |
-| `Failed to connect to Bun inspector: <error>` | Connecting to the inspector did not succeed within `bun.inspectorTimeout`, or bun exited while the runner was connecting; the message ends with bun's last stderr. | If that stderr says why bun exited, fix that; otherwise raise `bun.inspectorTimeout` on a slow or loaded machine, and re-run. |
+| `The second run of the dry run failed although the first, a plain run of the same tests, passed.` (an error line; Stryker then lists the failing tests) | The plain run passed, and importing one of the files before the tests broke them. The message lists the files and the imports that threw. | See [If a mutated file fails when it is imported before the tests](#if-a-mutated-file-fails-when-it-is-imported-before-the-tests). |
+| `Timeout waiting for inspector URL after <N>ms (raise bun.inspectorTimeout if bun is slow to start)` | Bun did not start in time, or exited first; the message ends with bun's last stderr, with the inspector's addresses and the runner's sync token redacted. | Read that stderr (a preload that fails to resolve, say); raise `bun.inspectorTimeout` on a slow machine. |
+| `Failed to connect to Bun inspector: <error>` | Connecting to the inspector did not succeed within `bun.inspectorTimeout`, or bun exited while the runner was connecting; the message ends with bun's last stderr, with the inspector's addresses and the runner's sync token redacted. | If that stderr says why bun exited, fix that; otherwise raise `bun.inspectorTimeout` on a slow or loaded machine, and re-run. |
 | `Failed to start sync server: <error>` | The runner could not open its local socket on `127.0.0.1`. | Re-run; check that loopback networking is available. |
 | `the dry run's sync connection to the runner` ... `before the runner signalled that it is ready to observe the tests` | The test process lost its connection to the runner before the tests started. | Usually follows another error above it; fix that one. |
 | `Dry run timed out: bun.timeout is <N>ms` (and Stryker reports a timeout) | The dry run outgrew `bun.timeout` plus the 30 s drain handshake allowance. | Raise `bun.timeout` above your full suite's run time. |
 | `Bun test process failed with exit code <N>` or `Bun test process terminated by signal <SIGNAL>` | Bun exited abnormally with no failing test (a missing module, a crash). The message includes stderr. | Fix what the stderr shows. |
-| `stryker-bun-runner: dry run data-completeness check failed — <problems>` | Usually something in your suite: a test or hook that calls `process.exit`, an error raised outside any test (the message then shows bun's `Unhandled error between tests` blocks), or a test file that fails to load (an unresolvable import, say); the problems listed name it. Otherwise test events were lost on a heavily loaded machine. | The message is bounded; its last line says which option to set (`bun.dryRunOutputFile`) to save everything bun printed on the next run, or, if you set it, names the file it was saved to: open that first. Fix the cause in your suite; otherwise re-run, and report it if it recurs. If the message names a module of yours from a stack frame in one of bun's error blocks, that module is in the list the runner's coverage preload imports before any test runs: the TypeScript and JavaScript files your `mutate` globs match, except test files and `.d.ts` files. If it is an entry point with top-level side effects that no test imports, exclude it from `mutate` with a `!` glob. A named module alone does not prove it caused the error: the message names a module only because a stack frame points at it. `Cannot call test() after the test run has completed` (or the same for a hook) means bun had already ended that test file's run when the call was made, so tests registered from that point were not run. See [the completeness gate](docs/internals.md#the-completeness-gate). |
+| `stryker-bun-runner: dry run data-completeness check failed — <problems>` | Usually something in your suite: a test or hook that calls `process.exit`, an error raised outside any test (the message then shows bun's `Unhandled error between tests` blocks), or a test file that fails to load (an unresolvable import, say); the problems listed name it. Otherwise test events were lost on a heavily loaded machine. | The message is bounded; its last line says which option to set (`bun.dryRunOutputFile`) to save everything bun printed on the next run, or, if you set it, names the file it was saved to: open that first. Fix the cause in your suite; otherwise re-run, and report it if it recurs. If the message names a module of yours from a stack frame in one of bun's error blocks, the runner imported that module before any test ran: see [If a mutated file fails when it is imported before the tests](#if-a-mutated-file-fails-when-it-is-imported-before-the-tests). A named module alone does not prove that it caused the error: the message names it only because a stack frame points at it. `Cannot call test() after the test run has completed` (or the same for a hook) means bun had already ended that test file's run when the call was made, so tests registered from that point were not run. See [the completeness gate](docs/internals.md#the-completeness-gate). |
 | `stryker-bun-runner: the dry run produced no mutant coverage data` | The coverage preload never ran, could not write, or the process exited before its final `afterAll` (a test calls `process.exit`). An error with `coverageAnalysis: 'perTest'`, a warning with `'all'`. | Fix the cause the message names, or set `coverageAnalysis` to `'all'` or `'off'` to run without per-test coverage. |
+| `stryker-bun-runner: the first run of the dry run (a plain run of the tests, with no mutated file imported first) did not complete cleanly: <reasons>. The second run was not made.` (or the second and third run, after a discarded one), followed by bun's own output | The [plain run](#terms) of your tests failed. A test that passed only because earlier versions imported a file before the tests fails here. | See [If the first, plain run of the tests fails](#if-the-first-plain-run-of-the-tests-fails). |
+| `stryker-bun-runner: <file> was loaded during the second run of the dry run (<where>) but not during the first, so the runner had not imported it before the tests. Add it to bun.alwaysImport. No mutant was scored.` | The plain run did not load the file, but the dry run proper loaded it after the runner's imports, so the two runs did not run the same code. | See [If a test loads a mutated file late](#if-a-test-loads-a-mutated-file-late). |
+| `stryker-bun-runner: <n> mutants in <files> (ids <ids>) were reached when the tests ran on their own, and not reached when the <m> files the tests load were imported first, in the second run.` (the message goes on to list the files left out) | The plain run reached mutants that the dry run proper, with the tests' files imported first, did not. Either module-level code depends on a file that was left out of the imports, or the tests do not run the same code every time. | Add the left-out file that the message names to `bun.alwaysImport`, or set `bun.alwaysImport: 'all'`. If you use `--randomize`, also give a `--seed`. |
+| `stryker-bun-runner: cannot tell which mutated files the tests load: <problem>.` | The runner could not trust its own record of which mutated files loaded in this run: for example, code replaced `globalThis.__stryker__`, or the record that the test process writes was missing or unreadable. | Set `bun.alwaysImport: 'all'`, which does not need that record. Report it if it recurs. |
+| `stryker-bun-runner: cannot write the dry-run plan <file> (<error>)`, or the child prints `[Stryker] Cannot read the dry-run plan <file> (<problem>); stopping instead of running the tests with nothing imported first.` | The file that tells the test process which mutated files to import could not be written or read in the run's temporary directory. | Check the temporary directory (space, permissions; see [Temporary files](docs/internals.md#temporary-files)) and re-run. |
+| `stryker-bun-runner: cannot write <file> (<error>). The mutant runs need it to watch the <n> files matched by mutate that the dry run neither imported before the tests nor saw load, so the dry run stops here.` | The dry run left some mutated files out of its imports, and could not write the file that mutant runs read to check whether a test loads one of them. | Make the temporary directory writable (free space, permissions), or set `bun.alwaysImport: 'all'`. |
 | `refusing to spawn` ... `at nesting depth` | Your tests themselves run this runner (they run `stryker run` on a fixture, or create a `BunTestRunner`), so `bun test` processes nest. | Give the inner runner `maxSpawnDepth: 2`: in the Stryker config your test runs (`bun: { maxSpawnDepth: 2 }`), or in the options your test passes. Setting it in your own `stryker.conf.mjs` has no effect. |
 
 ### Warnings during the dry run
@@ -613,7 +1006,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 | Message | Cause | Fix |
 |---|---|---|
 | `The dry run took <N>ms, more than 80% of bun.timeout` | The next, slightly slower dry run may be killed. | Raise `bun.timeout`. |
-| `Test discovery found <N> test file(s) under a "dist" or "build" directory` | Compiled copies of your tests run too. | Set `[test].root` or `[test].pathIgnorePatterns`, or use `bun.testFiles`. |
+| `Test discovery found <N> test file(s) under a "dist" or "build" directory` | Compiled copies of your tests run too. | Set `[test].root`, or use `bun.testFiles`. `[test].pathIgnorePatterns` works too, but then the runner cannot read the tests' imports, so the dry run [runs your tests twice](#if-the-dry-run-runs-your-tests-twice). |
 | `discoverTestFiles: no test files found in <dir>; falling back to Bun discovery` | Auto-discovery found nothing under the project (or `[test].root`). | Check `[test].root` and your test file names, or set `bun.testFiles`. |
 | `bun.testFiles contains absolute path(s) and the current working directory appears to be a Stryker sandbox` | Absolute paths point at your original, unmutated files. | Use paths relative to the project. |
 | `Both Stryker's testFiles option and bun.testFiles are set and select different test files` | Two selections disagree; Stryker's wins. | Remove one, or make them agree. |
@@ -623,6 +1016,17 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `Bun exited with code <N> and its console output reported <N> failed test(s), but no failing test could be identified` | Usually an unhandled error between tests (a rejected promise nobody awaited). | Look for unawaited async work, especially in the file that ran last. |
 | `mutant coverage was recorded between tests, after '<test>' completed` | Async work from that test kept running after it ended, or a `beforeAll` ran between tests. | `await` the work in the test. Harmless if it is a `beforeAll`. |
 | `Failed to write dryRun registry file` | Other workers cannot read the dry run's test names. | Check the temporary directory; mutants still run, with less precise test selection. |
+| `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests` ... `It does not import the other <K> itself: <files>.` (info) | Which mutated files the dry run imported before the tests, and why. Shown only when some files were left out. | Nothing, unless a test loads one of the files that it does not import in a way that the runner cannot see (through a package, a worker or a child process): add that file to `bun.alwaysImport`. See [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports). |
+| `<file> was loaded during the dry run, but the scan of the test files' imports found no route to it. The run is discarded, and the dry run starts again` ... | The file loaded during the dry run although the test files' import statements do not lead to it (a package loaded it, say). The runner starts again with a plain run first: three runs in all. A variant names a test file that ran but that the runner did not read. | See [If a test loads a mutated file late](#if-a-test-loads-a-mutated-file-late). |
+| `The first run of the dry run failed while the runner imported first, among others, <n> files that test files or preloads reach only through a literal import() or require().` ... | A test file names a file in an `import()` or `require()` that never runs (a dead branch, a skipped test), and importing that file first may have broken the run. The runner recovered, in three runs. | Remove the `import()` or `require()` that never runs, or set `bun.importDiscovery: 'run'`. See [the related case](#if-a-mutated-file-fails-when-it-is-imported-before-the-tests). |
+| `The second run of the dry run (a plain run of the tests, with no mutated file imported first, made because the first run failed) did not complete cleanly either: <reasons>. The first run's result is returned.` | As above, but the plain run failed too, so Stryker sees the first run's failing tests. | Fix the failing tests that Stryker lists. |
+| `<file> was not loaded in the plain run of the tests, but in the run that publishes it was loaded before the tests, while the runner imported its list first (a file imported first, including one only bun.alwaysImport keeps, or a preload can cause this). It ran before the tests, as in earlier versions.` | A file that the plain run did not load was loaded before the tests in the dry run proper, by one of the files imported first or by a preload. | Nothing: it ran before the tests, as before. |
+| `Importing <file> before the tests failed: <error>. The dry run continued, as earlier versions did without saying so.` | One of the imports before the tests threw. A test that loads the file afterwards gets the same error. | See [If a mutated file fails when it is imported before the tests](#if-a-mutated-file-fails-when-it-is-imported-before-the-tests). |
+| `<N> more imports before the tests failed (listed at debug)` | More than ten of the imports before the tests threw. | As above; `--logLevel debug` lists them all. |
+| `bun test child exceeded maxChildRss (<N> bytes observed) during the dry run's plain run of the tests — killing it` | The plain run of the tests went over `bun.maxChildRss`; the dry run then fails. | Raise `bun.maxChildRss` above what one run of your suite needs. |
+| `The dry run has used <x> s and <y> s remain of dryRunTimeoutMinutes (<n>); it now runs the tests again.` | The dry run needs another run of the tests, which may not fit in Stryker's time budget for the dry run. | If the dry run then times out, raise `dryRunTimeoutMinutes` to the value that the message suggests. See [If the dry run runs your tests twice](#if-the-dry-run-runs-your-tests-twice). |
+| `bun.alwaysImport pattern "<pattern>" matches none of the <N> files matched by mutate` | A glob in `bun.alwaysImport` keeps no file. It is matched against the project-relative paths of the files that `mutate` matches, and cannot add other files. | Fix the glob, or remove it. |
+| `The import scan gave no usable answer: <reason>.` (info) | The short `bun` process that reads the tests' imports failed or timed out, so the runner makes a plain run of the tests first. | Nothing; report it if it recurs. |
 
 Inspector diagnostics such as `Inspector data looks abnormal` need no action unless the dry run
 also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics).
@@ -637,20 +1041,43 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
 | `Mutant <id>: bun exited 0 before running every selected test` ... `scoring as Error rather than Survived` | The mutant made a test, hook or module call `process.exit(0)`, so bun stopped without its summary. | Usually nothing: the mutant changed behaviour. If many mutants do this, look for a `process.exit` in the code under test. |
 | `Mutant <id>: inconclusive timeout, scoring as Error rather than Timeout` | A full-suite fallback did not finish within the time Stryker sized for the covering tests. | Raise Stryker's `timeoutMS` or `timeoutFactor`. |
 | `Mutant <id>: --test-name-pattern matched 0 tests` | The mutant changed a test's name (often an interpolated `it.each` title); the runner retries with the full suite. | Usually nothing; spot-check that the mutant changes a title. |
-| `no exact-name registry available` or `missing from exact-name registry` | A worker could not match test ids to bun's exact names; tests whose titles contain ` > ` may have been skipped in that run. | Check for an earlier registry warning; re-run. |
+| `no exact-name registry available` or `missing from exact-name registry` | A worker could not match test ids to bun's exact names; tests whose titles contain ` > ` may have been skipped in that run. | Check for an earlier `Failed to write dryRun registry file` warning; re-run. |
 | `could not be resolved to dry-run test ids` or `no killing test identifiable — emitting empty killedBy` | A killed mutant whose killing test is unknown; it re-runs on every incremental run. | Usually a test whose output imitates bun's; harmless otherwise. |
 | `bun test child exceeded maxChildRss` | A run went over `bun.maxChildRss`; scored Timeout. | Expected for runaway mutants; raise the limit if many hit it. |
+| `stryker-bun-runner: <file> was present in bun's module cache in this mutant run (mutant <id>, tests: <tests>) when the mutant first executed, and the dry run neither imported it before the tests nor saw it load.` ..., then Stryker stops with `Unexpected error occurred while running Stryker` and exit code 1 | A test loaded a mutated file that the dry run left out (a package loaded it, say), or replaced it with `mock.module()`. The runner stops the whole Stryker run, which saves no final report and no incremental file. | See [If a mutant run stops the campaign](#if-a-mutant-run-stops-the-campaign). |
+| `A mutant run could not use its watch list (<problem>), so it could not check for files the dry run missed; its result stands.` | The runner could not read the list of mutated files that the dry run left out, so this mutant run could not check whether a test loaded one of them. | Check the temporary directory; re-run if it recurs. |
+| `Could not write the abort marker in <dir> (<error>)` | A mutant run found a file that the dry run missed (the message above it), but the runner could not save the note that stops the rest of the Stryker run, so the run may go on. | Treat the run's results as incomplete; fix the temporary directory and act on the message above it. |
 | Many mutants Timeout | Stryker's timeout is tight for your suite, or many mutants loop forever. Infinite loops stopped by the hit limit carry the reason `Hit limit reached (count/limit)`: open the mutant in the HTML report, or read `statusReason` in Stryker's JSON report. | For the others, raise `timeoutMS` or `timeoutFactor`. |
 | Every mutant runs the whole suite | No per-test coverage: `coverageAnalysis` is not `'perTest'`, or coverage was missing. | Use `'perTest'` and check the dry-run warnings. |
-| The score changed after upgrading this plugin | Scoring has changed over time (for example, a crash without a matching failing test is now Error, and a test file that a mutant stops from loading is Killed). | Expected. See [Upgrading from 1.5](#upgrading-from-15), [Upgrading from 1.4](#upgrading-from-14), [How results are scored](#how-results-are-scored), and the [commit history](https://github.com/hughescr/stryker-bun-runner/commits/main) for what changed. |
+| The score changed after upgrading this plugin | Scoring has changed over time (for example, a crash without a matching failing test is now Error, and a test file that a mutant stops from loading is Killed). | Expected. See [Upgrading: the dry run imports only what your tests load](#upgrading-the-dry-run-imports-only-what-your-tests-load), [Upgrading from 1.5](#upgrading-from-15), [Upgrading from 1.4](#upgrading-from-14), [How results are scored](#how-results-are-scored), and the [commit history](https://github.com/hughescr/stryker-bun-runner/commits/main) for what changed. |
 
 ## Limitations
 
 - **One test at a time.** Tests run sequentially, `test.concurrent` included, so per-test coverage
   is exact. Mutation runs are slower than a parallel `bun test`.
-- **`mock.module()` of a mutated file** has no effect when the module was already imported, because
-  the dry run imports every mutated file before the tests run. Use dependency injection or spy on
-  methods instead. [Details](docs/internals.md#test-names-and-coverage-attribution).
+- **`mock.module()` of a mutated file** that the tests load has no effect in the dry run, because
+  the dry run imports that file before the tests run. Use dependency injection or spy on methods
+  instead ([details](#if-a-test-replaces-a-mutated-file-with-mockmodule)).
+- **Files that load where the runner cannot see them** are not imported before the tests, and a
+  mutant there that no test reaches is NoCoverage. In each case, list the file in
+  `bun.alwaysImport`:
+  - a file that runs only in a worker or a child process;
+  - a file that only a package loads, and only when the other files are not imported first
+    (importing them first can change what the tests do). `bun.importDiscovery: 'run'` also helps
+    here. If a mutant run later sees such a file loaded, it stops the Stryker run and names the file
+    ([what to do](#if-a-mutant-run-stops-the-campaign)); otherwise nothing says so;
+  - a file that `mutate` matches but in which Stryker made no mutants, when it is unloaded again,
+    or still loading, at the end of the dry run;
+  - a file that one of your preloads first loads in an `afterAll` hook that bun runs after the
+    runner's own last one ([details](#if-one-of-your-preloads-loads-a-mutated-file-at-the-very-end)).
+    Nothing warns about this one.
+- **Mutants credited to a different test.** Where a file's module-level code depends on a file that
+  no test loads, its mutants can be credited to a different test than when every file was imported
+  first. Listing the file that the code depends on in `bun.alwaysImport` restores the earlier
+  result.
+- **Some mutant runs cannot check for missed files.** When one of your preloads has already run a
+  mutant's code before the tests start, that mutant's run does not check for files that the dry run
+  missed, because it cannot tell a load that the mutant caused from one that the tests made.
 - **Cross-file order dependence.** Mutant runs order files by cost, not as in the dry run, so a
   global change one test file leaves behind (an unrestored `mock.module()`) can change results.
 - **No randomized order in mutant runs**, and `retry`/`rerunEach` are not supported.
@@ -667,8 +1094,9 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
 - [Mutant runs](docs/internals.md#mutant-runs): test selection, test-file ordering, fallbacks
 - [How results are scored](docs/internals.md#how-results-are-scored) and
   [the hit limit](docs/internals.md#infinite-loops-the-hit-limit)
-- [The dry run in detail](docs/internals.md#the-dry-run-in-detail): the start and drain handshakes,
-  the completeness gate, coverage checks
+- [The dry run in detail](docs/internals.md#the-dry-run-in-detail): which mutated files are imported
+  first, the start and drain handshakes, the completeness gate, coverage checks; and
+  [how mutant runs check for files that the dry run missed](docs/internals.md#the-witness-in-mutant-runs)
 - [Log output](docs/internals.md#log-output): start and end summaries, repeated warnings
 - [Temporary files](docs/internals.md#temporary-files): the private per-run directory, removed when
   the run ends

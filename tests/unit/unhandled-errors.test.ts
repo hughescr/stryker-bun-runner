@@ -22,6 +22,8 @@ import {
 const MARKER = '# Unhandled error between tests';
 const RULE = '-'.repeat(31);
 const ESC = String.fromCodePoint(27);
+/** U+2028: a line terminator that the split on \n and \r\n leaves inside a line, and that `.` does not match. */
+const LINE_SEPARATOR = String.fromCodePoint(8232);
 
 /** A block as bun prints it: marker, rule, body, rule. */
 const framed = (...body: string[]): string[] => [MARKER, RULE, ...body, RULE];
@@ -70,9 +72,10 @@ const SAMPLE = joinLines(HEADER, ROOT_CAUSE_BLOCK, lateCallBlock('test', '/work/
 const EAGER = ['/work/webui/src/i18n/index.ts', '/work/webui/src/main.tsx'];
 
 const EAGER_SENTENCE_TAIL = [
-    'The module(s) named here are in the list of files this run\'s coverage preload imports before any test runs, ',
-    'built from your Stryker \'mutate\' globs. If no test imports one of them (typically an entry point with top-level side effects), ',
-    'exclude it from \'mutate\' (add a \'!<path>\' glob) and re-run.',
+    'The module(s) named here are in the list of files this run\'s coverage preload imports before any test runs: ',
+    'files matched by your Stryker \'mutate\' globs that the tests load or name in import() or require(), and any that bun.alwaysImport keeps. ',
+    'If no test needs one of them imported first (typically an entry point with top-level side effects), take it out of bun.alwaysImport, ',
+    'remove the import() or require() of it that never runs, or exclude it from \'mutate\' (add a \'!<path>\' glob) and re-run.',
 ].join('');
 
 const INTRO = (count: number): string => `bun's stderr holds ${count} "Unhandled error between tests" block(s), errors raised outside any individual test:`;
@@ -223,6 +226,16 @@ describe('parseUnhandledErrorBlocks', () => {
             }
         });
 
+        it('is not fooled by an error line that repeats the late-call error after more text, or that has more text after it', () => {
+            for(const line of [
+                'error: error: Cannot call test() after the test run has completed.',
+                'error: Cannot call test() after the test run has completed. It was called from setup',
+                'error: Cannot call test() after the test run has completed..',
+            ]) {
+                expect(parseUnhandledErrorBlocks(framed(line).join('\n'))[0]?.lateCall).toBeUndefined();
+            }
+        });
+
         it('reads the function name for each function bun can name, with or without a final full stop', () => {
             for(const fn of ['test', 'beforeAll', 'afterEach', 'describe', 'test.each', 'it']) {
                 expect(parseUnhandledErrorBlocks(lateCallBlock(fn, '/a/b.test.ts').join('\n'))[0]?.lateCall).toBe(fn);
@@ -274,6 +287,10 @@ describe('parseUnhandledErrorBlocks', () => {
 
         it('leaves out a frame that is a URL or a scheme-named module, not a file', () => {
             expect(pathsOf('ws://127.0.0.1:43979/bca814ce:1:2', 'https://example.com/a.test.ts:1:2', 'node:internal/process:9:10', 'bun:test:1:2', '/real.ts:1:1')).toEqual(['/real.ts']);
+        });
+
+        it('takes a location only when it ends with the line and column, and when one path runs from its start', () => {
+            expect(pathsOf('/w/a.ts:1:2 and more', '/w/b.ts:1:2', 'fn (/w/c.ts:1:2 more)', `a${LINE_SEPARATOR}/w/d.ts:3:4`, 'a\r/w/e.ts:5:6')).toEqual(['/w/b.ts']);
         });
 
         it('takes a line for a frame only when it starts with "at " (after its indentation)', () => {
@@ -765,6 +782,25 @@ describe('describeUnhandledErrors', () => {
             const message = describeOf(framed(exact, long, 'error: boom'));
 
             expect(message).toContain(`\n    ${exact}\n    ${long.slice(0, MAX_SNIPPET_LINE_CHARS)}... [${long.length - MAX_SNIPPET_LINE_CHARS} more character(s) of this line omitted]\n`);
+        });
+
+        it('cuts an indented numbered source-snippet line, and a caret line of any number of carets, at MAX_SNIPPET_LINE_CHARS', () => {
+            const indented = `   7 | ${'a'.repeat(MAX_SNIPPET_LINE_CHARS + 40)}`;
+            const carets = `${' '.repeat(MAX_SNIPPET_LINE_CHARS + 50)}^^^`;
+
+            const message = describeOf(framed(indented, carets, 'error: boom'));
+
+            expect(message).toContain(`\n    ${indented.slice(0, MAX_SNIPPET_LINE_CHARS)}... [${indented.length - MAX_SNIPPET_LINE_CHARS} more character(s) of this line omitted]\n`);
+            expect(message).toContain(`\n    ${carets.slice(0, MAX_SNIPPET_LINE_CHARS)}... [${carets.length - MAX_SNIPPET_LINE_CHARS} more character(s) of this line omitted]\n`);
+        });
+
+        it('takes a line for source snippet only when the whole line is a line number and a pipe, or carets: other long lines are kept whole', () => {
+            const long = 'x'.repeat(MAX_SNIPPET_LINE_CHARS + 40);
+            const lines = [`error: ${long} 5 | y`, `${long} ^`, `${long} ^^`, `^ ${long}`, `^^ ${long}`];
+
+            const message = describeOf(framed(...lines));
+
+            expect(message).toBe([INTRO(1), '  Unhandled error block 1 of 1:', ...lines.map(line => `    ${line}`)].join('\n'));
         });
 
         it('never cuts an error line or a stack-frame line for length alone, however long', () => {

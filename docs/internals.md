@@ -73,7 +73,9 @@ plain `bun test` would, and hands bun an explicit, sorted list so the order is s
 - `[test].root` from your bunfig is respected: the search starts there (resolved against the
   project directory). Bun ignores `root` for files passed on the command line, which is why the
   runner applies it itself. `[test].pathIgnorePatterns` is applied by bun even to listed files,
-  so it keeps working.
+  so it keeps working; the import scan does not reproduce bun's matching, so with it the dry run
+  observes a plain run of the tests first (see
+  [Which mutated files are imported first](#which-mutated-files-are-imported-first)).
 - A symlinked directory or file is followed unless its real path is inside `node_modules`,
   `.stryker-tmp` or `.git`.
 
@@ -81,8 +83,9 @@ Because `dist` and `build` are searched, a project whose TypeScript build emits 
 (for example `dist/**/*.test.js`) gets those copies run too: slower, and a stale compiled test can
 fail the dry run. The runner keeps parity with `bun test` and warns once when auto-discovery finds
 a test file below a `dist` or `build` directory. To leave them out, set `[test].root` (for
-example `root = "./tests"`), add the directory to `[test].pathIgnorePatterns` (for example
-`pathIgnorePatterns = ["dist/**"]`), or list your tests in `bun.testFiles`.
+example `root = "./tests"`), list your tests in `bun.testFiles`, or add the directory to
+`[test].pathIgnorePatterns` (for example `pathIgnorePatterns = ["dist/**"]`), which costs the dry
+run a plain run of the tests.
 
 If discovery finds nothing, the runner warns and passes no file list, so bun discovers the tests
 itself.
@@ -216,6 +219,87 @@ those files. The runner recognises that shape (no entry is a known test id, and 
 an existing test file), runs exactly those files without a `--test-name-pattern`, and scores a
 run stopped at the deadline as a normal Timeout.
 
+### The witness in mutant runs
+
+When the dry run left some mutated files out of its import list and did not see them load (W, the
+watch list; see [Which mutated files are imported first](#which-mutated-files-are-imported-first)),
+every mutant run checks that the tests do not load one of them on their own. A mutant run imports
+nothing first, so until the active mutant's code first executes it is a plain run of the tests it
+selects.
+
+- **The check.** The publishing dry run writes W as a JSON list beside the registry, with the
+  private-file helpers, under a name of its own campaign generation's that the registry names; the
+  registry is renamed into place last, so a registry is never paired with another campaign's list. A
+  dry run that needs W and cannot write it or the registry is an Error naming the file: its mutant
+  runs would watch nothing. Each mutant run's preload reads and decodes it once, before any test, with
+  the file-system functions it captured at load (a test that spies on `node:fs` sees no read), and
+  removes its variable from the environment. The instrumented code counts each execution of the
+  active mutant through `__stryker__.hitCount`, which the preload already owns as an accessor; the
+  first time it is set, the preload looks each file of W up in `require.cache`, under its string and
+  its real path. Nothing else runs in the setter: no file is read and nothing is parsed there.
+- **The report.** A file found there is reported on one stderr line signed with the run's random
+  per-spawn token (the hit limit's), so a test that happens to print a line of the same shape does
+  not stop a campaign (the token guards against such accidents, not against project code that sets
+  out to stop its own campaign: a project preload that runs first can read it). The runner accepts the line only with that token and only when every file it names is in
+  W, and it takes priority over the run's own verdict (Killed, Survived, Timeout).
+- **Disarmed** for a run in which the active mutant had already executed when the check was armed (a
+  project preload ran mutated code): such a run cannot tell a load the tests made from one the
+  mutant caused.
+- **What it shows.** The tests loaded a file that the dry run neither imported nor saw, before the
+  mutant ran, so the coverage plan for that file may be incomplete. A load the mutant itself causes
+  happens after its first execution and is not reported. The check does not fire when every mutant
+  that runs executes before the load, when no mutant run includes the loading test, or when the file
+  is cached under another spelling or evicted by then. The check sees what is in bun's module cache,
+  not what ran: a file a test replaces with `mock.module` and then imports is in the cache although
+  its own code never ran, and its entry looks the same as a loaded file's (measured on bun 1.4.5:
+  the same fields, `loaded` true, a module namespace as `exports`), so it is reported the same way.
+  The dry run imports such a file before the tests when its tests mock it too; a mock that only some
+  mutant runs make has the same remedy as a missed load.
+- **The stop.** The worker writes an abort marker into the run's private directory (a temporary
+  file renamed over it, so a reader sees all of it or none) and rejects the mutant run with the
+  witness's message. Stryker answers a rejected mutant run by disposing the worker and starting
+  another, whose `init()` rejects while the marker belongs to the current campaign; a rejected
+  `init()` during that recovery ends the campaign with exit code 1, before Stryker writes its final
+  report or the incremental file. That was measured on core 9.0.0, 9.6.1, 10.0.0 and 10.1.1, and
+  `bun scripts/release-gates/abort-through-core.ts` checks it against the installed core
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#checking-that-a-stopped-campaign-saves-nothing)). Reporter
+  events already sent for earlier mutants, and files from earlier runs, are left as they were.
+  Known limit: a marker that cannot be written is logged at error and the mutant run is still
+  rejected, but the worker Stryker starts in its place does not know of the stop, and the campaign
+  goes on with that worker. There is no second channel for the stop.
+- **Which campaign a marker stops.** Each publishing dry run creates a new campaign generation (128
+  random bits) and stores it in the registry with W; the marker names the generation it stops.
+  Stryker core offers a runner no campaign identifier, so the rest depends on where the run
+  directory is:
+  - Without `inPlace` (the default), every campaign runs in a new sandbox, the workers' working
+    directory, and the run directory is keyed by it (see [Temporary files](#temporary-files)): it
+    only ever holds one campaign's registry. An `init()` rejects when the marker's generation is the
+    registry's, whatever has happened to the files since.
+  - With `inPlace`, campaigns of one process share the run directory, and Stryker starts a new
+    campaign's workers before its dry run replaces the generation. So the registry also stores a
+    fingerprint of the files `mutate` matches (each one's device, inode, size and modification
+    time), and an `init()` rejects only when the marker's generation is the registry's and the files
+    still have that fingerprint: core writes the instrumented files anew at the start of every
+    campaign, so a new campaign's differ. Its dry run also removes any marker when it starts. Two
+    in-place campaigns one after the other from one process (or the API) therefore both run, with
+    two known limits. A second campaign that writes none of the files `mutate` matches again (core
+    writes only the files it instruments) is still refused at `init()`, before its dry run. And a
+    file `mutate` matches that something writes again after the witness (a test, a watcher) makes
+    the recovery `init()` of the stopped campaign pass, so that campaign goes on and writes its
+    report. The watch list of an earlier generation is not removed when a later campaign replaces
+    the registry, so a long-lived process that runs many in-place campaigns leaves one such file
+    per campaign in the run directory until the directory itself is removed (see
+    [When the directory is removed](#when-the-directory-is-removed)).
+  - A result with failing tests starts no campaign: its registry is the one earlier versions wrote,
+    with no generation, no watch list and no timeout correction.
+- **Incremental.** Stryker reuses a result that is not Killed for a mutant that only runs while its
+  file loads, even once that file is on the list. So the stop saves nothing, and every message that
+  names `bun.alwaysImport` as a remedy adds, when `incremental` is set, to run once with `--force`
+  over the whole `mutate` scope.
+
+The cost is one small file read per mutant run and one cache lookup per file of W at the mutant's
+first execution (0.03 to 0.09 ms for 17 files, about 1.3 ms for 5,000).
+
 ## How results are scored
 
 | What happened in the mutant run | Result |
@@ -297,10 +381,13 @@ Timeout itself: at Stryker's timeout minus the larger of 750 ms and 5%, with the
 than 25% of the timeout, so a very small `timeoutMS` still leaves the run three quarters of its
 budget. The 750 ms covers the runner's 500 ms SIGTERM-to-SIGKILL grace period. The budget starts
 when `mutantRun` is called, and a zero-match retry gets only what is left of it, because Stryker's
-timer covers both runs.
+timer covers both runs. Before the margin, the runner takes off Stryker's timeout the dry run's
+extra work that Stryker counted as overhead (the import scan, a discarded run, a plain run of the
+tests), once, as recorded in the registry ([the timeout correction](#which-mutated-files-are-imported-first)).
 
-`bun.timeout` (default 10,000 ms) bounds the dry run. The dry-run child is killed at
-`bun.timeout` + 30 s, the extra 30 s being the drain handshake's ceiling. The runner warns when a
+`bun.timeout` (default 10,000 ms) bounds each run of the tests in the dry run. The dry-run child is
+killed at `bun.timeout` + 30 s, the extra 30 s being the drain handshake's ceiling. Before a second or
+third run, the runner warns when less of Stryker's `dryRunTimeoutMinutes` remains than was used. The runner warns when a
 completed dry run used more than 80% of `bun.timeout`. Mutant runs use `bun.timeout` only when
 Stryker supplies no usable timeout. `bun.timeout` is not Bun's per-test `[test].timeout`, which
 is independent: a test that exceeds `[test].timeout` fails (in the dry run, Stryker then stops on
@@ -381,6 +468,194 @@ layering on top of it, so:
 Your `[test].preload` files run first, then the runner's coverage preload.
 
 ## The dry run in detail
+
+### Which mutated files are imported first
+
+The dry run's preload imports a list of mutated files before any test file runs, one after another,
+each awaited, so that their module-level code runs outside any test and its mutants are recorded as
+static, the same on every run. A failed import is recorded, warned about, and the run continues.
+Earlier versions put every file `mutate` matches on that list, including files no test loads, such
+as an entry point that breaks when imported outside a browser
+([#3](https://github.com/hughescr/stryker-bun-runner/issues/3)). The list now holds the files the
+tests load. Terms used below:
+
+- **E**: the files `mutate` matches (TypeScript and JavaScript, without test files and `.d.ts`
+  files), sorted by path.
+- **K**: the files of E that `bun.alwaysImport` keeps (`'all'`: all of E). Its globs are matched with
+  picomatch against the project-relative paths of E, dot paths included; nothing is globbed again.
+- **Roots**: the test files the dry run hands bun (directory entries expanded with the runner's own
+  walker), every `[test].preload` file, and every `--preload` in `bun.bunArgs`.
+- **L**: the list the run that publishes results imports first, E's own strings in E's order.
+
+**The procedure** (with `coverageAnalysis` `'perTest'`, and likewise `'all'` and `'off'`, which
+choose their list the same way):
+
+1. **Shortcut.** E is empty, or K covers E: earlier versions' dry run, L = E, no scan. One run.
+2. **The import scan** reads the roots' imports (below) and answers `full`, `static` or `dynamic`.
+   - `full`: the files the roots import statically, the files a root names in a literal `import()`
+     or `require()`, and K together cover E. L = E, earlier versions' run, no sensors. One run. If it
+     fails and the roots name files, step 4 follows (a named file may be an entry point that only a
+     dead branch imports), and the failed run's result is returned if the plain run is not accepted.
+   - `static`: something is left out and no reason was found that project code could load it. L is
+     the covered files; one run with the load sensors (below) watching the rest. Then, first match
+     wins: the sensors cannot be trusted (an Error, M-refuse); a file of E outside L was seen, or a
+     test file ran that the scan did not read (warn, M-miss: the run is discarded and step 4
+     follows, three runs in all); the run failed (with named files, step 4 follows as for `full`;
+     without, its result is returned as earlier versions returned it); otherwise it publishes.
+   - `dynamic`, or `static` under `bun.importDiscovery: 'run'`: step 4. `'run'` does not override
+     `full`: with nothing left out there is nothing to discover.
+3. No scan is started, and the answer is `dynamic`, when the runner cannot name the roots exactly
+   (bun finds the test files itself; an entry of `bun.testFiles` that is neither a file nor a
+   directory), or the command line, environment or bunfig can change what the tests load or how
+   imports resolve in a way the scan does not model (`--conditions`, `--define`, `--loader`,
+   `--tsconfig-override`, `--path-ignore-patterns`, an unknown flag or a test-name filter in
+   `bun.bunArgs`; a preload or other such flag in `BUN_OPTIONS`; a flag that loads code in
+   `NODE_OPTIONS`; in the bunfig the children run with, a non-empty `[loader]`, a `define` whose
+   value is not a literal (an identifier such as `require` can stand for a loader), any of `jsx`,
+   `jsxImportSource`, `jsxFactory` and `jsxFragment`, a non-empty `[test].pathIgnorePatterns` (bun
+   skips the test files it matches even when the runner names them), or a top-level key the runner
+   does not know). Measured neutral on bun 1.4.5, or documented as such, and so no reason: a
+   top-level `preload` (`bun test` does not run it), `conditions` at the top level or in `[test]` or
+   `[run]` (no effect on `bun test`), `smol`, `logLevel`, `telemetry`, `env`, `[console]`,
+   `[serve]`, `[install]`, `[run]`, and the `[test]` keys `root`, `timeout`, `smol`, `randomize` and
+   `seed`. The sanitized bunfig drops every other `[test]` key, so the children never see it.
+   `--isolate` is neutral too: bun then evaluates each test file and the preload in a fresh global
+   object, and each evaluation merges what it saw into the launch's record. A file seen after the
+   import loop in any evaluation counts as seen after the loop for the launch (its module-level code
+   ran inside a test there), whatever another evaluation saw; an earlier record of the launch that
+   cannot be read or parsed, that carries another nonce, that is not marked complete, or that has a
+   field without its type (only its own fields and its entries' own fields count; counts must be
+   non-negative safe integers, as the runner requires), makes the new record carry a sensor problem
+   that names the field (M-refuse).
+4. **Two runs.** A plain run of the tests (discovery) records which files of E load, then the run
+   that publishes imports L = what loaded, with K, and is judged by the rules below.
+
+**The scan** is a short `bun` process (`src/coverage/import-scan.ts`, built into
+`dist/templates/import-scan.js`) that executes nothing of the project. It is started from the run's
+private directory, with `--no-macros`, an empty `--config` (so no bunfig of the project, and no
+preload in it, applies), and without `BUN_OPTIONS` and `NODE_OPTIONS`; a file with a macro import is
+not transpiled. It is killed after 5 s, and a failure or a timeout is `dynamic`. For each project
+file it reaches, it takes bun's own transpiled output (types and comments removed, imports used
+only as types removed as bun removes them at run time, and in TypeScript unused imports too) and
+reads:
+
+| In a scanned file | Treated as |
+|---|---|
+| `import`, `export ... from` | a static edge |
+| a literal `import("…")`, or a direct `require("…")` with one string argument, in a root | a named edge |
+| the same in any other file; a literal `require.resolve()` of a file of E | a possible load |
+| a computed, aliased or passed `import()` or `require`, a member-accessed `require`, computed access on `module`, `import.meta` or a loader alias, a call through a computed key that is not a literal (a string, a number, a plain template, `true`, `false` or `null`) on `globalThis`, `global`, `self` or `window` (`globalThis[k](…)`, also inside grouping parentheses such as `(globalThis?.[k])(…)`, and `new window[k]` when that member is itself the constructor, not `new window[k].C()`; reading, writing or deleting such a key, as a copy of jsdom's globals does, loads nothing), `module.constructor._load`, `createRequire`, `eval`, the `Function` constructor (aliased, passed or called) other than the instrumentation header's exact `new Function("return this")`, `Bun.plugin`, a `plugin` from `bun`, an import of `node:module` or `node:vm`, a macro import; a file it cannot read or tokenize | unknown |
+
+Each specifier is resolved with bun's resolver from the importing file, both as an import and as a
+require. A built-in, a non-code asset or package code (a real path with a `node_modules` segment) is
+not followed; project code is (after realpath; a workspace package linked into `node_modules` is
+project code), and every string of E with that real path is marked. A specifier that resolves to
+nothing, or to different files for import and require, is unknown. The import of the automatic JSX
+runtime that bun adds to a file with JSX (told from one written in the source by transpiling the
+file a second time without it) is never an edge: `bun test` loads `<source>/jsx-dev-runtime`, or
+`<source>/jsx-runtime` under `NODE_ENV=production` or `jsx: "react-jsx"`, and its choice can differ
+from the transpiler's (measured on bun 1.4.5: `jsx: "react-jsxdev"` under `NODE_ENV=production`).
+Both runtimes are resolved, one that does not resolve is left out, and the import is not followed
+while every runtime that resolves is package code; when one is project code (by its real path,
+whatever its extension) or a file of E, the
+scan cannot tell which of the two the tests load, and that is unknown. A runtime import written in
+the source is an ordinary import. The applicable tsconfig is the
+project's `tsconfig.json` (else `jsconfig.json`), with its `extends` chain; one that cannot be read
+or used makes the answer `dynamic` unless the roots and K already cover E. The answer is `full`
+when the static and named edges with K cover E; otherwise `dynamic` when the files within reach
+over all edges hold an unknown or a file of E outside that cover; otherwise `static`. One worklist
+is shared, and the walk over possible loads stops at the first decisive reason. The scan's answer,
+its sets, its reasons and its time are logged at debug (`Import scan: <answer> in <N> ms over <M>
+files; ...`).
+
+What a `static` answer establishes: no statement of the recognised subset, in project code the
+roots can reach, can load a file of E outside L. It says nothing of package code, which is assumed
+not to load a mutated file of the project that the project's own code never imports. When a
+package does load one and still does with L imported first, the sensors see it (M-miss). When
+importing L first suppresses that load, nothing in the dry run sees it; the witness (see
+[The witness in mutant runs](#the-witness-in-mutant-runs)) stops the campaign if a mutant run
+shows it, and `bun.importDiscovery: 'run'` avoids the case.
+
+**The load sensors** are installed in the published run when L is shorter than E, and in
+discovery (`src/coverage/load-sensors.ts`):
+
+- **The header sensor**: an accessor on `globalThis.__stryker__`, which Stryker's instrumentation
+  header reads once per evaluation of an instrumented file, before its first statement. A short
+  stack (8 frames) names the file; a `file:` URL is converted, a query is dropped after the last
+  `/`, and the path is matched to E by its string and by its real path, so two strings of E with one
+  real path are both marked. It also says whether a test was running.
+- **The cache sensor**: `file in require.cache` for each unseen file of E, under its string and its
+  real path, when the sensors are installed, after the import loop and at the end of the run. It
+  sees files without a header. The cache's keys are never listed: on bun 1.4.0 that costs about
+  60 ms for 7,700 keys.
+
+A header event whose file cannot be read, an accessor that is not the runner's at the end, or a
+sensor that cannot be installed makes the run's observations untrustworthy (M-refuse). What the
+sensors cannot see: a file without a header (no mutants) that is loaded and gone before the end of
+the run, never finishes loading, or is cached only under another spelling; a file loaded and
+discarded by a project preload before the sensors exist; a file executed only in a worker or a child
+process; a file first loaded by an `afterAll` hook of a project preload that bun runs after the
+runner's own final `afterAll`, which writes the run's record. Nothing of the runner runs in the
+child after that hook (under `bun test` neither an `exit` nor a `beforeExit` listener runs:
+measured on bun 1.4.5), so such a
+load is in no record: the file is not imported before the tests and its mutants get no coverage
+from the dry run. It is on the mutant runs' watch list, but the witness looks only at the moment a
+scheduled mutant first executes, which is normally before that hook, so it does not see the load
+either, and nothing warns. The remedy is `bun.alwaysImport` for that file.
+
+**The records.** Each run with sensors writes one JSON record, in its final `afterAll`, to a fresh
+path in the run's private directory, which the runner reads and removes: the files seen (by which
+sensor, before or after the end of the import loop, in which test), the imports that threw, and any
+sensor problem. Discovery's record also carries `complete`, the number of test attempts started, the
+mutant ids reached, and a nonce the runner generated for that launch, which the preload removes from
+the environment before any test file loads.
+
+**Discovery** runs the published run's `bun test` command line, bunfig and preloads without the
+inspector and the sync server, with nothing imported first and the sensors on, bounded by
+`bun.timeout`. It is accepted only when every one of these holds: exit code 0; not killed (time
+limit, signal, `bun.maxChildRss`); bun printed its summary; the summary counts no failing test and
+no error outside a test; the record exists, parses, says `complete`, has the expected shape and
+carries this launch's nonce; and at least as many test attempts started as passed. A test that calls
+`process.exit(0)` gives exit code 0 with no summary and no record, so it is rejected twice over.
+Otherwise the dry run is an Error naming every reason, with bun's own output (M-P1). Discovery
+publishes nothing: no test, status, timing or coverage of it reaches Stryker.
+
+**Rules for the run that publishes after discovery**, in this order:
+
+1. The sensors cannot be trusted: Error (M-refuse).
+2. A file of E outside L that a file of L imported during the import loop: warned (M-G3a), and
+   published, since it ran before the tests as in earlier versions. One first seen after the loop:
+   Error (M-G3b), since its coverage would be credited to whichever test loaded it. L is never
+   enlarged from the published run.
+3. The run failed: its own result is returned, with an error line naming the imports first and those
+   that threw (M-P2).
+4. When L is shorter than E, a mutant id discovery reached that has no hit in the published run is
+   an Error (M-lost): module-level code depends on a file left out, or the tests do not repeat.
+5. Otherwise it publishes.
+
+Nothing is persisted before a published run passes every rule. The registry then starts the
+campaign (see [The witness in mutant runs](#the-witness-in-mutant-runs)).
+
+**The timeout correction.** Stryker sizes each mutant's timeout from the dry run's overhead, which
+the scan, a discarded run and discovery would lengthen. The registry stores `min(d, h)`: `d` is the
+time spent on those, and `h` is the time spent inside the dry run less the published tests' own
+durations. Each mutant run subtracts it from Stryker's timeout once, before the runner's own
+margin (see [Timeouts](#timeouts)).
+
+**Facts relied on**, measured on bun 1.4.0 and 1.4.4:
+
+- The header sensor fires once per evaluation of an instrumented file, before its first statement,
+  also for a file that throws, is evicted, is loaded by `require`, under a query string or through a
+  symbolic link. The sensors do not change coverage. Their cost is about 0.5 ms per dry run.
+- `file in require.cache` works for ES modules and CommonJS, with absolute keys equal to the list's
+  strings; a direct lookup costs nothing measurable.
+- A test file's own `afterEach` runs before the runner's. `delete require.cache[k]` evicts ES modules
+  too.
+- A failed `import()` is cached for CommonJS too: a later `require` of the same file throws the same
+  error without evaluating it again. Importing a `.cjs` file with `import()` before the tests makes a
+  later `require()` of it a cache hit, one instance.
+- A plain run (no `--inspect`, no sync server) loads the same files and gives byte-identical raw
+  coverage as an inspected one, in about 95% of its time.
 
 ### The start handshake
 
@@ -619,8 +894,11 @@ Run Stryker with `logLevel: 'debug'` (or `--logLevel debug`) to see every occurr
 
 ## Temporary files
 
-The runner's temporary files (the coverage preload script every `bun test` child executes, the
-list of mutated modules beside it that the dry run imports before any test, the coverage data file, the sanitized bunfig and its mutant-run copy, and the dry-run test registry)
+The runner's temporary files (the coverage preload script every `bun test` child executes; for each
+launch of the tests in the dry run, its own plan, which says what that child imports first and
+watches, its own record and its own coverage data file, all removed when the launch is done, however
+it ended; the sanitized bunfig and its mutant-run copy; the dry-run test registry; the mutant runs'
+watch list, named by the registry; the abort marker; and the import scan's input and empty bunfig)
 live in one directory per Stryker run, private to the user running Stryker:
 
 ```text
@@ -882,9 +1160,13 @@ export default {
 - **Duplicate titles** (two `it('same name')` calls in one `describe`, say) get a ` [N]` suffix.
   The suffix is assigned by source line, then by bun's discovery order, never by execution order,
   so it does not change with `--randomize` or `--seed`.
-- **Eager imports.** In the dry run, the preload imports every file your `mutate` globs match
-  before any test file runs, so module-level code runs outside any test and its mutants are
-  recorded as static, the same on every run. As a consequence, a `mock.module()` of one of those
+- **Eager imports.** In the dry run, the preload imports the mutated files the tests load
+  ([which ones](#which-mutated-files-are-imported-first)) before any test file runs, so module-level
+  code runs outside any test and its mutants are recorded as static, the same on every run. A file
+  that no test loads is not imported, and a mutant there that no test reaches is NoCoverage. Where
+  module-level code reads what such a file sets, its mutants can be credited to another test than
+  when every file was imported first; `bun.alwaysImport` for that file restores the earlier
+  attribution. As a consequence of the eager imports, a `mock.module()` of one of those
   mutated files that runs after it was imported (at the top of a test file, or in `beforeAll`) has
   no effect on the binding already resolved: the test sees the real module. Use dependency
   injection, a test-local wrapper, or `mock.fn()`/`spyOn` on the methods instead of replacing the

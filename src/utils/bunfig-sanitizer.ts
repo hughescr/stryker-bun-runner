@@ -200,11 +200,112 @@ export async function readBunfigTestRoot(projectCwd: string, sourceBunfig?: stri
  *          to projectCwd); `<projectCwd>/bunfig.toml` when omitted
  */
 export async function readBunfigTestPreloads(projectCwd: string, sourceBunfig?: string): Promise<string[]> {
-    const rawConfig = await readSourceBunfig(projectCwd, sourceBunfig);
+    return testPreloadsOf(await readSourceBunfig(projectCwd, sourceBunfig), projectCwd);
+}
+
+/** The `[test].preload` entries of a parsed bunfig, resolved; see {@link readBunfigTestPreloads}. */
+function testPreloadsOf(rawConfig: Record<string, unknown>, projectCwd: string): string[] {
     const preload = (rawConfig.test as Record<string, unknown> | undefined)?.preload;
     return [preload].flat()
         .filter((entry): entry is string => typeof entry === 'string')
         .map(entry => path.resolve(projectCwd, entry));
+}
+
+/**
+ * Top-level bunfig keys that, as measured on bun 1.4.5 or documented, change neither
+ * which files `bun test` loads nor how their imports resolve: `preload` (bun test
+ * does not run a top-level preload), `smol`, `logLevel`, `telemetry`, `env` (which
+ * .env files load: code reading the environment is scanned whichever branch it
+ * takes), `console`, `serve`, `install`, `run`, and `conditions` (no effect on
+ * `bun test`, at the top level or in `[test]` or `[run]`; the `--conditions` flag is
+ * what bun honours). `test` is read key by key ({@link bunfigScanProblem}).
+ */
+const SCAN_NEUTRAL_BUNFIG_KEYS = new Set(['preload', 'smol', 'logLevel', 'telemetry', 'env', 'console', 'serve', 'install', 'run', 'conditions', 'test']);
+
+/** Top-level bunfig keys that choose the JSX runtime module bun imports for JSX (measured on bun 1.4.5). */
+const JSX_BUNFIG_KEYS = new Set(['jsx', 'jsxImportSource', 'jsxFactory', 'jsxFragment']);
+
+/**
+ * Whether bun reads a `define` value as a literal: bun parses it as JSON (a string,
+ * number, boolean or null), and also takes a single-quoted string and `undefined`.
+ * Any other value is an identifier or an expression put in place of the key, which
+ * can be a loader: with `LOADER = "require"`, `LOADER('./x.cjs')` loads x.cjs
+ * (measured on bun 1.4.5). A literal cannot: a load of a value the scan cannot
+ * read as a literal is already a reason of its own.
+ */
+function isLiteralDefine(value: unknown): boolean {
+    if(typeof value !== 'string') {
+        return false;
+    }
+    if(value === 'undefined' || /^'[^']*'$/.test(value)) {
+        return true;
+    }
+    try {
+        const parsed: unknown = JSON.parse(value);
+        return parsed === null || ['string', 'number', 'boolean'].includes(typeof parsed);
+    } catch{
+        return false;
+    }
+}
+
+/** {@link bunfigScanProblem}'s reason for one top-level key and its value, or undefined when it has none. */
+function topLevelScanProblem(key: string, value: unknown): string | undefined {
+    if(key === 'loader') {
+        return isTable(value) && Object.keys(value).length === 0 ? undefined : 'the bunfig\'s [loader] maps file extensions to loaders, which the import scan does not model';
+    }
+    if(key === 'define') {
+        const expression = isTable(value) ? Object.entries(value).find(([, replacement]) => !isLiteralDefine(replacement)) : [key, value];
+        return expression === undefined ? undefined : `the bunfig's define replaces ${JSON.stringify(expression[0])} with ${JSON.stringify(expression[1])}, an expression the import scan does not model`;
+    }
+    if(JSX_BUNFIG_KEYS.has(key)) {
+        return `the bunfig sets ${key}, which chooses the JSX runtime the tests import, and the import scan does not read the bunfig`;
+    }
+    return SCAN_NEUTRAL_BUNFIG_KEYS.has(key)
+        ? undefined
+        : `the bunfig sets ${JSON.stringify(key)}, which the import scan does not know, so it cannot tell whether it changes what the tests load or how their imports resolve`;
+}
+
+/**
+ * Why the project's bunfig can change what the tests load, or how their imports
+ * resolve, in a way the import scan does not model; undefined when it cannot. Only
+ * what the sanitized bunfig the children run with keeps counts: every top-level key
+ * and section, and the `[test]` keys it forwards (see generateSanitizedBunfig). The
+ * scan is then not started, and a plain run of the tests is observed first.
+ *
+ * Reasons: a non-empty `[loader]` (a file the scan takes for an asset can be code);
+ * a `define` whose value is not a literal ({@link isLiteralDefine}); any of the JSX
+ * keys `jsx`, `jsxImportSource`, `jsxFactory`, `jsxFragment`; a non-empty
+ * `[test].pathIgnorePatterns` (bun skips matching test files even when the runner
+ * names them, and the runner does not reproduce bun's matching); and any other
+ * top-level key that is not known to be neutral ({@link SCAN_NEUTRAL_BUNFIG_KEYS}).
+ * The forwarded `[test]` keys `root`, `timeout`, `smol`, `randomize` and `seed` are
+ * neutral, and `[test].preload` files are the scan's roots.
+ */
+export function bunfigScanProblem(rawConfig: Readonly<Record<string, unknown>>): string | undefined {
+    for(const [key, value] of Object.entries(rawConfig)) {
+        const problem = topLevelScanProblem(key, value);
+        if(problem !== undefined) {
+            return problem;
+        }
+    }
+    const ignored = isTable(rawConfig.test) ? rawConfig.test.pathIgnorePatterns : undefined;
+    if(ignored !== undefined && [ignored].flat().length > 0) {
+        return 'the bunfig\'s [test].pathIgnorePatterns makes bun skip matching test files even when the runner names them, and the runner does not reproduce bun\'s matching';
+    }
+    return undefined;
+}
+
+/**
+ * The bunfig as the import scan needs it, from one read of the source bunfig (see
+ * {@link readSourceBunfig}): its `[test].preload` files (roots of the scan, as
+ * {@link readBunfigTestPreloads} returns them), and {@link bunfigScanProblem}'s reason
+ * not to start the scan at all.
+ *
+ * @throws Error when the bunfig cannot be read or parsed (see readSourceBunfig)
+ */
+export async function readBunfigForScan(projectCwd: string, sourceBunfig?: string): Promise<{ readonly preloads: string[], readonly problem: string | undefined }> {
+    const rawConfig = await readSourceBunfig(projectCwd, sourceBunfig);
+    return { preloads: testPreloadsOf(rawConfig, projectCwd), problem: bunfigScanProblem(rawConfig) };
 }
 
 /**

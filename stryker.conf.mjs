@@ -10,7 +10,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 /** @type {import('@stryker-mutator/api/core').PartialStrykerOptions} */
 const config = {
     testRunner:        'bun',
-    bun:               { timeout: 60_000 },
+    // alwaysImport 'all': the dry run imports every mutated file before the tests, in one
+    // run. The import scan cannot settle this repo's imports: tests/leak-guard.ts, which
+    // tests/test-preload.ts loads, installs a Bun.plugin (it rewrites every test file to add
+    // the guard's per-file hooks and point its bun:test import at the guard's shim) and reads
+    // require.cache to name spied-on modules. Either makes the scan's answer dynamic, which
+    // would cost a plain run of the whole suite before the run that publishes results. The
+    // tests load every mutated file that has runtime code anyway, so importing all of them
+    // first changes nothing else.
+    bun:               { timeout: 60_000, alwaysImport: 'all' },
     checkers:          ['typescript'],
     // TypeScript 7's native compiler (the @typescript/native devDependency); experimental upstream.
     typescriptChecker: { experimentalNativePreview: true },
@@ -34,7 +42,19 @@ const config = {
     // "reports no coverage-bleed lateHits for a clean two-test file" test history). Excluding
     // the file from instrumentation removes the self-reference entirely; it is still fully
     // covered by ordinary (non-mutation) unit tests in tests/unit/preload-logic.test.ts.
-    mutate:           ['src/**/*.ts', '!src/templates/**/*.ts', '!src/coverage/preload-logic.ts'],
+    // src/coverage/load-sensors.ts is excluded for the same reason: preload-logic.ts re-exports
+    // it, so it runs live in every child, and its accessor on globalThis.__stryker__ is read by
+    // every instrumented file's header; instrumented, it would record its own mutants as hits
+    // of whatever test is running (phantom coverage). It is covered by tests/unit/load-sensors.test.ts
+    // with injected stand-ins and by tests/00-integration/load-sensors-integration.test.ts.
+    // src/coverage/import-scan.ts is the other bun-side file: the import scan helper, which
+    // the runner starts as a plain `bun` process of its own (src/coverage/import-scan-runner.ts),
+    // never inside a test. Its code runs live in that process, which reports no coverage to
+    // Stryker and would read the active mutant from the environment it inherits, so its mutants
+    // could only be NoCoverage, or Killed through a process Stryker never saw. It is covered by
+    // tests/unit/import-scan.test.ts in-process and tests/00-integration/import-scan-integration.test.ts
+    // through real helper processes. Declaration files (src/types) hold no code to mutate.
+    mutate:           ['src/**/*.ts', '!src/templates/**/*.ts', '!src/coverage/preload-logic.ts', '!src/coverage/load-sensors.ts', '!src/coverage/import-scan.ts', '!src/**/*.d.ts'],
     // Only copy into the sandbox what the tests and checker need: sources, tests, their configs, and
     // package.json (tests/unit/bun-version.test.ts reads it to check MIN_BUN_VERSION against engines.bun).
     ignorePatterns:   ['**', '!src/**/*.ts', '!tests/**/*.ts', '!scripts/**/*.ts', '!bunfig.toml', '!tsconfig.json', '!*.mjs', '!package.json'],

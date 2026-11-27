@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it, expect } from 'bun:test';
 import { glob } from 'tinyglobby';
@@ -20,7 +19,9 @@ import ts from 'typescript';
 
 // The instrumenter's own directive pattern, minus the reason capture this check does not need.
 const DIRECTIVE_RE = /^\s?Stryker (disable|restore)(?: (next-line))? ([a-zA-Z, ]+)/;
-const STRYKER_INSTRUMENTED_MARKER = 'stryNS_9fa48';
+// The definition the instrumentation header puts in every instrumented file: the load sensors' source names the
+// function too (src/coverage/load-sensors.ts), but never defines it.
+const STRYKER_INSTRUMENTED_MARKER = 'function stryNS_9fa48()';
 
 interface Directive {
     line:     number
@@ -133,7 +134,9 @@ function findDirectiveProblems(fileName: string, text: string): string[] {
 const repoRoot = path.resolve(import.meta.dir, '../..');
 const globbed = await glob('src/**/*.ts', { cwd: repoRoot });
 const srcFiles = globbed.toSorted((a, b) => a.localeCompare(b));
-const srcTexts = await Promise.all(srcFiles.map(async file => readFile(path.join(repoRoot, file), 'utf8')));
+// Bun.file, not node:fs/promises: tests/test-preload.ts mocks that module for the whole process, and these
+// module-level reads can still be in flight while another file's test asserts on the mock's calls.
+const srcTexts = await Promise.all(srcFiles.map(async file => Bun.file(path.join(repoRoot, file)).text()));
 const instrumented = srcTexts.some(text => text.includes(STRYKER_INSTRUMENTED_MARKER));
 
 describe('Stryker directive scopes', () => {

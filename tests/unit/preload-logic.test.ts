@@ -34,7 +34,6 @@ import {
     formatSyncNotReadyMessage,
     awaitRunnerReady,
     SYNC_TOKEN_ENV,
-    readEagerModules,
     type SyncReadySocket,
     type LifelineFile,
     type PreloadConfig,
@@ -91,8 +90,20 @@ describe('preload-logic', () => {
     describe('getPreloadConfig', () => {
         let restoreEnv: () => void;
 
+        // Every test starts from an environment without the runner's variables.
+        // Under Stryker this file runs in a child the runner started, whose
+        // environment holds the mutant run's own (__STRYKER_HIT_LIMIT__ and
+        // __STRYKER_ACTIVE_MUTANT__ among them): read by getPreloadConfig, they
+        // would fail an assertion on the whole config in every mutant run, so
+        // the test would "kill" every mutant it ran against, whatever the
+        // mutant changed.
         beforeEach(() => {
             restoreEnv = rememberEnv();
+            for(const name of Object.keys(process.env)) {
+                if(name.startsWith('__STRYKER_')) {
+                    Reflect.deleteProperty(process.env, name);
+                }
+            }
         });
 
         afterEach(() => {
@@ -148,10 +159,13 @@ describe('preload-logic', () => {
             process.env.__STRYKER_COVERAGE_FILE__ = '/path/to/coverage.json';
             process.env.__STRYKER_ACTIVE_MUTANT__ = '123';
             const config = getPreloadConfig();
-            expect(config).toEqual({
-                syncPort:     '9000',
-                coverageFile: '/path/to/coverage.json',
-                activeMutant: '123',
+            expect(config).toStrictEqual({
+                syncPort:      '9000',
+                syncToken:     undefined,
+                coverageFile:  '/path/to/coverage.json',
+                activeMutant:  '123',
+                hitLimit:      undefined,
+                hitLimitToken: undefined,
             });
         });
 
@@ -1006,6 +1020,47 @@ describe('preload-logic', () => {
             } finally {
                 writeSyncSpy.mockRestore();
             }
+        });
+
+        it('calls onFirstHit once, synchronously, at the first hit of the active mutant only', () => {
+            const ns: StrykerNamespace = { activeMutant: '7' };
+            const onFirstHit = mock(() => {});
+            installHitLimit(ns, 100, TOKEN, () => {}, onFirstHit);
+
+            isActive(ns, '8');
+            expect(onFirstHit).not.toHaveBeenCalled();
+            isActive(ns, '7');
+            expect(onFirstHit).toHaveBeenCalledTimes(1);
+            isActive(ns, '7');
+            isActive(ns, '7');
+            expect(onFirstHit).toHaveBeenCalledTimes(1);
+            expect(ns.hitCount).toBe(3);
+        });
+
+        it('never throws what onFirstHit throws into the mutated code, and still enforces the limit', () => {
+            const ns: StrykerNamespace = { activeMutant: '7' };
+            const report = mock((_line: string) => {});
+            installHitLimit(ns, 1, TOKEN, report, () => {
+                throw new Error('witness failed');
+            });
+
+            expect(isActive(ns, '7')).toBe(true);
+            expect(() => isActive(ns, '7')).toThrow('Stryker: Hit count limit reached (2)');
+            expect(report).toHaveBeenCalledTimes(1);
+        });
+
+        it('with an infinite limit (a witness and no hit limit), counts and never throws or reports', () => {
+            const ns: StrykerNamespace = { activeMutant: '7' };
+            const report = mock((_line: string) => {});
+            const onFirstHit = mock(() => {});
+            installHitLimit(ns, Number.POSITIVE_INFINITY, TOKEN, report, onFirstHit);
+            for(let i = 0; i < 1000; i++) {
+                isActive(ns, '7');
+            }
+
+            expect(ns.hitCount).toBe(1000);
+            expect(report).not.toHaveBeenCalled();
+            expect(onFirstHit).toHaveBeenCalledTimes(1);
         });
     });
 
@@ -1961,49 +2016,5 @@ describe('preload-logic', () => {
             // before any test files execute.
             expect(true).toBe(true);
         });
-    });
-});
-
-describe('readEagerModules', () => {
-    it('reads nothing and returns no modules when there is no list file', async () => {
-        const readJson = mock(() => Promise.resolve(['/never.ts']));
-        const warn = mock((_message: string) => {});
-
-        expect(await readEagerModules(null, { readJson, warn })).toEqual([]);
-        expect(readJson).not.toHaveBeenCalled();
-        expect(warn).not.toHaveBeenCalled();
-    });
-
-    it('returns the paths the list file holds, in order', async () => {
-        const readJson = mock((_file: string) => Promise.resolve(['/abs/b.ts', '/abs/a.ts']));
-
-        expect(await readEagerModules('/run/list.json', { readJson })).toEqual(['/abs/b.ts', '/abs/a.ts']);
-        expect(readJson).toHaveBeenCalledWith('/run/list.json');
-    });
-
-    it('reads a real list file through Bun.file by default', async () => {
-        const dir = await fs.promises.mkdtemp(path.join(tmpdir(), 'stryker-eager-list-'));
-        try {
-            const file = path.join(dir, 'list.json');
-            await Bun.write(file, JSON.stringify([String.raw`C:\src\foo.ts`, '/abs/a.ts']));
-            expect(await readEagerModules(file)).toEqual([String.raw`C:\src\foo.ts`, '/abs/a.ts']);
-        } finally {
-            await fs.promises.rm(dir, { recursive: true, force: true });
-        }
-    });
-
-    it.each([
-        ['an unreadable file', () => Promise.reject(Object.assign(new Error('no such file'), { code: 'ENOENT' })), 'ENOENT'],
-        ['a non-array', () => Promise.resolve({ a: 1 }), 'not a JSON array of module paths'],
-        ['an array holding a non-string', () => Promise.resolve(['/abs/a.ts', 3]), 'not a JSON array of module paths'],
-    ])('warns on one [Stryker] line and imports nothing for %s', async (_label, readJson, reason) => {
-        const warn = mock((_message: string) => {});
-
-        expect(await readEagerModules('/run/list.json', { readJson, warn })).toEqual([]);
-        expect(warn).toHaveBeenCalledTimes(1);
-        const [message] = warn.mock.calls[0];
-        expect(message).toStartWith('[Stryker] Could not read the eager module list /run/list.json');
-        expect(message).toContain(reason);
-        expect(message).not.toContain('\n');
     });
 });

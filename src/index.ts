@@ -100,6 +100,26 @@ export const strykerValidationSchema = {
                     minLength:   1,
                     description: 'A file to write the dry run\'s complete `bun test` output (stdout and stderr) to when the dry run\'s data-completeness check fails; without it nothing is written. A relative path resolves against the directory Stryker was started in, not the sandbox. The file is replaced by each failure and created with mode 0600. Colour codes, inspector addresses and this run\'s tokens are removed from it; anything else the tests print is saved as printed, so check it before sharing it.',
                 },
+                alwaysImport: {
+                    description: 'Files matched by mutate that the dry run imports before the tests even when no test loads them, so that their module-level code runs before any test. \'all\' imports every file mutate matches, in one run of the tests. A list holds glob patterns, matched against the project-relative paths of the files mutate matches (dot paths included); a file is kept when any pattern matches it. Negated patterns (!...) are not supported. A pattern that matches none of those files is reported at warn.',
+                    oneOf:       [
+                        { type: 'string', 'enum': ['all'] },
+                        {
+                            type:  'array',
+                            items: {
+                                type:      'string',
+                                minLength: 1,
+                                pattern:   '^[^!]',
+                            },
+                        },
+                    ],
+                },
+                importDiscovery: {
+                    type:        'string',
+                    'enum':      ['scan', 'run'],
+                    description: 'How the dry run establishes which mutated files the tests load. \'scan\' (default): the runner reads the imports of the test files and preloads, and runs the tests once when that settles it; otherwise it first observes a plain run of the tests. \'run\': a plain run of the tests is always observed first, unless the files the tests import, with alwaysImport, already cover every mutated file.',
+                    'default':   'scan',
+                },
             },
             additionalProperties: false,
         },

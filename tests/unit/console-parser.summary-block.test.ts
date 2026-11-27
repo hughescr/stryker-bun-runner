@@ -312,6 +312,12 @@ describe('parseBunTestOutput summary block', () => {
             expect(result.failed).toBe(0);
         });
 
+        it('reads a bail line after any leading whitespace, and a failure count of any number of digits', () => {
+            expect(parseBunTestOutput('', 'Ran 20 tests across 1 file.\n  Bailed out after 4 failures\n').failed).toBe(4);
+            expect(parseBunTestOutput('', 'Ran 20 tests across 1 file.\nBailed out after 12 failures\n').failed).toBe(12);
+            expect(parseBunTestOutput('', 'Ran 200 tests across 1 file.\n\tBailed out after 105 failures\n').summaryFailed).toBe(105);
+        });
+
         it('reads a bail line when there is no Ran line at all (a cut-off run)', () => {
             const result = parseBunTestOutput('', '(fail) a [1ms]\nBailed out after 4 failures\n');
 
@@ -358,6 +364,27 @@ describe('parseBunTestOutput summary block', () => {
 
             expect(result.passed).toBe(4);
             expect(result.summaryPassed).toBe(0);
+        });
+
+        it('reads a Ran line after leading whitespace, with any amount of space between its words', () => {
+            for(const ran of ['  Ran 4 tests across 1 file.', 'Ran  4 tests across 1 file.', 'Ran 4  tests across 1 file.', '\tRan\t4\ttests across 1 file.']) {
+                const result = parseBunTestOutput('', `${ran}\n`);
+
+                expect([result.passed, result.summaryPrinted]).toEqual([4, true]);
+            }
+        });
+
+        it('takes the Ran total only from a line that starts with Ran, whatever a line after it says', () => {
+            const result = parseBunTestOutput('', 'Ran 4 tests across 1 file. [5.00ms]\nlog: Ran 9 tests across 2 files.\n');
+
+            expect(result.passed).toBe(4);
+        });
+
+        it('starts the count block at a pass line with any amount of space between its count and "pass"', () => {
+            const result = parseBunTestOutput('', ' 1  pass\n 1 skip\n 1 fail\nRan 3 tests across 1 file. [5.00ms]\n');
+
+            expect([result.summaryPassed, result.summarySkipped, result.summaryFailed]).toEqual([1, 1, 1]);
+            expect([result.passed, result.skipped, result.failed]).toEqual([1, 1, 1]);
         });
 
         it('does not touch the counts when they already add up to the Ran total', () => {

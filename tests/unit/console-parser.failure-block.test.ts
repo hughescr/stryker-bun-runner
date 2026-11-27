@@ -154,6 +154,40 @@ describe('failureMessage boundaries', () => {
         expect(parse('AssertionError [ERR_ASSERTION]: no\n(fail) f [1.00ms]\n')).toEqual([['f', 'AssertionError [ERR_ASSERTION]: no']]);
     });
 
+    it('starts after a pending or passing test\'s line that has no code frame or heading to start the report at, whatever the space after its marker', () => {
+        for(const result of ['(todo) t', '✎ t', '(pass) p [1.00ms]', '(skip) s', '» s', '(todo)  t', '✎   t']) {
+            expect(parse(`console output\n${result}\nmine\n(fail) f [1.00ms]\n`)).toEqual([['f', 'mine']]);
+        }
+    });
+
+    it('takes a line for a passing or pending test\'s only when it starts with the marker, not one a test printed', () => {
+        for(const line of ['log (todo) t', 'log ✎ t', 'log (pass) p', 'log » s']) {
+            expect(parse(`first\n${line}\nsecond\n(fail) f [1.00ms]\n`)).toEqual([['f', `first\n${line}\nsecond`]]);
+        }
+    });
+
+    it('does not take a marker with no name after it for a passing or pending test\'s line', () => {
+        for(const line of ['(todo)  ', '✎  ', '(pass)   ', '» \t']) {
+            expect(parse(`first\n${line}\nsecond\n(fail) f [1.00ms]\n`)).toEqual([['f', `first\n${line}\nsecond`]]);
+        }
+    });
+
+    it('starts the report at a code frame line only when the line starts with its line number', () => {
+        expect(parse('noise\nlog 12 | not a frame\nerror: x\n(fail) f [1.00ms]\n')).toEqual([['f', 'error: x']]);
+    });
+
+    it('starts the report at a code frame line of any indentation and any number of digits, or one with nothing after its pipe', () => {
+        for(const frame of ['12 | expect(a).toBe(b);', '  7 | expect(a).toBe(b);', '    123 | expect(a).toBe(b);', '5 |']) {
+            expect(parse(`noise\n${frame}\nerror: x\n(fail) f [1.00ms]\n`)).toEqual([['f', `${frame.trim()}\nerror: x`]]);
+        }
+    });
+
+    it('starts the report at an error heading with a bracketed code of any length, only when the heading starts the line', () => {
+        expect(parse('noise\nAssertionError [ERR_ASSERTION]: no\n(fail) f [1.00ms]\n')).toEqual([['f', 'AssertionError [ERR_ASSERTION]: no']]);
+        expect(parse('noise\nError []: no\n(fail) f [1.00ms]\n')).toEqual([['f', 'Error []: no']]);
+        expect(parse('noise\nlog: see error: here\n(fail) f [1.00ms]\n')).toEqual([['f', 'noise\nlog: see error: here']]);
+    });
+
     it('keeps what the test printed when bun printed neither a code frame nor an error heading', () => {
         expect(parse('a.test.ts:\nonly this\n\nand this\n(fail) f [1.00ms]\n')).toEqual([['a.test.ts > f', 'only this\n\nand this']]);
     });
@@ -181,6 +215,16 @@ describe('failureMessage boundaries', () => {
         ]);
         // A caret line under a code frame, or one after other output, belongs to the next report.
         expect(parse('(fail) f [1.00ms]\nnoise\n  ^ not f\'s\n(fail) g [1.00ms]\n')).toEqual([['f', undefined], ['g', 'noise\n  ^ not f\'s']]);
+    });
+
+    it('takes a `^ ` note only from a line that starts with whitespace and the caret, not one with text before it', () => {
+        expect(parse('(fail) f [1.00ms]\nsome text ^ not a note\n(fail) g [1.00ms]\n')).toEqual([['f', undefined], ['g', 'some text ^ not a note']]);
+    });
+
+    it('leaves a line out of the report only when it starts with a whole workflow command, not when one is mid-line or only a prefix of a word', () => {
+        expect(parse('error: boom ::warning x\n(fail) f [1.00ms]\n')).toEqual([['f', 'error: boom ::warning x']]);
+        expect(parse('error: boom\n::endgroup\n::warning\n(fail) f [1.00ms]\n')).toEqual([['f', 'error: boom']]);
+        expect(parse('error: boom\n::errors are shown\n(fail) f [1.00ms]\n')).toEqual([['f', 'error: boom\n::errors are shown']]);
     });
 
     it('appends a `  ^ ` line to the report printed before the (fail) line', () => {

@@ -588,6 +588,46 @@ describe('BunTestRunner mutation kill tests (first half of the runner)', () => {
             expect(errorLog.slice(1)).toEqual([5000, '1', 'false', 'the stdout', '(empty)']);
         });
 
+        it('logs the child\'s output head cleaned whole before it is cut, so no address, token or colour of it gets out', async () => {
+            // The token straddles the 1000-character cut of stderr; the address's path runs past the cut of stdout.
+            const stderr = `\u001B[31m${'e'.repeat(993)}run-token${'f'.repeat(50)}`;
+            const stdout = `Listening: ws://127.0.0.1:6499/${'k'.repeat(1200)} via run-token\n${'o'.repeat(1100)}`;
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+            mockRunBunTests.mockImplementation((_options: any) => Promise.resolve({ exitCode: 1, stdout, stderr, timedOut: false }));
+
+            jest.useFakeTimers();
+            let result: Awaited<ReturnType<typeof dryRunOnce>>;
+            try {
+                ({ value: result } = await runUntilSettled(dryRunOnce()));
+            } finally {
+                jest.useRealTimers();
+            }
+
+            const stdoutHead = `Listening: ws://127.0.0.1:6499/[redacted] via [redacted]\n${'o'.repeat(1100)}`.slice(0, 1000);
+            const stderrTail = `${'e'.repeat(993)}[redacted]${'f'.repeat(50)}`.slice(-1000);
+            const [errorLog] = callsMatching(mockLogger.error, 'Failed to get inspector URL within timeout (%dms)');
+            expect(errorLog.slice(1)).toEqual([5000, '1', 'false', stdoutHead, `${'e'.repeat(993)}[redact`]);
+            expect(result).toEqual({
+                status:       DryRunStatus.Error,
+                errorMessage: `Timeout waiting for inspector URL after 5000ms (raise bun.inspectorTimeout if bun is slow to start); bun test exit code 1; last stderr: ${stderrTail}`,
+            });
+        });
+
+        it('logs (empty) for an inspector-timeout child that printed nothing on stdout', async () => {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+            mockRunBunTests.mockImplementation((_options: any) => Promise.resolve({ exitCode: null, stdout: '', stderr: 'gone', timedOut: true }));
+
+            jest.useFakeTimers();
+            try {
+                await runUntilSettled(dryRunOnce());
+            } finally {
+                jest.useRealTimers();
+            }
+
+            const [errorLog] = callsMatching(mockLogger.error, 'Failed to get inspector URL within timeout (%dms)');
+            expect(errorLog.slice(1)).toEqual([5000, 'null', 'true', '(empty)', 'gone']);
+        });
+
         describe('when the inspector connection fails', () => {
             it('logs the failure and aborts the child before closing the inspector', async () => {
                 let signal: AbortSignal | undefined;
@@ -609,6 +649,35 @@ describe('BunTestRunner mutation kill tests (first half of the runner)', () => {
                 expect(result).toEqual({ status: DryRunStatus.Error, errorMessage: 'Failed to connect to Bun inspector: refused; last stderr: (empty)' });
                 expect(mockLogger.error).toHaveBeenCalledWith('Failed to connect inspector: %s', 'refused');
                 expect(abortedWhenClosing).toBe(true);
+            });
+
+            it('logs and reports the error without the inspector address or the sync token it names', async () => {
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+                mockRunBunTests.mockImplementation((options: any) => {
+                    options.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                    return Promise.resolve({ exitCode: 0, stdout: '', stderr: '', timedOut: false });
+                });
+                mockInspectorClient.connect.mockRejectedValue(new Error('cannot open ws://127.0.0.1:6499/secret-path for run-token'));
+
+                const result = await dryRunOnce();
+
+                const cleaned = 'cannot open ws://127.0.0.1:6499/[redacted] for [redacted]';
+                expect(result).toEqual({ status: DryRunStatus.Error, errorMessage: `Failed to connect to Bun inspector: ${cleaned}; last stderr: (empty)` });
+                expect(mockLogger.error).toHaveBeenCalledWith('Failed to connect inspector: %s', cleaned);
+            });
+
+            it('logs and reports a thrown value that is not an Error as its text', async () => {
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+                mockRunBunTests.mockImplementation((options: any) => {
+                    options.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                    return Promise.resolve({ exitCode: 0, stdout: '', stderr: '', timedOut: false });
+                });
+                mockInspectorClient.connect.mockRejectedValue('refused at ws://127.0.0.1:6499/secret-path');
+
+                const result = await dryRunOnce();
+
+                expect(result).toEqual({ status: DryRunStatus.Error, errorMessage: 'Failed to connect to Bun inspector: refused at ws://127.0.0.1:6499/[redacted]; last stderr: (empty)' });
+                expect(mockLogger.error).toHaveBeenCalledWith('Failed to connect inspector: %s', 'refused at ws://127.0.0.1:6499/[redacted]');
             });
         });
 

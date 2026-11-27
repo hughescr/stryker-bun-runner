@@ -6,7 +6,7 @@
 import type { ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn } from 'bun:test';
-import { LIFELINE_FD_ENV } from '../../src/coverage/preload-logic.js';
+import { DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, WATCH_LIST_ENV } from '../../src/coverage/preload-logic.js';
 import { runBunTests, readSpawnDepth, killAllLiveChildren, ensureSignalCleanup, removeSignalCleanup, stripAnsi, SPAWN_DEPTH_ENV, DEFAULT_MAX_SPAWN_DEPTH } from '../../src/process-runner.js';
 import * as processRss from '../../src/utils/process-rss.js';
 import { PROJECT_DIR_ENV } from '../../src/utils/project-dir.js';
@@ -1277,6 +1277,8 @@ describe('runBunTests', () => {
             ['__STRYKER_ACTIVE_MUTANT__', '17'],
             ['__STRYKER_COVERAGE_FILE__', '/tmp/outer-run/coverage.json'],
             ['__STRYKER_SYNC_PORT__', '41234'],
+            [DRY_RUN_PLAN_ENV, '/tmp/outer-run/plan.json'],
+            [WATCH_LIST_ENV, '/tmp/outer-run/watch.json'],
         ])('should never pass on an inherited %s when this run does not set it', async (name, inheritedValue) => {
             const resultPromise = runBunTests({
                 bunPath: 'bun',
@@ -1318,7 +1320,16 @@ describe('runBunTests', () => {
                 coverageFile: '/tmp/this-run/coverage.json',
                 syncPort:     8080,
                 syncToken:    'inner',
-                env:          { __STRYKER_ACTIVE_MUTANT__: '17', __STRYKER_COVERAGE_FILE__: '/tmp/outer-run/coverage.json', __STRYKER_SYNC_PORT__: '41234', __STRYKER_SYNC_TOKEN__: 'outer' },
+                dryRunPlan:   '/tmp/this-run/plan.json',
+                watchList:    '/tmp/this-run/watch.json',
+                env:          {
+                    __STRYKER_ACTIVE_MUTANT__: '17',
+                    __STRYKER_COVERAGE_FILE__: '/tmp/outer-run/coverage.json',
+                    __STRYKER_SYNC_PORT__:     '41234',
+                    __STRYKER_SYNC_TOKEN__:    'outer',
+                    [DRY_RUN_PLAN_ENV]:        '/tmp/outer-run/plan.json',
+                    [WATCH_LIST_ENV]:          '/tmp/outer-run/watch.json',
+                },
             });
 
             mockChildProcess.closeHandler?.(0);
@@ -1329,6 +1340,8 @@ describe('runBunTests', () => {
                 __STRYKER_COVERAGE_FILE__: '/tmp/this-run/coverage.json',
                 __STRYKER_SYNC_PORT__:     '8080',
                 __STRYKER_SYNC_TOKEN__:    'inner',
+                __STRYKER_DRY_RUN_PLAN__:  '/tmp/this-run/plan.json',
+                __STRYKER_WATCH_LIST__:    '/tmp/this-run/watch.json',
             });
         });
     });

@@ -8,7 +8,16 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, spyOn, type Mock } from 'bun:test';
 import * as tinyglobby from 'tinyglobby';
-import { generatePreloadScript, cleanupPreloadScript, eagerModulesFileFor, resolveEagerModulesFromGlobs, resolvePreloadTemplate } from '../../src/coverage/preload-generator.js';
+import type { DryRunPlan } from '../../src/coverage/dry-run-plan.js';
+import {
+    generatePreloadScript,
+    cleanupPreloadScript,
+    dryRunPlanFileFor,
+    resolveEagerModulesFromGlobs,
+    resolvePreloadTemplate,
+    writeDryRunPlan,
+    writeWatchList
+} from '../../src/coverage/preload-generator.js';
 import { UnsafeTempDirError } from '../../src/utils/private-temp-dir.js';
 import { mockMkdir, mockReadFile, mockWriteFile, mockUnlink, resetFsMocks } from '../test-preload.js';
 
@@ -112,6 +121,16 @@ describe('generatePreloadScript', () => {
             // The actual path should be present and point to preload-logic (extension varies: .ts for source, .js for bundled)
             expect(writtenContent).toMatch(/preload-logic\.(js|ts)/);
             expect(writtenContent).toMatch(/coverage\/preload-logic\.(js|ts)/);
+        });
+
+        it.each(['$&', '$`', '$\'', '$$', '$1'])('should insert a logic path containing %s literally, not as a replacement pattern', async (pattern) => {
+            mockReadFile.mockResolvedValue('before __PRELOAD_LOGIC_PATH__ after');
+            const moduleDir = path.join(root, `we${pattern}ird`, 'src', 'coverage');
+
+            await generatePreloadScript({ tempDir, coverageFile }, moduleDir);
+
+            const [, writtenContent] = mockWriteFile.mock.calls[0] as [string, string];
+            expect(writtenContent).toBe(`before ${path.join(moduleDir, 'preload-logic.ts')} after`);
         });
 
         it('should read template from templates directory', async () => {
@@ -245,73 +264,124 @@ describe('generatePreloadScript', () => {
         });
     });
 
-    describe('__EAGER_MODULES_FILE__ substitution', () => {
-        it('should replace __EAGER_MODULES_FILE__ with null and write no list file when no eagerModules are provided', async () => {
-            const templateContent = 'const EAGER_MODULES_FILE = __EAGER_MODULES_FILE__;\n// rest';
-            mockReadFile.mockResolvedValue(templateContent);
+    describe('the dry-run plan', () => {
+        /** The plan that reproduces earlier versions' dry run: every file of the list, no sensors. */
+        const fullPlan = (eager: string[]): DryRunPlan => ({ mode: 'publish', eager, candidates: null, recordFile: null, nonce: null });
 
-            await generatePreloadScript({ tempDir, coverageFile });
+        it('should write no plan file when no plan is given', async () => {
+            const preloadPath = await generatePreloadScript({ tempDir, coverageFile });
 
-            expect(mockWriteFile).toHaveBeenCalledTimes(1);
-            const [, writtenContent] = mockWriteFile.mock.calls[0] as [string, string];
-            expect(writtenContent).toBe('const EAGER_MODULES_FILE = null;\n// rest');
-        });
-
-        it('should replace __EAGER_MODULES_FILE__ with null for an empty eagerModules list', async () => {
-            mockReadFile.mockResolvedValue('__EAGER_MODULES_FILE__');
-
-            await generatePreloadScript({ tempDir, coverageFile, eagerModules: [] });
-
-            expect(mockWriteFile).toHaveBeenCalledTimes(1);
-            expect(mockWriteFile.mock.calls[0][1]).toBe('null');
+            expect(mockWriteFile.mock.calls.map(call => call[0])).toEqual([preloadPath]);
         });
 
         // Every bun test child parses the preload, but only the dry run imports the
         // eager modules. Inlined, the list cost each mutant run ~1.4 µs per mutated
         // file (bun 1.4.2: +7 ms per child at 5,000 files), so it lives in a file of
         // its own that only the dry run reads.
-        it('should keep the eager module paths out of the preload source and name the list file instead', async () => {
-            mockReadFile.mockResolvedValue('const EAGER_MODULES_FILE: string | null = __EAGER_MODULES_FILE__;');
-            const paths = ['/abs/src/a.ts', '/abs/src/b.ts'];
+        it('should keep the plan\'s paths out of the preload source', async () => {
+            mockReadFile.mockResolvedValue('// template');
 
-            const preloadPath = await generatePreloadScript({ tempDir, coverageFile, eagerModules: paths });
+            const preloadPath = await generatePreloadScript({ tempDir, coverageFile, dryRunPlan: fullPlan(['/abs/src/a.ts', '/abs/src/b.ts']) });
 
             const [writtenPath, writtenContent] = mockWriteFile.mock.calls[0] as [string, string];
             expect(writtenPath).toBe(preloadPath);
-            expect(writtenContent).not.toContain('/abs/src/a.ts');
-            expect(writtenContent).toBe(`const EAGER_MODULES_FILE: string | null = ${JSON.stringify(eagerModulesFileFor(preloadPath))};`);
+            expect(writtenContent).toBe('// template');
         });
 
-        it.each(['$&', '$`', '$\'', '$$', '$1'])('should insert a list path containing %s literally, not as a replacement pattern', async (pattern) => {
-            mockReadFile.mockResolvedValue('before __EAGER_MODULES_FILE__ after');
-            const oddTempDir = path.join(root, `we${pattern}ird`);
-
-            const preloadPath = await generatePreloadScript({ tempDir: oddTempDir, coverageFile, eagerModules: ['/abs/a.ts'] });
-
-            const [, writtenContent] = mockWriteFile.mock.calls[0] as [string, string];
-            expect(writtenContent).toBe(`before ${JSON.stringify(eagerModulesFileFor(preloadPath))} after`);
-        });
-
-        it('should write the eager module list as a JSON array beside the preload, owner-only and exclusively created', async () => {
+        it('should write the plan as JSON beside the preload, owner-only and exclusively created', async () => {
             // Backslashes (Windows-style paths) must survive the JSON round trip.
-            const paths = ['/abs/src/a.ts', String.raw`C:\src\foo.ts`];
+            const plan = fullPlan(['/abs/src/a.ts', String.raw`C:\src\foo.ts`]);
 
-            const preloadPath = await generatePreloadScript({ tempDir, coverageFile, eagerModules: paths });
+            const preloadPath = await generatePreloadScript({ tempDir, coverageFile, dryRunPlan: plan });
 
             expect(mockWriteFile).toHaveBeenCalledTimes(2);
-            const [listPath, listContent, options] = mockWriteFile.mock.calls[1] as [string, string, unknown];
-            expect(listPath).toBe(eagerModulesFileFor(preloadPath));
-            expect(path.dirname(listPath)).toBe(tempDir);
-            expect(JSON.parse(listContent)).toEqual(paths);
+            const [planPath, planContent, options] = mockWriteFile.mock.calls[1] as [string, string, unknown];
+            expect(planPath).toBe(dryRunPlanFileFor(preloadPath));
+            expect(path.dirname(planPath)).toBe(tempDir);
+            expect(JSON.parse(planContent)).toEqual(plan);
             expect(options).toEqual({ encoding: 'utf8', flag: 'wx', mode: 0o600 });
+        });
+
+        it('should write a plan with an empty list too: the dry run then imports nothing, as the plan says', async () => {
+            const preloadPath = await generatePreloadScript({ tempDir, coverageFile, dryRunPlan: fullPlan([]) });
+
+            expect(mockWriteFile).toHaveBeenCalledTimes(2);
+            expect(mockWriteFile.mock.calls[1][0]).toBe(dryRunPlanFileFor(preloadPath));
+            expect(JSON.parse(mockWriteFile.mock.calls[1][1] as string)).toEqual(fullPlan([]));
         });
     });
 });
 
-describe('eagerModulesFileFor', () => {
+describe('dryRunPlanFileFor', () => {
     it.each(['ts', 'js'])('names a JSON file beside a .%s preload, distinct from it', (extension) => {
         const preloadPath = `/tmp/run/stryker-coverage-preload-123.${extension}`;
-        expect(eagerModulesFileFor(preloadPath)).toBe('/tmp/run/stryker-coverage-preload-123.eager-modules.json');
+        expect(dryRunPlanFileFor(preloadPath)).toBe('/tmp/run/stryker-coverage-preload-123.dry-run-plan.json');
+    });
+
+    it('takes only the extension at the end of the name off, not a .js or .ts earlier in the path', () => {
+        expect(dryRunPlanFileFor('/tmp/a.js-run/stryker-coverage-preload-123.ts')).toBe('/tmp/a.js-run/stryker-coverage-preload-123.dry-run-plan.json');
+    });
+});
+
+describe('writeDryRunPlan and writeWatchList (real fs)', () => {
+    let root: string;
+
+    beforeEach(async () => {
+        root = await realpath(await mkdtemp(path.join(tmpdir(), 'stryker-plan-write-')));
+    });
+
+    afterEach(async () => {
+        resetFsMocks();
+        await rm(root, { recursive: true, force: true });
+    });
+
+    it('writes the plan as JSON, mode 0600, replacing a planted symlink instead of following it', async () => {
+        const victim = path.join(root, 'victim.json');
+        await fsWriteFile(victim, 'untouched');
+        const file = path.join(root, 'plan.json');
+        await symlink(victim, file);
+        const plan: DryRunPlan = { mode: 'discover', eager: [], candidates: ['/abs/a.ts'], recordFile: '/run/record.json', nonce: 'n1' };
+
+        await writeDryRunPlan(file, plan);
+
+        expect(JSON.parse(await fsReadFile(file, 'utf8'))).toEqual(plan);
+        const stats = await lstat(file);
+        expect(stats.isSymbolicLink()).toBe(false);
+        expect(stats.mode % 0o1000).toBe(0o600);
+        expect(await fsReadFile(victim, 'utf8')).toBe('untouched');
+    });
+
+    it('writes the watch list as JSON entries that keep tabs and newlines in paths, each with its realpath, owner-only', async () => {
+        const file = path.join(root, 'watch.json');
+        const paths = ['/abs/tab\there.ts', '/abs/new\nline.ts', '/abs/plain.ts'];
+        const resolve = async (watched: string): Promise<string> => (watched === '/abs/plain.ts' ? '/real/plain.ts' : watched);
+
+        await writeWatchList(file, paths, resolve);
+
+        expect(JSON.parse(await fsReadFile(file, 'utf8'))).toEqual([
+            { file: '/abs/tab\there.ts', realpath: '/abs/tab\there.ts' },
+            { file: '/abs/new\nline.ts', realpath: '/abs/new\nline.ts' },
+            { file: '/abs/plain.ts', realpath: '/real/plain.ts' },
+        ]);
+        const stats = await lstat(file);
+        expect(stats.mode % 0o1000).toBe(0o600);
+    });
+
+    it('resolves realpaths with the real filesystem by default, and keeps a path that cannot be resolved as its own', async () => {
+        const target = path.join(root, 'target.ts');
+        await fsWriteFile(target, '');
+        const link = path.join(root, 'link.ts');
+        await symlink(target, link);
+        const missing = path.join(root, 'missing.ts');
+        const file = path.join(root, 'watch.json');
+
+        await writeWatchList(file, [link, missing, target]);
+
+        expect(JSON.parse(await fsReadFile(file, 'utf8'))).toEqual([
+            { file: link, realpath: target },
+            { file: missing, realpath: missing },
+            { file: target, realpath: target },
+        ]);
     });
 });
 
@@ -351,16 +421,18 @@ describe('generatePreloadScript from a built package layout', () => {
         await rm(root, { recursive: true, force: true });
     });
 
-    it('reads the prebuilt bundle, substitutes only the eager module list file, and writes a .js preload', async () => {
-        mockReadFile.mockResolvedValue('import "bun:test";\nvar EAGER_MODULES_FILE = __EAGER_MODULES_FILE__;\n// __PRELOAD_LOGIC_PATH__ stays: nothing to fill in');
+    it('reads the prebuilt bundle, substitutes nothing in it, and writes a .js preload with the plan beside it', async () => {
+        mockReadFile.mockResolvedValue('import "bun:test";\n// __PRELOAD_LOGIC_PATH__ stays: nothing to fill in');
+        const plan: DryRunPlan = { mode: 'publish', eager: ['/abs/a.ts'], candidates: null, recordFile: null, nonce: null };
 
-        const result = await generatePreloadScript({ tempDir, coverageFile: path.join(tempDir, 'c.json'), eagerModules: ['/abs/a.ts'] }, '/pkg/dist');
+        const result = await generatePreloadScript({ tempDir, coverageFile: path.join(tempDir, 'c.json'), dryRunPlan: plan }, '/pkg/dist');
 
         expect(result).toBe(path.join(tempDir, `stryker-coverage-preload-${process.pid}.js`));
         expect(mockReadFile.mock.calls[0][0]).toBe('/pkg/dist/templates/coverage-preload.js');
         const [target, content] = mockWriteFile.mock.calls[0] as [string, string];
         expect(target).toBe(result);
-        expect(content).toBe(`import "bun:test";\nvar EAGER_MODULES_FILE = ${JSON.stringify(eagerModulesFileFor(result))};\n// __PRELOAD_LOGIC_PATH__ stays: nothing to fill in`);
+        expect(content).toBe('import "bun:test";\n// __PRELOAD_LOGIC_PATH__ stays: nothing to fill in');
+        expect(mockWriteFile.mock.calls[1][0]).toBe(path.join(tempDir, `stryker-coverage-preload-${process.pid}.dry-run-plan.json`));
     });
 });
 
@@ -379,23 +451,23 @@ describe('cleanupPreloadScript', () => {
         expect(mockUnlink).toHaveBeenCalledWith(preloadPath);
     });
 
-    it('should delete the eager module list beside the preload too', async () => {
+    it('should delete the dry-run plan beside the preload too', async () => {
         mockUnlink.mockResolvedValue(undefined);
 
         const preloadPath = '/tmp/stryker-coverage-preload.ts';
         await cleanupPreloadScript(preloadPath);
 
-        expect(mockUnlink).toHaveBeenCalledWith(eagerModulesFileFor(preloadPath));
+        expect(mockUnlink).toHaveBeenCalledWith('/tmp/stryker-coverage-preload.dry-run-plan.json');
     });
 
-    it('should still delete the eager module list when the preload is already gone', async () => {
+    it('should still delete the dry-run plan when the preload is already gone', async () => {
         mockUnlink.mockRejectedValueOnce(new Error('ENOENT: no such file or directory'));
         mockUnlink.mockResolvedValueOnce(undefined);
 
         const preloadPath = '/tmp/stryker-coverage-preload.ts';
         await cleanupPreloadScript(preloadPath);
 
-        expect(mockUnlink).toHaveBeenCalledWith(eagerModulesFileFor(preloadPath));
+        expect(mockUnlink).toHaveBeenCalledWith(dryRunPlanFileFor(preloadPath));
     });
 
     it('should not throw error if file does not exist', async () => {
@@ -612,17 +684,33 @@ describe('eager-import determinism guard', () => {
     // in the RAW static bucket. If this block is removed, module-level coverage
     // attribution becomes nondeterministic again — do not delete it without
     // reworking coverage-mapper.ts.
-    it('template eagerly imports EAGER_MODULES during coverage collection', async () => {
+    it('template eagerly imports the plan\'s EAGER_MODULES during coverage collection', async () => {
         const templateSource = await Bun.file(new URL('../../src/templates/coverage-preload.ts', import.meta.url)).text();
-        expect(templateSource).toContain('const EAGER_MODULES_FILE: string | null = __EAGER_MODULES_FILE__;');
-        // Whitespace-tolerant: proves the list is read, and the for-loop runs,
-        // only inside the shouldCollectCoverage block (no closing brace may
-        // intervene), so a mutant run never reads the list, without tripping on
-        // a pure reformat of the template.
-        expect(templateSource).toMatch(/if\s*\(shouldCollectCoverage\)\s*\{[^}]*readEagerModules\(EAGER_MODULES_FILE\)[^}]*for\s*\(const modPath of EAGER_MODULES\)/);
+        // The plan is read from the plan variable only outside a mutant run.
+        expect(templateSource).toMatch(/const planFile: string \| undefined = process\.env\[DRY_RUN_PLAN_ENV\];/);
+        expect(templateSource).toMatch(/if\s*\(planFile !== undefined && !activeMutant\)\s*\{[^}]*readDryRunPlan\(planFile\)/);
+        // Whitespace-tolerant: proves the list is taken from the plan, and the
+        // for-loop runs, only inside the coverage-collection block (no closing
+        // brace may intervene), so a mutant run never imports it, without
+        // tripping on a pure reformat of the template.
+        expect(templateSource).toMatch(/if\s*\(shouldCollectCoverage && plan !== null\)\s*\{[^}]*const EAGER_MODULES: string\[\] = plan\.eager;[^}]*for\s*\(const modPath of EAGER_MODULES\)/);
         expect(templateSource).toContain('await import(modPath);');
-        // Declared once and read once: nothing outside that block touches the list.
-        expect(templateSource.match(/\bEAGER_MODULES_FILE\b/g)).toHaveLength(2);
+        // Read once: nothing outside that block touches the list.
+        expect(templateSource.match(/\bplan\.eager\b/g)).toHaveLength(1);
+    });
+
+    it('template stops before any test when the plan cannot be read, with the M-plan line', async () => {
+        const templateSource = await Bun.file(new URL('../../src/templates/coverage-preload.ts', import.meta.url)).text();
+        // The catch of the plan read prints the line and exits, with nothing but comments in between.
+        const start = templateSource.indexOf('plan = readDryRunPlan(planFile);');
+        const end = templateSource.indexOf('process.exit(1);', start);
+        expect(start).toBeGreaterThan(-1);
+        expect(end).toBeGreaterThan(start);
+        const statements = templateSource.slice(start, end).split('\n').map(text => text.trim()).filter(text => text !== '' && !text.startsWith('//'));
+        expect(statements).toHaveLength(3);
+        expect(statements.slice(0, 2)).toEqual(['plan = readDryRunPlan(planFile);', '} catch (error) {']);
+        expect(statements[2]).toStartWith('preloadFs.writeSync(2, `');
+        expect(statements[2]).toContain('formatDryRunPlanMessage(planFile, error instanceof Error ? error.message : String(error))');
     });
 });
 

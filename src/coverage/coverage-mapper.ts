@@ -557,9 +557,7 @@ function buildMappedCoverage(
     }
 
     const perTest = nonEmptyTests(creditedByName, orphaned.length > 0);
-    if(orphaned.length > 0) {
-        creditOrphanedHits(orphaned, staticCounts, perTest);
-    }
+    creditOrphanedHits(orphaned, staticCounts, perTest);
     return { 'static': staticCounts, perTest };
 }
 
@@ -609,15 +607,11 @@ function holdsAny(counts: Record<string, number>, mutantIds: ReadonlySet<string>
     return false;
 }
 
-/**
- * Add orphaned keys' hits to the first bucket holding each mutant: `static`, else
- * the first test in `perTest` order. See {@link buildMappedCoverage}.
- */
-function creditOrphanedHits(
-    orphaned: readonly Record<string, number>[],
+/** Each mutant's first bucket: `static` if it holds the mutant, else the first test in `perTest` order that does. */
+function firstHolders(
     staticCounts: Record<string, number>,
     perTest: Record<string, Record<string, number>>
-): void {
+): Map<string, Record<string, number>> {
     const firstHolder = new Map<string, Record<string, number>>();
     for(const counts of [staticCounts, ...Object.values(perTest)]) {
         for(const mutantId of Object.keys(counts)) {
@@ -626,7 +620,22 @@ function creditOrphanedHits(
             }
         }
     }
+    return firstHolder;
+}
+
+/**
+ * Add orphaned keys' hits to the first bucket holding each mutant: `static`, else
+ * the first test in `perTest` order. See {@link buildMappedCoverage}. The buckets
+ * are indexed at the first orphaned key, so a run with none (most runs) costs nothing.
+ */
+function creditOrphanedHits(
+    orphaned: readonly Record<string, number>[],
+    staticCounts: Record<string, number>,
+    perTest: Record<string, Record<string, number>>
+): void {
+    let firstHolder: Map<string, Record<string, number>> | undefined;
     for(const counts of orphaned) {
+        firstHolder ??= firstHolders(staticCounts, perTest);
         for(const mutantId of Object.keys(counts)) {
             const holder = firstHolder.get(mutantId);
             if(holder) {

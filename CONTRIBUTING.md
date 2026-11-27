@@ -90,6 +90,21 @@ and the child fell back to the timer watchdog. The orphan integration test in th
 through that fallback (more slowly), so this script is the check that the lifeline itself works on
 a given machine. See [Orphan prevention](docs/internals.md#orphan-prevention).
 
+## Checking that a stopped campaign saves nothing
+
+```bash
+bun run build && bun scripts/release-gates/abort-through-core.ts
+```
+
+A release gate for the mutant-run witness, run against the installed `@stryker-mutator/core` and the
+built plugin in `dist/`. In a temporary project it runs one normal `stryker run` (concurrency 2,
+`incremental`, a JSON report, one file whose mutants are NoCoverage), then a forced one in which a
+test loads, through a package, a mutated file the dry run left out. It passes when the second run
+exits with code 1 and prints the witness's message, and the first run's JSON report and incremental
+file are byte for byte unchanged. It prints `PASS` or `FAIL` with each check and exits 0 or 1, in
+about 2 s. It is a script, not a test, because it needs the built plugin, which the mutation run's
+sandbox does not copy. See [The witness in mutant runs](docs/internals.md#the-witness-in-mutant-runs).
+
 ## `// Stryker disable` comments
 
 A `// Stryker disable` comment in `src/` is only for a genuinely equivalent mutant, with an

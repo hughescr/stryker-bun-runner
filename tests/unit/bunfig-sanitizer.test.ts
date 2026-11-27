@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import { parse } from 'smol-toml';
-import { generateSanitizedBunfig, cleanupSanitizedBunfig, readBunfigTestPreloads, readBunfigTestRoot, type DroppedBunfigKey } from '../../src/utils/bunfig-sanitizer.js';
+import { bunfigScanProblem, generateSanitizedBunfig, cleanupSanitizedBunfig, readBunfigForScan, readBunfigTestPreloads, readBunfigTestRoot, type DroppedBunfigKey } from '../../src/utils/bunfig-sanitizer.js';
 import * as privateTempDir from '../../src/utils/private-temp-dir.js';
 import { mockMkdir, mockReadFile, mockWriteFile, mockUnlink, resetFsMocks } from '../test-preload.js';
 
@@ -695,6 +695,61 @@ describe('readBunfigTestPreloads', () => {
         mockReadFile.mockResolvedValue('[test]\npreload = "./setup.ts"\n');
         expect(await readBunfigTestPreloads('/project', 'config/ci.toml')).toEqual(['/project/setup.ts']);
         expect(mockReadFile.mock.calls.at(-1)?.[0]).toBe('/project/config/ci.toml');
+    });
+});
+
+describe('bunfigScanProblem: the bunfig settings the import scan does not model', () => {
+    it.each([
+        ['no bunfig at all', {}],
+        ['the settings bun test ignores or that change nothing that loads', { preload: ['./top.ts'], smol: true, logLevel: 'debug', telemetry: false, env: false, console: { depth: 3 }, serve: { port: 3000 }, install: { exact: true }, run: { bun: true }, conditions: ['custom'] }],
+        ['the [test] keys the sanitized bunfig forwards and that change nothing that loads', { test: { preload: ['./setup.ts'], root: 'tests', timeout: 5, smol: true, randomize: true, seed: 3 } }],
+        ['[test] keys the sanitized bunfig drops', { test: { coverage: true, retry: 2, conditions: ['custom'], reporter: { junit: 'x.xml' } } }],
+        ['an empty [loader]', { loader: {} }],
+        ['an empty pathIgnorePatterns', { test: { pathIgnorePatterns: [] } }],
+        ['define values bun reads as literals', { define: { 'process.env.A': '"x"', B: '\'y\'', C: '1', D: 'true', E: 'null', F: 'undefined' } }],
+        ['define values that are single-quoted strings of any length, empty included', { define: { A: '\'\'', B: '\'abc\'', C: '\'two words\'' } }],
+    ])('has none for %s', (_label, config) => {
+        expect(bunfigScanProblem(config)).toBeUndefined();
+    });
+
+    it.each([
+        ['a [loader] entry', { loader: { '.fixture': 'js' } }, 'the bunfig\'s [loader] maps file extensions to loaders, which the import scan does not model'],
+        ['a loader that is not a table', { loader: 'js' }, 'the bunfig\'s [loader] maps file extensions to loaders, which the import scan does not model'],
+        ['a define that puts an identifier in place of a name', { define: { 'process.env.A': '"x"', LOADER: 'require' } }, 'the bunfig\'s define replaces "LOADER" with "require", an expression the import scan does not model'],
+        ['a define that ends in a single-quoted string but starts as an expression', { define: { LOADER: 'process.env.LOADER || \'./x.cjs\'' } }, 'the bunfig\'s define replaces "LOADER" with "process.env.LOADER || \'./x.cjs\'", an expression the import scan does not model'],
+        ['a define that starts with a single-quoted string and goes on as an expression', { define: { LOADER: '\'a\' + require(\'./x.cjs\')' } }, 'the bunfig\'s define replaces "LOADER" with "\'a\' + require(\'./x.cjs\')", an expression the import scan does not model'],
+        ['a define whose value is a JSON object', { define: { O: '{"a":1}' } }, String.raw`the bunfig's define replaces "O" with "{\"a\":1}", an expression the import scan does not model`],
+        ['a define whose value is a JSON array', { define: { L: '[1]' } }, 'the bunfig\'s define replaces "L" with "[1]", an expression the import scan does not model'],
+        ['a define value that is not a string', { define: { N: 1 } }, 'the bunfig\'s define replaces "N" with 1, an expression the import scan does not model'],
+        ['a define that is not a table', { define: 'x' }, 'the bunfig\'s define replaces "define" with "x", an expression the import scan does not model'],
+        ['jsx', { jsx: 'react-jsx' }, 'the bunfig sets jsx, which chooses the JSX runtime the tests import, and the import scan does not read the bunfig'],
+        ['jsxImportSource', { jsxImportSource: 'preact' }, 'the bunfig sets jsxImportSource, which chooses the JSX runtime the tests import, and the import scan does not read the bunfig'],
+        ['jsxFactory', { jsxFactory: 'h' }, 'the bunfig sets jsxFactory, which chooses the JSX runtime the tests import, and the import scan does not read the bunfig'],
+        ['jsxFragment', { jsxFragment: 'Fragment' }, 'the bunfig sets jsxFragment, which chooses the JSX runtime the tests import, and the import scan does not read the bunfig'],
+        ['[test].pathIgnorePatterns', { test: { pathIgnorePatterns: ['tests/b*'] } }, 'the bunfig\'s [test].pathIgnorePatterns makes bun skip matching test files even when the runner names them, and the runner does not reproduce bun\'s matching'],
+        ['a single pathIgnorePatterns string', { test: { pathIgnorePatterns: 'tests/b*' } }, 'the bunfig\'s [test].pathIgnorePatterns makes bun skip matching test files even when the runner names them, and the runner does not reproduce bun\'s matching'],
+        ['a top-level key the runner does not know', { plugins: ['./p.ts'] }, 'the bunfig sets "plugins", which the import scan does not know, so it cannot tell whether it changes what the tests load or how their imports resolve'],
+    ])('names %s', (_label, config, problem) => {
+        expect(bunfigScanProblem(config)).toBe(problem);
+    });
+});
+
+describe('readBunfigForScan', () => {
+    afterEach(() => {
+        resetFsMocks();
+    });
+
+    it('reads the bunfig once for the preloads and the reason not to scan', async () => {
+        mockReadFile.mockResolvedValue('[test]\npreload = "./setup.ts"\n\n[loader]\n".fixture" = "js"\n');
+
+        expect(await readBunfigForScan('/project')).toEqual({ preloads: ['/project/setup.ts'], problem: 'the bunfig\'s [loader] maps file extensions to loaders, which the import scan does not model' });
+        expect(mockReadFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('has no reason and no preloads without a bunfig', async () => {
+        mockReadFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+        expect(await readBunfigForScan('/project')).toEqual({ preloads: [], problem: undefined });
     });
 });
 

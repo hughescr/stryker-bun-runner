@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import { buildPreloadBundle } from '../../scripts/build-preload.js';
-import { generatePreloadScript } from '../../src/coverage/preload-generator.js';
-import { HIT_LIMIT_TOKEN_ENV } from '../../src/coverage/preload-logic.js';
+import { dryRunPlanFileFor, generatePreloadScript } from '../../src/coverage/preload-generator.js';
+import { DRY_RUN_PLAN_ENV, HIT_LIMIT_TOKEN_ENV } from '../../src/coverage/preload-logic.js';
 import { resetFsMocks } from '../test-preload.js';
 
 /** A module the preload must import eagerly: its top-level code runs before any test, so it records into the static bucket. */
@@ -64,7 +64,8 @@ describe('prebuilt single-file preload (real bun child)', () => {
             expect(specifier === 'bun:test' || !/^[./]/.test(specifier)).toBe(true);
         }
         expect(code).not.toContain('__PRELOAD_LOGIC_PATH__');
-        expect(code.split('__EAGER_MODULES_FILE__')).toHaveLength(2);
+        // The load sensors are inlined with the rest of the logic.
+        expect(code).toContain('function installLoadSensors(');
     });
 
     test('collects coverage in a child when generated from the built layout and loaded as JavaScript', async () => {
@@ -76,7 +77,7 @@ describe('prebuilt single-file preload (real bun child)', () => {
         // None of a surrounding Stryker run's settings (sync port, active mutant, ...) may reach the child.
         const plainEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('__STRYKER')));
         const preloadPath = await generatePreloadScript(
-            { tempDir: path.join(work, 'preload'), coverageFile, eagerModules: [eagerPath] },
+            { tempDir: path.join(work, 'preload'), coverageFile, dryRunPlan: { mode: 'publish', eager: [eagerPath], candidates: null, recordFile: null, nonce: null } },
             path.join(root, 'dist')
         );
         await writeFile(eagerPath, EAGER_MODULE);
@@ -84,7 +85,7 @@ describe('prebuilt single-file preload (real bun child)', () => {
 
         const child = Bun.spawn([process.execPath, 'test', '--preload', preloadPath, 'preload-bundle.test.ts'], {
             cwd:    work,
-            env:    { ...plainEnv, __STRYKER_COVERAGE_FILE__: coverageFile, [HIT_LIMIT_TOKEN_ENV]: 'secret-token' },
+            env:    { ...plainEnv, __STRYKER_COVERAGE_FILE__: coverageFile, [HIT_LIMIT_TOKEN_ENV]: 'secret-token', [DRY_RUN_PLAN_ENV]: dryRunPlanFileFor(preloadPath) },
             stdout: 'pipe',
             stderr: 'pipe',
         });

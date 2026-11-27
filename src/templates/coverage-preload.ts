@@ -13,10 +13,22 @@ import {
     installHitLimit,
     HIT_LIMIT_TOKEN_ENV,
     SYNC_TOKEN_ENV,
+    DRY_RUN_PLAN_ENV,
+    WATCH_LIST_ENV,
+    readDryRunPlan,
+    formatDryRunPlanMessage,
+    describeImportError,
+    buildDryRunRecord,
+    mergeDryRunRecords,
+    readEarlierRecord,
+    writePrivateFileAtomically,
+    startLoadSensors,
+    moduleCache,
+    instrumentedCodeHasRun,
+    setUpWitness,
     serializeCoverageData,
     StaticGapTracker,
     writeCoverageToFile,
-    readEagerModules,
     guardAgainstOrphaning,
     orphanDebugLog,
     awaitRunnerReady,
@@ -27,7 +39,9 @@ import {
     preloadEpochNow,
     preloadFs,
     type StrykerNamespace,
-    type LateHitEntry
+    type LateHitEntry,
+    type DryRunPlan,
+    type LoadSensors
 } from '__PRELOAD_LOGIC_PATH__';
 
 // Opt-in timings for STRYKER_BUN_PROFILE (the runner sets PRELOAD_TIMINGS_ENV on a
@@ -83,24 +97,15 @@ interface StrykerGlobal {
     }
 }
 
-// Eager modules list file — placeholder replaced at generation time with the absolute path (a JSON
-// string literal) of the file holding a sorted JSON array of absolute paths to all source files
-// being mutated, or null when there are none.  Importing each module here (before any test code
-// runs, while strykerGlobal.currentTestId is undefined) ensures that all module-level top-level code
-// is executed in the "static" coverage bucket rather than the "perTest" bucket of whichever test
-// happened to trigger the first import.  This makes coverage collection deterministic across runs.
-// The list is a separate file, read in Section 3 only when collecting coverage, so the mutant runs
-// (every other child) do not parse a list whose length grows with the number of mutated files.
-// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Placeholder replaced at generation time; value is always a JSON string literal or null
-const EAGER_MODULES_FILE: string | null = __EAGER_MODULES_FILE__;
-
 // Get environment variables
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
 const config = getPreloadConfig();
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Config from placeholder import
 const { syncPort, syncToken, coverageFile, activeMutant, hitLimit, hitLimitToken } = config;
-// Hide the hit-limit token from the test files: anything that can read it
-// could print a sentinel the runner accepts. See formatHitLimitSentinel.
+// Hide the hit-limit token from the test files, so that their output cannot carry a
+// sentinel the runner accepts by accident. See formatHitLimitSentinel. This is no
+// defence against project code set on forging one (a project preload that runs
+// before this one reads the environment first); it need not be.
 // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- HIT_LIMIT_TOKEN_ENV from placeholder import
 delete process.env[HIT_LIMIT_TOKEN_ENV];
 // Likewise the sync token: only this preload dials the sync server, so the test
@@ -108,10 +113,46 @@ delete process.env[HIT_LIMIT_TOKEN_ENV];
 // [test].preload scripts load before this one, though, and can read both tokens.
 // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- SYNC_TOKEN_ENV from placeholder import
 delete process.env[SYNC_TOKEN_ENV];
+// The dry-run plan and the mutant-run watch list are this preload's alone too: a
+// run of this runner inside the tests must not find the outer run's files.
+// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- DRY_RUN_PLAN_ENV from placeholder import
+const planFile: string | undefined = process.env[DRY_RUN_PLAN_ENV];
+// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- DRY_RUN_PLAN_ENV from placeholder import
+delete process.env[DRY_RUN_PLAN_ENV];
+// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- WATCH_LIST_ENV from placeholder import
+const watchListFile: string | undefined = process.env[WATCH_LIST_ENV];
+// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- WATCH_LIST_ENV from placeholder import
+delete process.env[WATCH_LIST_ENV];
+
+// The dry-run plan (DryRunPlan in src/coverage/dry-run-plan.ts): which files to import
+// before the tests (publish), or a plain run that observes what the tests load (discover).
+// Only a dry-run child gets one; with none, nothing is imported and no sensor installed,
+// which is what every mutant run gets. The plan is a file of its own, not part of this
+// preload, so the mutant runs (every other child) never parse a list whose length grows
+// with the number of mutated files. A plan that cannot be read or is malformed stops the
+// child before any test: running the tests with nothing imported first would publish
+// coverage the runner did not ask for.
+let plan: DryRunPlan | null = null;
+if(planFile !== undefined && !activeMutant) {
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
+        plan = readDryRunPlan(planFile);
+    } catch (error) {
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- from placeholder import
+        preloadFs.writeSync(2, `${formatDryRunPlanMessage(planFile, error instanceof Error ? error.message : String(error))}\n`);
+        // eslint-disable-next-line n/no-process-exit, unicorn/no-process-exit -- no test may run without the plan
+        process.exit(1);
+    }
+}
+// A discovery run is a natural run of the tests: started without the inspector or the sync
+// server, it waits for nobody, imports nothing first, and collects coverage (for the ids it
+// reaches) whether or not it was given a coverage file to write.
+// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- DryRunPlan from placeholder import
+const discovering = plan?.mode === 'discover';
 
 // Skip coverage collection during mutant runs (only need pass/fail)
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
-const shouldCollectCoverage = shouldCollect(config);
+const shouldCollectCoverage: boolean = shouldCollect(config) || discovering;
 
 // ============================================================================
 // Section 1: WebSocket Sync (receive test start events)
@@ -211,7 +252,8 @@ let currentFilePrefix = '';
 // All of that is awaitRunnerReady's (preload-logic); keep this a bare call, with
 // no timer, sleep or race of its own (tests/unit/preload-logic.test.ts checks).
 // The socket is kept open for the drain handshake only when collecting coverage.
-if(syncPort) {
+// A discovery run has no runner to wait for (it is started without the sync server).
+if(syncPort && !discovering) {
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
     // A missing token dials a path no sync server serves, so the wait fails loudly.
     ws = await awaitRunnerReady({ syncPort, syncToken: syncToken ?? '', keepOpen: shouldCollectCoverage });
@@ -233,46 +275,109 @@ const gapTracker = new StaticGapTracker(mutantCoverage);
 
 // Set active mutant for mutant runs
 if(activeMutant) {
+    // The witness (setUpWitness) must not claim a load the mutant may have caused: if a
+    // project preload already ran instrumented code, the mutant may have run with it.
+    // Read before setActiveMutant, which sets the field a header would have set.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
+    const instrumentedBefore = watchListFile !== undefined && instrumentedCodeHasRun(strykerGlobal);
     // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
     setActiveMutant(strykerGlobal, activeMutant);
+    // The witness: with a watch list (files the dry run neither imported nor saw load), the
+    // first execution of the mutant looks them up in the module cache and reports any found
+    // on one line signed with the run's token. The list is read here, once, before any test.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
+    const onFirstHit: (() => void) | undefined = watchListFile !== undefined && hitLimitToken
+        ? setUpWitness({ file: watchListFile, token: hitLimitToken, disarmed: instrumentedBefore, cache: moduleCache() })
+        : undefined;
     // Stryker's infinite-loop protection: arm the instrumenter's hit limit before any
     // instrumented code loads. One bun child runs one mutant, so the count starts at 0
     // here and never needs resetting. See installHitLimit. Armed only with the
-    // run's token: without it the runner could not recognise the report.
-    if(hitLimit !== undefined && hitLimitToken) {
+    // run's token: without it the runner could not recognise the report. A witness
+    // without a hit limit is armed with an infinite one, which only counts.
+    if(hitLimitToken && (hitLimit !== undefined || onFirstHit !== undefined)) {
         // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
-        installHitLimit(strykerGlobal, hitLimit, hitLimitToken);
+        installHitLimit(strykerGlobal, hitLimit ?? Number.POSITIVE_INFINITY, hitLimitToken, undefined, onFirstHit);
     }
 }
 
 // ============================================================================
 // Section 3: Eager Module Imports (deterministic static coverage)
 // ============================================================================
-// Force all src modules to execute their top-level code during preload,
-// while strykerGlobal.currentTestId is undefined.  Module-level mutants
-// then deterministically record to the `static` bucket instead of the
-// `perTest` entry of whichever test happened to trigger the import first.
+// Import the plan's files (L) during preload, while strykerGlobal.currentTestId
+// is undefined, so their module-level mutants deterministically record to the
+// `static` bucket instead of the `perTest` entry of whichever test happened to
+// trigger the import first.
+//
+// When the plan watches candidates (the files of the eager list outside L, or all of
+// it in a discovery run), the load sensors are installed first (src/coverage/load-sensors.ts),
+// so candidates loaded by the imports below, by the test files or inside tests are
+// seen, and the record says when. They change nothing the tests or the coverage see.
 //
 // This block is skipped during mutant runs (shouldCollectCoverage is false)
 // so mutant runs do not pay the startup cost of importing every source file,
-// or of reading the list.
-if(shouldCollectCoverage) {
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
-    const EAGER_MODULES: string[] = await readEagerModules(EAGER_MODULES_FILE);
+// or of reading the plan.
+let sensors: LoadSensors | null = null;
+const eagerFailures: { file: string, error: string }[] = [];
+if(shouldCollectCoverage && plan !== null) {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- Placeholder import replaced at runtime
+    sensors = plan.candidates === null ? null : startLoadSensors(plan.candidates, strykerGlobal, () => strykerGlobal.currentTestId ?? null);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- DryRunPlan from placeholder import
+    const EAGER_MODULES: string[] = plan.eager;
     for(const modPath of EAGER_MODULES) {
         try {
             // eslint-disable-next-line no-await-in-loop -- Sequential eager imports are intentional; parallel import would race on module-level side effects
             await import(modPath);
         } catch(err) {
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
+            eagerFailures.push({ file: modPath, error: describeImportError(err) });
             // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- err.message may exist at runtime
             console.warn(`[Stryker] Eager import failed for ${modPath}:`, err);
         }
     }
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- from placeholder import
+    sensors?.markEagerEnd();
     if(timings) {
         timings['at.eagerImported'] = nowEpoch();
         timings.eagerModules = EAGER_MODULES.length;
     }
+} else if(timings) {
+    // A profiled dry run with nothing to import first gets no plan: it imported 0 files, now.
+    timings['at.eagerImported'] = nowEpoch();
+    timings.eagerModules = 0;
 }
+// Test attempts begun, counted by this preload's beforeEach (retries included): a
+// discovery run's record carries it, for the runner to compare with bun's pass count.
+let startedTests = 0;
+
+/** Write the plan's record (src/coverage/dry-run-plan.ts), if it names a file. Never throws. */
+const writeDryRunRecord = () => {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- DryRunPlan from placeholder import
+    if(plan === null || plan.recordFile === null) {
+        return;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- DryRunPlan from placeholder import
+    const recordFile: string = plan.recordFile;
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- Placeholder import replaced at runtime
+        const report = sensors === null ? null : sensors.finish();
+        if(timings && report !== null) {
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- from placeholder import
+            timings['ms.sensors'] = report.sensorMs;
+        }
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- Placeholder import replaced at runtime
+        const record = buildDryRunRecord(plan, { sensors: report, eagerFailures, startedTests, coverage: strykerGlobal.mutantCoverage });
+        // Under --isolate this preload runs again for each test file, in the same process: a record
+        // of this launch (its nonce) that an earlier file's evaluation wrote is merged into, so that
+        // the record covers the whole launch. Without --isolate the read finds no file.
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
+        const merged = mergeDryRunRecords(readEarlierRecord(recordFile), record);
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
+        writePrivateFileAtomically(recordFile, JSON.stringify(merged));
+    } catch (error) {
+        // One self-contained line, like the coverage write's: the runner surfaces '[Stryker Coverage]' lines.
+        console.error(`[Stryker Coverage] Failed to write the dry-run record to ${recordFile}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+};
 
 // ============================================================================
 // Section 4: Coverage Writing Logic
@@ -312,6 +417,7 @@ const writeCoverageData = () => {
 if(shouldCollectCoverage) {
     beforeEach(() => {
         const hookStart = timings ? performance.now() : 0;
+        startedTests++;
         // Assign a stable, per-file test ID by combining the normalized test
         // file path with a per-file counter.
         //
@@ -402,7 +508,9 @@ if(shouldCollectCoverage) {
         // WORKER PROCESS (empirically verified — Bun runs multiple test files
         // sequentially in one worker sharing this preload module instance), so
         // this is the single final opportunity to detect trailing bleed before
-        // coverage is written below.
+        // coverage is written below. Under --isolate bun evaluates this preload,
+        // and runs this hook, once per test file instead (measured on bun 1.4.5):
+        // the coverage file is appended to, and the dry-run record merged, each time.
         //
         // LIMITATION: this only sees hits that execute before afterAll itself
         // runs. A queued timer or promise continuation that is still pending
@@ -431,6 +539,10 @@ if(shouldCollectCoverage) {
         writeCoverageData();
         // Clear the accumulator now that it has been written out.
         lateHits.length = 0;
+        // The plan's record goes out next, still before the wait below and for the same
+        // reason: the sensors' last look and the record are final before anything a
+        // stray timer does during that wait. In a discovery run this is the only output.
+        writeDryRunRecord();
 
         // ====================================================================
         // Inspector-stream drain handshake

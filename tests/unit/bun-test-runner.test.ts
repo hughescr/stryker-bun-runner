@@ -12,7 +12,7 @@ import type { StrykerOptions } from '@stryker-mutator/api/core';
 import type { Logger } from '@stryker-mutator/api/logging';
 import { DryRunStatus, MutantRunStatus, TestStatus } from '@stryker-mutator/api/test-runner';
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn, jest } from 'bun:test';
-import { BunTestRunner } from '../../src/bun-test-runner.js';
+import { awaitChildExit, BunTestRunner, CHILD_EXIT_WAIT_MS } from '../../src/bun-test-runner.js';
 import * as coverageCollector from '../../src/coverage/collector.js';
 import * as coverageMapper from '../../src/coverage/coverage-mapper.js';
 import * as preloadGenerator from '../../src/coverage/preload-generator.js';
@@ -1054,11 +1054,9 @@ describe('BunTestRunner', () => {
             expect(resolveEagerModulesFromGlobsSpy).toHaveBeenCalledWith(mutateGlobs);
         });
 
-        it('should pass eagerModules to generatePreloadScript', async () => {
+        it('should generate the preload without a plan: the dry run writes one for each of its runs', async () => {
             mockGeneratePreloadScript.mockResolvedValue('/tmp/preload.ts');
-            const eagerModules = ['/abs/src/a.ts', '/abs/src/b.ts'];
-
-            resolveEagerModulesFromGlobsSpy.mockResolvedValue(eagerModules);
+            resolveEagerModulesFromGlobsSpy.mockResolvedValue(['/abs/src/a.ts', '/abs/src/b.ts']);
 
             const runner = new BunTestRunner(mockLogger, {
                 mutate: ['src/**/*.ts'],
@@ -1066,26 +1064,65 @@ describe('BunTestRunner', () => {
 
             await runner.init();
 
-            expect(mockGeneratePreloadScript).toHaveBeenCalledWith(
-                expect.objectContaining({
-                    eagerModules,
-                })
-            );
+            expect(mockGeneratePreloadScript).toHaveBeenCalledTimes(1);
+            expect(mockGeneratePreloadScript.mock.calls[0][0]).toEqual({ tempDir: expectedRunTempDir(), coverageFile: expect.stringMatching(/coverage-\d+\.json$/) });
         });
 
-        it('should use empty eagerModules when options.mutate is undefined', async () => {
+        it('should give the dry-run child the plan of earlier versions\' run with every eager module (bun.alwaysImport \'all\'), and a mutant run none', async () => {
             mockGeneratePreloadScript.mockResolvedValue('/tmp/preload.ts');
+            resolveEagerModulesFromGlobsSpy.mockResolvedValue(['/abs/src/a.ts', '/abs/src/b.ts']);
+            const writePlanSpy = spyOn(preloadGenerator, 'writeDryRunPlan').mockResolvedValue(undefined);
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+            mockRunBunTests.mockImplementation((options: any) => {
+                if(options.onInspectorReady) {
+                    options.onInspectorReady('ws://127.0.0.1:6499/inspector');
+                }
+                return Promise.resolve({ exitCode: 0, stdout: '✓ test [0.12ms]\n 1 pass', stderr: '', timedOut: false });
+            });
+            mockCollectCoverage.mockResolvedValue(undefined);
+            const runner = new BunTestRunner(mockLogger, { bun: { alwaysImport: 'all' } } as unknown as StrykerOptions);
 
+            await runner.init();
+            await runner.dryRun();
+            await runner.mutantRun({
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock object
+                activeMutant:    { id: '1' } as any,
+                sandboxFileName: 'sandbox',
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test uses simplified mock data
+            } as any);
+
+            expect(writePlanSpy).toHaveBeenCalledTimes(1);
+            // The launch's own plan, in the preload's directory.
+            const planFile = writePlanSpy.mock.calls[0][0];
+            expect(planFile).toMatch(/^\/tmp\/dry-run-plan-\d+-[0-9a-f]{16}\.json$/);
+            expect(writePlanSpy.mock.calls[0][1]).toEqual({
+                mode: 'publish', eager: ['/abs/src/a.ts', '/abs/src/b.ts'], candidates: null, recordFile: expect.stringMatching(/dry-run-record-\d+-[0-9a-f]{16}\.json$/), nonce: expect.stringMatching(/^[0-9a-f]{32}$/),
+            });
+            const calls = mockRunBunTests.mock.calls as unknown as [{ dryRunPlan?: string, activeMutant?: string }][];
+            expect(calls[0][0].dryRunPlan).toBe(planFile);
+            expect(calls.at(-1)![0]).toMatchObject({ activeMutant: '1' });
+            expect(calls.at(-1)![0].dryRunPlan).toBeUndefined();
+        });
+
+        it('should give the dry-run child no plan when mutate matches nothing: none is needed to import nothing', async () => {
+            mockGeneratePreloadScript.mockResolvedValue('/tmp/preload.ts');
+            const writePlanSpy = spyOn(preloadGenerator, 'writeDryRunPlan').mockResolvedValue(undefined);
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+            mockRunBunTests.mockImplementation((options: any) => {
+                if(options.onInspectorReady) {
+                    options.onInspectorReady('ws://127.0.0.1:6499/inspector');
+                }
+                return Promise.resolve({ exitCode: 0, stdout: '✓ test [0.12ms]\n 1 pass', stderr: '', timedOut: false });
+            });
+            mockCollectCoverage.mockResolvedValue(undefined);
             const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
 
             await runner.init();
+            await runner.dryRun();
 
             expect(resolveEagerModulesFromGlobsSpy).toHaveBeenCalledWith([]);
-            expect(mockGeneratePreloadScript).toHaveBeenCalledWith(
-                expect.objectContaining({
-                    eagerModules: [],
-                })
-            );
+            expect(writePlanSpy).not.toHaveBeenCalled();
+            expect((mockRunBunTests.mock.calls as unknown as [{ dryRunPlan?: string }][])[0][0].dryRunPlan).toBeUndefined();
         });
 
         it('should cache eagerModules and only call resolveEagerModulesFromGlobs once', async () => {
@@ -1159,7 +1196,7 @@ describe('BunTestRunner', () => {
                 glob.resolve(['/abs/src/a.ts']);
                 await initDone;
 
-                expect(mockGeneratePreloadScript).toHaveBeenCalledWith(expect.objectContaining({ eagerModules: ['/abs/src/a.ts'] }));
+                expect(mockGeneratePreloadScript).toHaveBeenCalledTimes(1);
                 // One discovery serves init's pre-warm and the later runs: still a single glob.
                 expect(discoverTestFilesSpy).toHaveBeenCalledTimes(1);
             });
@@ -1865,6 +1902,24 @@ tests/example.test.ts:
             }
         });
 
+        it('redacts the inspector address and the sync token from the whole stderr before taking its tail, on an inspector timeout', async () => {
+            mockRunBunTests.mockImplementation(() => Promise.resolve({
+                exitCode: 1,
+                stdout:   '',
+                stderr:   `Listening: ws://127.0.0.1:6499/${'k'.repeat(1200)} https://debug.bun.sh/#127.0.0.1:6499/abc\nsync /sync/run-token closed\n`,
+                timedOut: false,
+            }));
+
+            const runner = new BunTestRunner(mockLogger, { bun: { inspectorTimeout: 100 } } as unknown as StrykerOptions);
+            await runner.init();
+
+            expect(await runner.dryRun()).toEqual({
+                status:       DryRunStatus.Error,
+                errorMessage: 'Timeout waiting for inspector URL after 100ms (raise bun.inspectorTimeout if bun is slow to start); bun test exit code 1; '
+                  + 'last stderr: Listening: ws://127.0.0.1:6499/[redacted] https://debug.bun.sh/#[redacted]\nsync /sync/[redacted] closed',
+            });
+        });
+
         it('says so explicitly when the inspector-timeout child produced no stderr', async () => {
             jest.useFakeTimers();
             try {
@@ -2047,6 +2102,28 @@ tests/example.test.ts:
             if(result.status === DryRunStatus.Error) {
                 expect(result.errorMessage).toBe('Failed to connect to Bun inspector: Connection refused; last stderr: (empty)');
             }
+        });
+
+        it('redacts the inspector address and the sync token from the whole stderr before taking its tail, on a connection failure', async () => {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+            mockRunBunTests.mockImplementation((options: any) => {
+                options.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                return Promise.resolve({
+                    exitCode: 1,
+                    stdout:   '',
+                    stderr:   `Listening: ws://127.0.0.1:6499/${'k'.repeat(1200)} https://debug.bun.sh/#127.0.0.1:6499/abc\nsync /sync/run-token closed\n`,
+                    timedOut: false,
+                });
+            });
+            mockInspectorClient.connect.mockRejectedValue(new Error('Connection refused'));
+
+            const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+            await runner.init();
+
+            expect(await runner.dryRun()).toEqual({
+                status:       DryRunStatus.Error,
+                errorMessage: 'Failed to connect to Bun inspector: Connection refused; last stderr: Listening: ws://127.0.0.1:6499/[redacted] https://debug.bun.sh/#[redacted]\nsync /sync/[redacted] closed',
+            });
         });
 
         it('says the stderr tail may be cut short when the child it waited for after a connection failure left its output open', async () => {
@@ -4341,7 +4418,8 @@ tests/example.test.ts:
                 expect(result.status).toBe(DryRunStatus.Error);
                 if(result.status === DryRunStatus.Error) {
                     // Names the file it looked for, the consequence, and the likely causes.
-                    expect(result.errorMessage).toMatch(/stryker-bun-runner-\d+-[0-9a-f]{8}-\d+-[0-9a-f]{16}-\d+\/coverage-\d+\.json/);
+                    // The launch's own coverage file, in the run directory.
+                    expect(result.errorMessage).toMatch(/stryker-bun-runner-\d+-[0-9a-f]{8}-\d+-[0-9a-f]{16}-\d+\/coverage-\d+-[0-9a-f]{16}\.json/);
                     expect(result.errorMessage).toContain('full test suite for every mutant');
                     expect(result.errorMessage).toContain('preload');
                     expect(result.errorMessage).toContain('not writable');
@@ -4742,6 +4820,65 @@ tests/example.test.ts:
                 }
             });
 
+            it('waits, on a path that throws while the child runs, for the aborted child to exit before its coverage file is removed', async () => {
+                const order: string[] = [];
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+                mockRunBunTests.mockImplementation((options: any) => new Promise((resolve) => {
+                    options.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                    (options.signal as AbortSignal).addEventListener('abort', () => {
+                        // The child dies a moment after the abort, as process-runner's kill makes it.
+                        setTimeout(() => {
+                            order.push('child exited');
+                            resolve({ exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '', timedOut: true });
+                        }, 0);
+                    });
+                }));
+                mockSyncServer.signalReady.mockImplementation(() => {
+                    throw new Error('signal failed');
+                });
+                mockCleanupCoverageFile.mockImplementation(() => {
+                    order.push('coverage removed');
+                    return Promise.resolve();
+                });
+
+                const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                await runner.init();
+                order.length = 0;
+                await expect(runner.dryRun()).rejects.toThrow('signal failed');
+
+                expect(order).toEqual(['child exited', 'coverage removed']);
+            });
+
+            it('ERROR branch: redacts the inspector address, the run\'s token and colours in the stderr it returns (a caught import error can carry them)', async () => {
+                mockProcessResult({ exitCode: 1, stderr: '\u001B[31merror: TypeError: cannot reach ws://127.0.0.1:6499/abc123 with run-token\u001B[0m' });
+                mockInspectorClient.getTests.mockReturnValue([]);
+                mockInspectorClient.getExecutionOrder.mockReturnValue([]);
+
+                const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                await runner.init();
+                const result = await runner.dryRun();
+
+                expect(result.status === DryRunStatus.Error && result.errorMessage).toBe('Bun test process failed with exit code 1\nerror: TypeError: cannot reach ws://127.0.0.1:6499/[redacted] with [redacted]');
+            });
+
+            it('ERROR branch: redacts the stderr it returns with a spawn error', async () => {
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
+                mockRunBunTests.mockImplementation((options: any) => {
+                    if(options.onInspectorReady) {
+                        options.onInspectorReady('ws://127.0.0.1:6499/inspector');
+                    }
+                    return Promise.resolve({ exitCode: null, signal: null, stdout: '', stderr: 'at ws://127.0.0.1:6499/abc123 run-token', timedOut: false, spawnError: 'spawn bun EACCES' });
+                });
+                mockInspectorClient.getTests.mockReturnValue([]);
+                mockInspectorClient.getExecutionOrder.mockReturnValue([]);
+
+                const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                await runner.init();
+                const result = await runner.dryRun();
+
+                expect(result.status === DryRunStatus.Error && result.errorMessage).toEndWith('\nat ws://127.0.0.1:6499/[redacted] [redacted]');
+            });
+
             it('ERROR branch: names the terminating signal instead of "exit code null" when bun was killed by a signal', async () => {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
                 mockRunBunTests.mockImplementation((options: any) => {
@@ -4939,7 +5076,8 @@ tests/example.test.ts:
                 mockInspectorClient.getExecutionOrder.mockReturnValue([1]);
                 resolveEagerModulesFromGlobsSpy.mockResolvedValue(['/abs/src/other.ts', '/abs/src/main.tsx']);
 
-                const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                // bun.alwaysImport 'all': earlier versions' one run, with every mutated file imported first.
+                const runner = new BunTestRunner(mockLogger, { bun: { alwaysImport: 'all' } } as unknown as StrykerOptions);
                 await runner.init();
                 const result = await runner.dryRun();
 
@@ -8505,6 +8643,19 @@ tests/example.test.ts:
                     );
                 });
 
+                it('fails a re-init() (a sandbox rotation) without resolving, and so without recreating, the run directory', async () => {
+                    const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                    await runner.init();
+                    resolveRunTempDirSpy.mockClear();
+                    setPpid(originalPpid + 1);
+
+                    await expect(runner.init()).rejects.toThrow(
+                        `stryker-bun-runner: the Stryker main process (pid ${originalPpid}) that owns this run has exited (this worker's parent is now pid ${originalPpid + 1}); not recreating the run's temporary directory`
+                    );
+
+                    expect(resolveRunTempDirSpy).not.toHaveBeenCalled();
+                });
+
                 it('fails a mutant run that would load the registry, without resolving the run directory or refreshing it', async () => {
                     const touchSpy = spyOn(privateTempDir, 'touchRunTempDir').mockImplementation(() => undefined);
                     const nowSpy = spyOn(Date, 'now').mockReturnValue(1_000_000_000_000);
@@ -8861,8 +9012,8 @@ tests/example.test.ts:
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test uses simplified mock data
                 } as any);
 
-                // readFile called exactly once (on first load, cached after that)
-                expect(readFileSpy).toHaveBeenCalledTimes(1);
+                // The registry read exactly once (on first load, cached after that); init() also looks for an abort marker.
+                expect((readFileSpy.mock.calls as unknown[][]).filter(call => REGISTRY_FILE_RE.test(String(call[0])))).toHaveLength(1);
             });
 
             it('logs malformed warning and treats registry as absent when cachedTestNames is not an array', async () => {
@@ -9082,9 +9233,8 @@ tests/example.test.ts:
                 }
 
                 // cachedTestNames loaded → the lazy-load guard is satisfied, so the
-                // registry file is read exactly once across both mutantRuns
-
-                expect(readFileSpy).toHaveBeenCalledTimes(1);
+                // registry file is read exactly once across both mutantRuns (init() also looks for an abort marker)
+                expect((readFileSpy.mock.calls as unknown[][]).filter(call => REGISTRY_FILE_RE.test(String(call[0])))).toHaveLength(1);
             });
 
             it('rejects a version-1 registry file with an unexpected-version warning and loads nothing from it', async () => {
@@ -13799,5 +13949,64 @@ describe('mutantRun testFilter integration', () => {
 
             expect(testFilesPassedToBun()).toEqual(['tests/alpha.test.ts', 'tests/beta.test.ts']);
         });
+    });
+});
+
+describe('awaitChildExit', () => {
+    afterEach(() => {
+        jest.useRealTimers();
+    });
+
+    it('waits 5 s at most for the aborted child', () => {
+        expect(CHILD_EXIT_WAIT_MS).toBe(5000);
+    });
+
+    it('resolves when the child settles, and leaves no timer behind', async () => {
+        jest.useFakeTimers();
+        let exit: () => void = () => undefined;
+        let done = false;
+        const child = new Promise<void>((resolve) => {
+            exit = resolve;
+        });
+        const waited = (async () => {
+            await awaitChildExit(child, 100);
+            done = true;
+        })();
+        await Promise.resolve();
+        expect(done).toBe(false);
+        expect(jest.getTimerCount()).toBe(1);
+
+        exit();
+        await waited;
+
+        expect(done).toBe(true);
+        expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('resolves at its limit for a child that does not settle', async () => {
+        jest.useFakeTimers();
+        let done = false;
+        const never = new Promise<never>(() => {
+            // A child that never exits.
+        });
+        const waited = (async () => {
+            await awaitChildExit(never, 100);
+            done = true;
+        })();
+        jest.advanceTimersByTime(99);
+        await Promise.resolve();
+        expect(done).toBe(false);
+
+        jest.advanceTimersByTime(1);
+        await waited;
+        expect(done).toBe(true);
+    });
+
+    it('resolves at once for no child, and for a child whose promise rejects', async () => {
+        jest.useFakeTimers();
+        await awaitChildExit(undefined, 100);
+        expect(jest.getTimerCount()).toBe(0);
+        await awaitChildExit(Promise.reject(new Error('gone')), 100);
+        expect(jest.getTimerCount()).toBe(0);
     });
 });

@@ -3,12 +3,13 @@
  * Generates the preload script for coverage collection
  */
 
-import { unlink, readFile } from 'node:fs/promises';
+import { unlink, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { glob } from 'tinyglobby';
 import { ensurePrivateDir, writePrivateFile } from '../utils/private-temp-dir.js';
 import { TEST_FILE_SUFFIX_RE } from '../utils/test-name-pattern.js';
+import type { DryRunPlan } from './dry-run-plan.js';
 
 export interface PreloadOptions {
     /**
@@ -23,15 +24,14 @@ export interface PreloadOptions {
     coverageFile: string
 
     /**
-   * Pre-resolved sorted list of absolute paths to source files that should be
-   * eager-imported during coverage preload (the "static bucket" fix).
+   * The dry run's plan (which files of the eager list to import before the
+   * tests, see {@link DryRunPlan}), written with {@link writeDryRunPlan} to
+   * {@link dryRunPlanFileFor} the generated preload. The dry-run child is given
+   * that path in `DRY_RUN_PLAN_ENV`. When omitted, no plan is written.
    *
-   * Derive this from StrykerOptions.mutate using {@link resolveEagerModulesFromGlobs}
-   * before calling {@link generatePreloadScript}.  When omitted or empty, no
-   * eager imports are emitted and the generated preload behaves as before (module-level
-   * mutants may still fall into perTest — only relevant when coverage collection is on).
+   * Derive the eager list from StrykerOptions.mutate using {@link resolveEagerModulesFromGlobs}.
    */
-    eagerModules?: string[]
+    dryRunPlan?: DryRunPlan
 }
 
 /**
@@ -179,51 +179,68 @@ export async function generatePreloadScript(
     // Read the template
     const template = await readFile(templatePath, 'utf8');
 
-    // Use caller-provided eager module list (resolved from StrykerOptions.mutate).
-    // Falls back to empty array when not provided — coverage still works, but
-    // module-level mutants may record to perTest instead of static.
-    const eagerModules = options.eagerModules ?? [];
-    // The list goes in a file of its own, which only the dry run reads: every
-    // `bun test` child parses the preload, and inlined as an array literal the
-    // list cost each mutant run ~1.4 µs per mutated file (bun 1.4.2; 7 ms per
-    // child at 5,000 files) for imports only the dry run makes.
-    const eagerModulesFile = eagerModules.length > 0 ? eagerModulesFileFor(preloadPath) : null;
-
-    // Replace placeholders with runtime values.
-    // JSON.stringify produces a valid JS string literal (or null) and handles path escaping.
     // The prebuilt bundle has the logic inlined, so only the source template has a logic path to fill in.
-    // Replacer functions, not replacement strings: a path holding `$&`, `` $` `` or `$'` would otherwise be expanded as a pattern.
-    const withLogic = preloadLogicPath === undefined ? template : template.replace('__PRELOAD_LOGIC_PATH__', () => preloadLogicPath);
-    const content = withLogic.replace('__EAGER_MODULES_FILE__', () => JSON.stringify(eagerModulesFile));
+    // A replacer function, not a replacement string: a path holding `$&`, `` $` `` or `$'` would otherwise be expanded as a pattern.
+    const content = preloadLogicPath === undefined ? template : template.replace('__PRELOAD_LOGIC_PATH__', () => preloadLogicPath);
 
     // Write the template to the temp location
     await writePrivateFile(preloadPath, content);
-    // The dry run imports every path in the list, so it is written as privately as the preload itself.
-    if(eagerModulesFile !== null) {
-        await writePrivateFile(eagerModulesFile, JSON.stringify(eagerModules));
+    // The plan goes in a file of its own, which only the dry run reads: every
+    // `bun test` child parses the preload, and inlined as an array literal the
+    // list cost each mutant run ~1.4 µs per mutated file (bun 1.4.2; 7 ms per
+    // child at 5,000 files) for imports only the dry run makes.
+    if(options.dryRunPlan !== undefined) {
+        await writeDryRunPlan(dryRunPlanFileFor(preloadPath), options.dryRunPlan);
     }
 
     return preloadPath;
 }
 
 /**
- * The file holding the eager module list of the preload at `preloadPath`: beside
- * it, in the same private directory, named after it.
+ * Write a dry-run plan as JSON for the coverage preload's `readDryRunPlan`.
+ * The dry run imports every path in it, so it is written as privately as the
+ * preload itself: a fresh owner-only file that replaces whatever was at the path.
  */
-export function eagerModulesFileFor(preloadPath: string): string {
-    return `${preloadPath.replace(/\.[jt]s$/, '')}.eager-modules.json`;
+export async function writeDryRunPlan(file: string, plan: DryRunPlan): Promise<void> {
+    await writePrivateFile(file, JSON.stringify(plan));
 }
 
 /**
- * Clean up generated preload script, and the eager module list beside it
+ * Write a mutant run's watch list (the files the witness looks for, see
+ * `setUpWitness` in preload-logic.ts): a JSON array of `{ file, realpath }`
+ * entries (`WatchedFile`), in the order of `paths`. JSON keeps tabs and
+ * newlines in paths intact. Owner-only, like the plan.
+ *
+ * Each path's realpath is resolved here, all at once, so that the mutant runs,
+ * which all read the list, do not resolve them again each; a path that cannot
+ * be resolved is its own realpath (the witness then looks it up under that
+ * spelling only).
+ *
+ * @param resolve - The realpath function; defaults to `fs.promises.realpath`
+ */
+export async function writeWatchList(file: string, paths: readonly string[], resolve: (path: string) => Promise<string> = realpath): Promise<void> {
+    const entries = await Promise.all(paths.map(async watched => ({ file: watched, realpath: await resolve(watched).catch(() => watched) })));
+    await writePrivateFile(file, JSON.stringify(entries));
+}
+
+/**
+ * The file holding the dry-run plan of the preload at `preloadPath`: beside it,
+ * in the same private directory, named after it.
+ */
+export function dryRunPlanFileFor(preloadPath: string): string {
+    return `${preloadPath.replace(/\.[jt]s$/, '')}.dry-run-plan.json`;
+}
+
+/**
+ * Clean up generated preload script, and the dry-run plan beside it
  */
 export async function cleanupPreloadScript(preloadPath: string): Promise<void> {
-    for(const file of [preloadPath, eagerModulesFileFor(preloadPath)]) {
+    for(const file of [preloadPath, dryRunPlanFileFor(preloadPath)]) {
         try {
             // eslint-disable-next-line no-await-in-loop -- two unlinks; order does not matter, and each failure is ignored on its own
             await unlink(file);
         } catch{
-            // Ignore errors - file may not exist (no list was written) or may have already been deleted
+            // Ignore errors - file may not exist (no plan was written) or may have already been deleted
         }
     }
 }

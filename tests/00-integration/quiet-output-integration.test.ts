@@ -59,6 +59,7 @@ const FILES: Record<string, string> = {
         '});',
     ].join('\n'),
     'b.test.ts': [
+        "import { writeFileSync } from 'node:fs';",
         "import { expect, test } from 'bun:test';",
         ACTIVE,
         // A passing test that prints a line shaped like the header of another file of the run.
@@ -67,8 +68,8 @@ const FILES: Record<string, string> = {
         // Exits with tests of its own file still to run.
         "test('b3', () => { if(['exit0', 'failExit'].includes(active())) { process.exit(0); } if(active() === 'exit1') { process.exit(1); } });",
         "test('b title ' + (active() === 'rename' ? 'renamed' : 'plain'), () => { expect(active() === 'rename' ? 2 : 1).toBe(1); });",
-        // The file's last test.
-        "test('b hangs', async () => { if(active() === 'exitLast') { process.exit(0); } if(active() === 'hang') { await new Promise(() => {}); } });",
+        // The file's last test. Before it hangs it leaves a mark, so that a Timeout is known to come from the hang.
+        "test('b hangs', async () => { if(active() === 'exitLast') { process.exit(0); } if(active() === 'hang') { writeFileSync(import.meta.dir + '/hang-reached', ''); await new Promise(() => {}); } });",
     ].join('\n'),
     'c.test.ts': [
         "import { expect, test } from 'bun:test';",
@@ -442,6 +443,15 @@ describe('mutant-run verdicts through a real BunTestRunner', () => {
     }, 60_000);
 
     test('a test that never settles: Timeout at the deadline', async () => {
+        // With Stryker's timeout at 2 s the runner kills at 1.5 s (its margin is capped at 25% of the
+        // timeout), which leaves a child started under a loaded machine time to reach the hang; the
+        // mark the hanging test leaves shows that it did. Every run of this test waits the whole limit,
+        // in the dry run of this suite under Stryker too.
+        const mark = path.join(tempDir, 'hang-reached');
+        await fsPromises.rm(mark, { force: true });
+
         expect(await mutantRun('hang', [id('b hangs')], { timeout: 2000 })).toEqual({ status: MutantRunStatus.Timeout });
+        expect(await Bun.file(mark).exists()).toBe(true);
+        await fsPromises.rm(mark);
     }, 60_000);
 });

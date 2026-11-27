@@ -5,7 +5,7 @@
 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import { collectCoverage, collectLateHits, cleanupCoverageFile } from '../../src/coverage/collector.js';
 import type { CoverageFileData } from '../../src/coverage/types.js';
 import { mockReadFile, mockUnlink, resetFsMocks } from '../test-preload.js';
@@ -246,6 +246,19 @@ describe('collectCoverage', () => {
             expect(await collectCoverage(tempCoverageFile)).toBeUndefined();
         });
 
+        it.each([
+            ['a per-test record that is a number', { perTest: { 'f@@test-1': 5 }, 'static': {} }, { perTest: { 'f@@test-1': {} }, 'static': {} }],
+            ['a static record that is a number', { perTest: {}, 'static': 5 }, { perTest: {}, 'static': {} }],
+        ])('should publish a single line with %s as the merge of several lines does, never the record itself', async (_name, data, expected) => {
+            const text = JSON.stringify(data);
+            mockReadFile.mockResolvedValue(`${text}\n`);
+            expect(await collectCoverage(tempCoverageFile)).toStrictEqual(expected);
+
+            // Two copies of the line: the merge, which sums nothing out of a number.
+            mockReadFile.mockResolvedValue(`${text}\n${text}\n`);
+            expect(await collectCoverage(tempCoverageFile)).toStrictEqual(expected);
+        });
+
         it('should read the file once when the coverage and the bleed observations are asked for together', async () => {
             mockReadFile.mockResolvedValue(`${line({ perTest: { 'f@@test-1': { '1': 1 } }, 'static': {}, lateHits: [{ testId: 'f@@test-1', mutantIds: ['2'] }] })}\n`);
 
@@ -266,6 +279,73 @@ describe('collectCoverage', () => {
             const result = await collectCoverage(tempCoverageFile);
 
             expect(result).toBeUndefined();
+        });
+    });
+
+    describe('a single well-formed line', () => {
+        /**
+         * How often the hit counts of the parsed line were walked or read: the work of
+         * copying them hit by hit, which on a large suite's one line costs tens of
+         * milliseconds. Each record of hit counts the line parses to is watched.
+         */
+        let hitReads = 0;
+        let parse: ReturnType<typeof spyOn<typeof JSON, 'parse'>>;
+
+        const watched = (counts: object): object => new Proxy(counts, {
+            get: (target, key, receiver) => {
+                if(typeof key === 'string' && Object.hasOwn(target, key)) {
+                    hitReads++;
+                }
+                return Reflect.get(target, key, receiver) as unknown;
+            },
+            ownKeys: (target) => {
+                hitReads++;
+                return Reflect.ownKeys(target);
+            },
+        });
+        const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
+
+        beforeEach(() => {
+            hitReads = 0;
+            const realParse = JSON.parse.bind(JSON);
+            parse = spyOn(JSON, 'parse').mockImplementation((text: string) => {
+                const value = realParse(text) as unknown;
+                if(!isObject(value) || !isObject(value.perTest) || !isObject(value.static)) {
+                    return value;
+                }
+                const perTest = Object.fromEntries(Object.entries(value.perTest).map(([testId, counts]) => [testId, watched(counts as object)]));
+                return { ...value, perTest, 'static': watched(value.static) };
+            });
+        });
+
+        afterEach(() => {
+            parse.mockRestore();
+        });
+
+        it.each([
+            ['with per-test records', { perTest: { 'f@@test-1': { '1': 2 }, 'f@@test-2': { '3': 1 } }, 'static': { '4': 1 } }],
+            ['with no per-test record', { perTest: {}, 'static': { '4': 1 } }],
+        ])('is published %s as it was parsed, without reading its hits one by one', async (_name, data) => {
+            mockReadFile.mockResolvedValue(`${JSON.stringify(data)}\n`);
+
+            const result = await collectCoverage(tempCoverageFile);
+
+            const reads = hitReads;
+            expect(reads).toBe(0);
+            // Its records are the watched ones, which toStrictEqual does not take for plain objects.
+            expect(result).toEqual(data);
+            expect(Object.keys(result ?? {})).toEqual(['perTest', 'static']);
+        });
+
+        it('reads every hit of a file of two lines, which it merges', async () => {
+            const data = { perTest: { 'f@@test-1': { '1': 2 } }, 'static': { '4': 1 } };
+            mockReadFile.mockResolvedValue(`${JSON.stringify(data)}\n${JSON.stringify(data)}\n`);
+
+            const result = await collectCoverage(tempCoverageFile);
+
+            const reads = hitReads;
+            expect(reads).toBeGreaterThan(0);
+            expect(result).toStrictEqual({ perTest: { 'f@@test-1': { '1': 4 } }, 'static': { '4': 2 } });
         });
     });
 

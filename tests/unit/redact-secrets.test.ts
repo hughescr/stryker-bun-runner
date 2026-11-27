@@ -22,6 +22,12 @@ describe('redactSecrets', () => {
         expect(redactSecrets(`Inspect in browser:\n  https://debug.bun.sh/#127.0.0.1:43979/${SECRET}\nnext`)).toBe('Inspect in browser:\n  https://debug.bun.sh/#[redacted]\nnext');
     });
 
+    it('removes the fragment of the inspector\'s browser link whether it is written with http or https', () => {
+        const [lower, upper] = ['http', 'HTTP'];
+
+        expect(redactSecrets(`${lower}://debug.bun.sh/#127.0.0.1:43979/${SECRET} and ${upper}://debug.bun.sh/#h:1/${SECRET}`)).toBe(`${lower}://debug.bun.sh/#[redacted] and ${upper}://debug.bun.sh/#[redacted]`);
+    });
+
     it('leaves other links and addresses without a path as they are', () => {
         expect(redactSecrets('see https://bun.sh/docs and ws://127.0.0.1:43979 and http://x.test/y')).toBe('see https://bun.sh/docs and ws://127.0.0.1:43979 and http://x.test/y');
     });

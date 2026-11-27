@@ -276,6 +276,11 @@ describe('classifyStderrLine', () => {
         expect(classifyStderrLine('(fail) suite > test [0.10ms]', false)).toBeUndefined();
     });
 
+    it('takes a failing test only from a line that starts with its marker, not one a test printed', () => {
+        expect(classifyStderrLine('log: (fail) suite > test', true)).toBeUndefined();
+        expect(classifyStderrLine('log: ✗ suite > test', true)).toBeUndefined();
+    });
+
     it('reads the hit-limit report and bun\'s summary line', () => {
         expect(classifyStderrLine(`${HIT_LIMIT_SENTINEL} token 1234`, false)).toBe('hitLimit');
         expect(classifyStderrLine('Ran 4 tests across 2 files. [12.00ms]', true)).toBe('summary');
@@ -401,6 +406,37 @@ describe('WorkerProfiler and RunProfile', () => {
         expect(run.decisive).toBe('summary');
         expect(run.fileHeaders).toBe(2);
         expect(run.marks).toEqual([{ spawnStart: 1, spawned: 2, firstStderr: 2, inspector: 3, firstFile: 2, decisive: 4 }]);
+    });
+
+    it('describes, for a dry run of several launches, the last inspected launch only, with the count of launches', async () => {
+        const profile = profiler.startRun('dry');
+        // A discarded inspected attempt: its spawn, a first-wins point and a count.
+        profile.countLaunch();
+        profile.restartLaunch();
+        clock.at(1);
+        profile.beginSpawn(false, ['a', 'b'], undefined);
+        profile.at('drainRequest');
+        profile.detail('preload.tests', 9);
+        clock.at(10);
+        profile.mark('close');
+        // A discovery run, which the profile does not follow, then the published launch.
+        profile.countLaunch();
+        profile.countLaunch();
+        profile.restartLaunch();
+        clock.at(20);
+        profile.beginSpawn(false, ['a'], undefined);
+        clock.at(25);
+        profile.at('drainRequest');
+        profile.mark('close');
+        clock.at(30);
+        profile.finish('complete');
+
+        const run = await onlyRun();
+        expect(run).toMatchObject({ spawns: 1, launches: 3, files: 1 });
+        expect(run.detail).toEqual({ 'at.drainRequest': 25 });
+        expect(run.marks).toEqual([{ spawnStart: 20, close: 25 }]);
+        // The time before the published launch is its preparation.
+        expect(run.phases).toEqual({ prep: 20, spawn: 5, finish: 5 });
     });
 
     it('stops reading at the decisive line, and reads hit-limit reports', async () => {
@@ -621,13 +657,19 @@ describe('WorkerProfiler and RunProfile', () => {
     it('summarises a worker with more runs than a call can take arguments (no spread of every run)', async () => {
         // A million runs: spread into one call, their start times overflow the stack
         // (bun 1.4.2; node already fails at ~120k). Pushed straight into the record list,
-        // since appending a million lines is not what this test is about.
+        // since appending a million lines is not what this test is about. All but the last
+        // are dry runs, which the summary counts in three groups (a mutant run is in five):
+        // every group still sees each of its runs, and the summary costs 40% less, which
+        // matters most in Stryker's own dry run of this suite, where the summary's loops
+        // are instrumented (about 7 s there with a million mutant runs). The last run, a
+        // mutant run, starts first, so a summary that took the first run's start fails.
         const RUNS = 1_000_000;
         const records = (profiler as unknown as { records: RunRecord[] }).records;
-        const template = record({ startEpochMs: 0, totalMs: 1 });
-        for(let i = 0; i < RUNS; i++) {
-            records.push({ ...template, startEpochMs: 1_000_000 + RUNS - i });
+        const dryTemplate = record({ kind: 'dry', status: 'complete', scope: 'dry', startEpochMs: 0, totalMs: 1 });
+        for(let i = 0; i < RUNS - 1; i++) {
+            records.push({ ...dryTemplate, startEpochMs: 1_000_000 + RUNS - i });
         }
+        records.push(record({ startEpochMs: 1_000_001, totalMs: 1 }));
         clock.at(RUNS + 10);
 
         profiler.writeSummary();
@@ -635,6 +677,9 @@ describe('WorkerProfiler and RunProfile', () => {
         const [summary] = await lines() as [WorkerSummary];
         expect(summary.runs).toBe(RUNS);
         expect(summary.firstRunEpochMs).toBe(1_000_001);
+        expect(summary.groups.all.runs).toBe(RUNS);
+        expect(summary.groups.dry.runs).toBe(RUNS - 1);
+        expect(summary.groups['mutant/killed/targeted'].runs).toBe(1);
     }, 30_000);
 
     it('writes no summary for a worker that ran nothing', async () => {

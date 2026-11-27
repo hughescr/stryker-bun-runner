@@ -335,9 +335,10 @@ function eagerSentences(modules: readonly FrameClaim[]): string[] {
     }
     const named = nameList(modules.map(claim => `${claim.name} (block ${claim.block + 1})`));
     return [
-        `Stack frames point at ${named}. The module(s) named here are in the list of files this run's coverage preload imports before any test runs, `
-        + 'built from your Stryker \'mutate\' globs. If no test imports one of them (typically an entry point with top-level side effects), '
-        + 'exclude it from \'mutate\' (add a \'!<path>\' glob) and re-run.',
+        `Stack frames point at ${named}. The module(s) named here are in the list of files this run's coverage preload imports before any test runs: `
+        + 'files matched by your Stryker \'mutate\' globs that the tests load or name in import() or require(), and any that bun.alwaysImport keeps. '
+        + 'If no test needs one of them imported first (typically an entry point with top-level side effects), take it out of bun.alwaysImport, '
+        + 'remove the import() or require() of it that never runs, or exclude it from \'mutate\' (add a \'!<path>\' glob) and re-run.',
     ];
 }
 
@@ -363,7 +364,7 @@ const joinedLength = (parts: readonly string[]): number => parts.reduce((sum, pa
  * lines, or the head of an over-long first line); every omission is noted in the text.
  *
  * @param stderr - The child's whole stderr, ANSI colours allowed
- * @param eagerModules - The absolute paths the run's coverage preload imports eagerly (the files `mutate` matches)
+ * @param eagerModules - The absolute paths the run's coverage preload imports eagerly (the dry run's import list)
  * @param secrets - Strings (the run's tokens) that are removed from everything shown
  */
 export function describeUnhandledErrors(stderr: string, eagerModules: readonly string[], secrets: readonly string[] = []): string | undefined {

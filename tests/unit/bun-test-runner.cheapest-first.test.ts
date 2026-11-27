@@ -653,6 +653,24 @@ describe('BunTestRunner cheapest-first file order and fixed test order in mutant
                 expect(lastMutantSpawn().testFiles).toEqual([GAMMA, BETA, ALPHA]);
             });
 
+            it('ranks by the new coverage once a later dry run replaces it, not by the counts it kept from the old one', async () => {
+                mockReadFile.mockImplementation((file: unknown) => (String(file) === SANDBOX_LIB
+                    ? Promise.resolve(LIB_CODE)
+                    : Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))));
+                standardSuite();
+                mockCollectCoverage.mockResolvedValue({ 'static': { '7': 1 }, perTest: { [`${ALPHA}@@test-1`]: { '8': 1 } } });
+                const runner = await dryRunWorker();
+                await runMutant(runner, '7', LIB, []);
+                expect(lastMutantSpawn().testFiles).toEqual([ALPHA, BETA, GAMMA]);
+
+                mockCollectCoverage.mockResolvedValue({ 'static': { '7': 1 }, perTest: { [`${GAMMA}@@test-1`]: { '8': 1 } } });
+                const second = await runner.dryRun();
+                expect(second.status).toBe(DryRunStatus.Complete);
+                await runMutant(runner, '7', LIB, []);
+
+                expect(lastMutantSpawn().testFiles).toEqual([GAMMA, BETA, ALPHA]);
+            });
+
             it('logs the change of first file at debug, and nothing when the first file stays', async () => {
                 const runner = await worker({ mutantTestFiles: coverageOf({ [ALPHA]: ['7'], [BETA]: ['8'] }) });
 
@@ -814,6 +832,15 @@ describe('BunTestRunner cheapest-first file order and fixed test order in mutant
             const runner = await initRunner();
 
             await mutantRun(runner, []);
+            await mutantRun(runner, []);
+
+            expect(debugCalls('Randomized test order')).toEqual([[RANDOMIZE_DEBUG, 'the bunfig\'s [test].randomize/seed']]);
+        });
+
+        it('reads the bunfig as randomizing when one of several dropped keys is dropped for mutant runs only', async () => {
+            sanitizerReports([otherDrop, randomizeDrop]);
+            const runner = await initRunner();
+
             await mutantRun(runner, []);
 
             expect(debugCalls('Randomized test order')).toEqual([[RANDOMIZE_DEBUG, 'the bunfig\'s [test].randomize/seed']]);

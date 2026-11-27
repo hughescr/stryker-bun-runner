@@ -85,8 +85,6 @@ export const fileHeaderRe = new RegExp(String.raw`^(?:::group::)?([^:]+${TEST_FI
  * `::error file=…`, annotations, matchers, masks) that bun-main emits when
  * GITHUB_ACTIONS is set. These must never reach parseTestLine or
  * failure-message collection.
- *
- * Stryker disable next-line Regex: the command-name alternation and terminator class are defensive — each realistic command shape is behaviorally pinned in console-parser tests, and unmatched lines merely fall through to the (harmless) error-line collector
  */
 const workflowCommandRe = /^::(?:group|endgroup|error|warning|notice|debug|add-mask|add-matcher|remove-matcher)(?:::|\s|$)/;
 
@@ -496,6 +494,7 @@ interface BunSummary extends Record<CountWord, number> {
  */
 function readBunSummary(output: string): BunSummary {
     const lines = stripAnsi(output).split('\n');
+    // Stryker disable next-line ArithmeticOperator: equivalent: both searches from lastIndex run without stopAtBlank, and an index past the end reads undefined, which RAN_LINE and PASS_LINE test as "undefined" and never match
     const lastIndex = lines.length - 1;
 
     const ran = lastLineMatching(lines, lastIndex, RAN_LINE, false);
@@ -616,7 +615,7 @@ export function parseBunTestOutput(stdout: string, stderr: string, testFiles?: r
         blockStart:   0,
         lastFailed:   undefined,
     };
-    for(let index = 0; index < lines.length; index++) {
+    for(const index of lines.keys()) {
         readLine(reader, index);
     }
 

@@ -3,11 +3,11 @@
  */
 
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, mkdir, writeFile, symlink } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, mkdir, writeFile, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
-import { discoverTestFiles, findBuildOutputTestFiles } from '../../src/utils/test-file-discovery.js';
+import { discoverTestFiles, expandTestFileEntries, findBuildOutputTestFiles } from '../../src/utils/test-file-discovery.js';
 import { resetFsMocks } from '../test-preload.js';
 
 // These tests work on real temp directories, through the preload's pass-through
@@ -634,6 +634,41 @@ describe('discoverTestFiles (bunfig [test].root)', () => {
 
         it('rejects when the given file is missing', async () => {
             await expect(discoverTestFiles(tmpDir, undefined, 'nope.toml')).rejects.toThrow('nope.toml');
+        });
+    });
+});
+
+describe('expandTestFileEntries', () => {
+    let tmpDir: string;
+
+    beforeEach(async () => {
+        tmpDir = await realpath(await mkdtemp(path.join(process.env.TMPDIR ?? '/tmp', 'stryker-expand-test-')));
+        await mkdir(path.join(tmpDir, 'tests', 'sub'), { recursive: true });
+        await mkdir(path.join(tmpDir, 'tests', 'node_modules'), { recursive: true });
+        await writeFile(path.join(tmpDir, 'tests', 'b.test.ts'), '');
+        await writeFile(path.join(tmpDir, 'tests', 'sub', 'a.spec.js'), '');
+        await writeFile(path.join(tmpDir, 'tests', 'helper.ts'), '');
+        await writeFile(path.join(tmpDir, 'tests', 'node_modules', 'dep.test.ts'), '');
+        await writeFile(path.join(tmpDir, 'plain.ts'), '');
+    });
+
+    afterEach(async () => {
+        await rm(tmpDir, { recursive: true, force: true });
+    });
+
+    it('keeps a file entry as it is (whatever its name) and expands a directory as bun does, absolute, each once, in the entries\' order', async () => {
+        expect(await expandTestFileEntries(['plain.ts', './tests', path.join(tmpDir, 'tests', 'b.test.ts')], tmpDir)).toEqual({
+            files: [path.join(tmpDir, 'plain.ts'), path.join(tmpDir, 'tests', 'b.test.ts'), path.join(tmpDir, 'tests', 'sub', 'a.spec.js')],
+        });
+    });
+
+    it('gives nothing for no entries', async () => {
+        expect(await expandTestFileEntries([], tmpDir)).toEqual({ files: [] });
+    });
+
+    it('names an entry that is neither a file nor a directory', async () => {
+        expect(await expandTestFileEntries(['tests', 'missing.test.ts', 'gone/'], tmpDir)).toEqual({
+            problem: 'the test file entry missing.test.ts is neither an existing file nor an existing directory',
         });
     });
 });

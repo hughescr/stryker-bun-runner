@@ -161,6 +161,35 @@ export interface BunTestRunnerOptions {
    * @example 'reports/bun-dry-run-output.log'
    */
     dryRunOutputFile?: string
+
+    /**
+   * Files matched by `mutate` that the dry run imports before the tests even when
+   * no test loads them, so that their module-level code runs before any test.
+   *
+   * `'all'` imports every file `mutate` matches, in one run of the tests. A list
+   * holds glob patterns, matched against the project-relative paths of the files
+   * `mutate` matches (dot directories and dot files included); nothing is globbed
+   * again, so a pattern can only keep a file `mutate` already matched. A file is
+   * kept when any pattern matches it. Negated patterns (`!…`) are not supported. A
+   * pattern that matches none of those files is reported at warn.
+   *
+   * @example ['src/plugins/**', 'src/register.ts']
+   */
+    alwaysImport?: 'all' | string[]
+
+    /**
+   * How the dry run establishes which mutated files the tests load.
+   *
+   * - `'scan'`: the runner reads the imports of the test files and the preloads.
+   *   When that settles the question, the tests run once; when project code could
+   *   load a mutated file in a way the reading cannot settle, a plain run of the
+   *   tests is observed first.
+   * - `'run'`: a plain run of the tests is always observed first, unless the files
+   *   the tests import (with `alwaysImport`) already cover every mutated file.
+   *
+   * @default 'scan'
+   */
+    importDiscovery?: 'scan' | 'run'
 }
 
 /**
