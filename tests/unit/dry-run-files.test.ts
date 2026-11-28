@@ -234,28 +234,42 @@ describe('dry-run files', () => {
 
     describe('parseCampaignState', () => {
         it('reads a campaign', () => {
-            const watching = { generation: 'g', watchList: ['/a.ts'], watchListFile: 'watch-list-g.json', fingerprint: 'f' };
+            const watching = { generation: 'g', watchList: ['/a.ts', '/b.ts'], watchListFile: 'watch-list-g.json', handed: ['/b.ts'], fingerprint: 'f' };
             expect(parseCampaignState(watching)).toEqual(watching);
             expect(parseCampaignState({ ...watching, fingerprint: null })).toEqual({ ...watching, fingerprint: null });
-            expect(parseCampaignState({ generation: 'g', watchList: [], watchListFile: null, fingerprint: null })).toEqual({ generation: 'g', watchList: [], watchListFile: null, fingerprint: null });
+            expect(parseCampaignState({ ...watching, handed: [] })).toEqual({ ...watching, handed: [] });
+            // A handed file the tests also load in the test process is not on the watch list.
+            expect(parseCampaignState({ ...watching, handed: ['/b.ts', '/c.ts'] })).toEqual({ ...watching, handed: ['/b.ts', '/c.ts'] });
+            const none = { generation: 'g', watchList: [], watchListFile: null, handed: [], fingerprint: null };
+            expect(parseCampaignState(none)).toEqual(none);
+            expect(parseCampaignState({ ...none, handed: ['/c.ts'] })).toEqual({ ...none, handed: ['/c.ts'] });
         });
 
+        /** A campaign that watches nothing, as published. */
+        const idle = { watchList: [], watchListFile: null, handed: [], fingerprint: null };
         it.each([
             ['undefined', undefined],
             ['null', null],
             ['a string', 'g'],
-            ['no generation', { watchList: [], watchListFile: null, fingerprint: null }],
-            ['an empty generation', { generation: '', watchList: [], watchListFile: null, fingerprint: null }],
-            ['a watch list that is not a list', { generation: 'g', watchList: 'x', watchListFile: null, fingerprint: null }],
-            ['a watch list holding an empty path', { generation: 'g', watchList: [''], watchListFile: 'watch-list-g.json', fingerprint: null }],
-            ['a watch list holding a number', { generation: 'g', watchList: [1], watchListFile: 'watch-list-g.json', fingerprint: null }],
-            ['a numeric fingerprint', { generation: 'g', watchList: [], watchListFile: null, fingerprint: 1 }],
-            ['no fingerprint', { generation: 'g', watchList: [], watchListFile: null }],
-            ['a watch list with no file named', { generation: 'g', watchList: ['/a.ts'], watchListFile: null, fingerprint: null }],
-            ['a watch list file without a watch list', { generation: 'g', watchList: [], watchListFile: 'watch-list-g.json', fingerprint: null }],
-            ['another generation\'s watch list file', { generation: 'g', watchList: ['/a.ts'], watchListFile: 'watch-list-h.json', fingerprint: null }],
-            ['a watch list file in another directory', { generation: 'g', watchList: ['/a.ts'], watchListFile: '../watch-list-g.json', fingerprint: null }],
-            ['no watch list file field', { generation: 'g', watchList: [], fingerprint: null }],
+            ['no generation', idle],
+            ['an empty generation', { ...idle, generation: '' }],
+            ['a watch list that is not a list', { ...idle, generation: 'g', watchList: 'x' }],
+            ['a watch list holding an empty path', { ...idle, generation: 'g', watchList: [''], watchListFile: 'watch-list-g.json' }],
+            ['a watch list holding a number', { ...idle, generation: 'g', watchList: [1], watchListFile: 'watch-list-g.json' }],
+            ['a numeric fingerprint', { ...idle, generation: 'g', fingerprint: 1 }],
+            ['no fingerprint', { generation: 'g', watchList: [], watchListFile: null, handed: [] }],
+            ['a watch list with no file named', { ...idle, generation: 'g', watchList: ['/a.ts'] }],
+            ['a watch list file without a watch list', { ...idle, generation: 'g', watchListFile: 'watch-list-g.json' }],
+            ['another generation\'s watch list file', { ...idle, generation: 'g', watchList: ['/a.ts'], watchListFile: 'watch-list-h.json' }],
+            ['a watch list file in another directory', { ...idle, generation: 'g', watchList: ['/a.ts'], watchListFile: '../watch-list-g.json' }],
+            ['no watch list file field', { generation: 'g', watchList: [], handed: [], fingerprint: null }],
+            ['no handed files field', { generation: 'g', watchList: [], watchListFile: null, fingerprint: null }],
+            ['handed files that are not a list', { ...idle, generation: 'g', watchList: ['/a.ts'], watchListFile: 'watch-list-g.json', handed: '/a.ts' }],
+            ['a handed file that is not a string', { ...idle, generation: 'g', watchList: ['/a.ts'], watchListFile: 'watch-list-g.json', handed: [1] }],
+            ['a handed file that is not an absolute path', { ...idle, generation: 'g', handed: ['a.ts'] }],
+            ['an empty handed file', { ...idle, generation: 'g', handed: [''] }],
+            ['a handed file listed twice', { ...idle, generation: 'g', handed: ['/a.ts', '/b.ts', '/a.ts'] }],
+            ['the field of earlier versions in place of the handed files', { generation: 'g', watchList: [], watchListFile: null, handedStatic: [], fingerprint: null }],
         ])('refuses %s', (_case, value) => {
             expect(parseCampaignState(value)).toBeUndefined();
         });
@@ -264,7 +278,7 @@ describe('dry-run files', () => {
     describe('readRegistryCampaign', () => {
         it('reads the campaign of a registry', async () => {
             const file = path.join(dir, 'registry.json');
-            const campaign = { generation: 'g', watchList: ['/a.ts'], watchListFile: 'watch-list-g.json', fingerprint: 'f' };
+            const campaign = { generation: 'g', watchList: ['/a.ts'], watchListFile: 'watch-list-g.json', handed: ['/a.ts'], fingerprint: 'f' };
             await writeFile(file, JSON.stringify({ version: 2, campaign }));
 
             expect(await readRegistryCampaign(file)).toEqual(campaign);

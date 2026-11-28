@@ -68,6 +68,7 @@ import {
     staleRegistryMessage,
     unpublishedCampaignMessage,
     witnessMessage,
+    type HandedSummary,
     type RunOrdinal
 } from './coverage/dry-run-messages.js';
 import {
@@ -98,6 +99,8 @@ import {
     type DiscoveryRecord,
     type DryRunPlan,
     type DiscoveryVerdict,
+    type HandedFile,
+    type HandOffBudget,
     type ImportDiscoveryOption,
     type ImportScanInput,
     type LegacyDecision,
@@ -107,7 +110,8 @@ import {
     type RecordRead,
     type ScanDecision
 } from './coverage/dry-run-plan.js';
-import { failedScanResult, runImportScan } from './coverage/import-scan-runner.js';
+import { creditHandedCoverage, handedCredits, holdsAnyId, testsByFile, type HandedCredit } from './coverage/handed-coverage.js';
+import { failedScanResult, HAND_OFF_BUDGET, runImportScan } from './coverage/import-scan-runner.js';
 import {
     generatePreloadScript,
     cleanupPreloadScript,
@@ -410,6 +414,17 @@ interface LaunchContext {
     extraMs:                   number
     /** How many runs of the tests this dry run has launched. */
     launches:                  number
+    /**
+     * H: the files of E the import scan found handed to a worker or a child process, with
+     * their mutant ids and the test files that start them (set once the scan has answered;
+     * none without a scan). They change nothing about the launches: see {@link handedCredits}
+     * for what publication does with them.
+     */
+    handed:                    readonly HandedFile[]
+    /** The scan's test files (its input's `tests`), which the launchers of H name; set with H. */
+    handOffTests?:             readonly string[]
+    /** Whether the import scan was not started or gave no usable answer, so that H was not read (M1 then says so); set when the dry run decides its shape. */
+    handOffsUnread?:           boolean
 }
 
 /** A dry run's {@link LaunchContext} with K, for every coverageAnalysis but 'off'. */
@@ -721,6 +736,22 @@ function coversAnyMutant(coverage: MutantCoverage): boolean {
     return buckets.some(bucket => Object.values(bucket).some(count => count > 0));
 }
 
+/** What a worker keeps of a campaign: its state, the run directory its files are in, and its lists as sets. */
+type WorkerCampaign = CampaignState & { readonly dir: string, readonly watched: ReadonlySet<string>, readonly handedFiles: ReadonlySet<string> };
+
+/** {@link WorkerCampaign} for `campaign`, whose files are in `dir`. */
+function campaignOf(campaign: CampaignState, dir: string): WorkerCampaign {
+    return { ...campaign, dir, watched: new Set(campaign.watchList), handedFiles: new Set(campaign.handed) };
+}
+
+/** What publication hands the registry for a new campaign: the timeout correction, W, the files matched by mutate, and the files of H whose mutants it credited. */
+interface CampaignInput {
+    readonly timeoutCorrectionMs: number
+    readonly watched:             readonly string[]
+    readonly matched:             readonly string[]
+    readonly handed:              readonly string[]
+}
+
 /**
  * The warnings a mutant run can emit once per mutant, by kind. Each is logged through
  * {@link MutantWarnAggregator}: the first of a kind at warn, later ones at debug, and a
@@ -882,6 +913,8 @@ export class BunTestRunner implements TestRunner {
     private readonly dryRunOutputFile?:   string;
     /** Stryker's coverageAnalysis from the Stryker options; DryRunOptions.coverageAnalysis wins when given. */
     private readonly coverageAnalysis?:   CoverageAnalysis;
+    /** Stryker's ignoreStatic: whether the dry run credits each test with the handed mutants credited to every test (see creditHandedCoverage). */
+    private readonly ignoreStatic:        boolean;
     private preloadScriptPath?:           string;
     private coverageFilePath?:            string;
     private sanitizedBunfigPath?:         string;
@@ -951,8 +984,12 @@ export class BunTestRunner implements TestRunner {
     private timeoutCorrectionMs?:         unknown;
     /** True once the "no usable timeout correction" debug line has been logged; it is shown once per runner. */
     private loggedUnusableCorrection = false;
-    /** The campaign of this worker's dry run or of the registry, the run directory its files are in, and its watch list as a set (built once, for every mutant run's witness check). */
-    private campaign?:                    CampaignState & { readonly dir: string, readonly watched: ReadonlySet<string> };
+    /**
+     * The campaign of this worker's dry run or of the registry, the run directory its files are
+     * in, and its watch list and the files whose mutants it credited for being handed to a worker
+     * or a child process as sets (built once, for every mutant run's witness check and hit limit).
+     */
+    private campaign?:                    WorkerCampaign;
     /** True once a mutant run's unusable watch list has been warned about; it is shown once per runner. */
     private warnedWatchListProblem = false;
 
@@ -970,6 +1007,13 @@ export class BunTestRunner implements TestRunner {
    * shortens it, to make a real bun child's fallback wait short.
    */
     protected readonly drainSilenceMs: number = DRAIN_ACK_SILENCE_TIMEOUT_MS;
+
+    /**
+     * The import scan's hand-off budget (see HAND_OFF_BUDGET in import-scan-runner.ts). Not an
+     * option: a subclass in tests/00-integration/worker-child-integration.test.ts shrinks it,
+     * so that a real helper goes over it without hundreds of megabytes of files.
+     */
+    protected readonly handOffBudget: HandOffBudget = HAND_OFF_BUDGET;
 
     constructor(
         private readonly logger: Logger,
@@ -1009,6 +1053,7 @@ export class BunTestRunner implements TestRunner {
         this.coverageAnalysis = (options as { coverageAnalysis?: CoverageAnalysis }).coverageAnalysis;
         // Likewise declared non-optional (Stryker defaults it to false) but absent in partial options.
         this.disableBail = (options as { disableBail?: boolean }).disableBail;
+        this.ignoreStatic = (options as { ignoreStatic?: boolean }).ignoreStatic === true;
         this.incremental = (options as { incremental?: boolean }).incremental === true;
         this.inPlace = (options as { inPlace?: boolean }).inPlace === true;
         this.alwaysImport = bunOptions.alwaysImport;
@@ -1852,7 +1897,7 @@ export class BunTestRunner implements TestRunner {
             if(this.coverageAnalysis !== 'off') {
                 this.timeoutCorrectionMs = parsed.timeoutCorrectionMs;
                 const campaign = parseCampaignState(parsed.campaign);
-                this.campaign = campaign === undefined ? undefined : { ...campaign, dir: path.dirname(registryPath), watched: new Set(campaign.watchList) };
+                this.campaign = campaign === undefined ? undefined : campaignOf(campaign, path.dirname(registryPath));
             }
             // Stryker disable next-line StringLiteral: diagnostic logging message
             this.logger.debug('Loaded dryRun registry from %s (%d entries)', registryPath, this.cachedTestNames.size);
@@ -2150,6 +2195,7 @@ export class BunTestRunner implements TestRunner {
             profile,
             extraMs:  0,
             launches: 0,
+            handed:   [],
         };
         if(this.inPlace && this.tempDir !== undefined) {
             // inPlace campaigns of one process share the run directory, so a marker of an earlier
@@ -2264,6 +2310,31 @@ export class BunTestRunner implements TestRunner {
         return files.map(file => shownPath(file, ctx.cwd));
     }
 
+    /**
+     * How publication credits the mutants of each file of H ({@link handedCredits}), from the published run's `tests`:
+     * which test belongs to which file is read from them, except with coverageAnalysis 'all' (where Stryker runs every
+     * test for any mutant reached); then, as for a file the scan names no launcher of, every test.
+     */
+    private handedCreditsOf(ctx: LaunchContext, tests: readonly RunnerTestResult[]): HandedCredit[] {
+        // Stryker disable next-line ConditionalExpression: equivalent — the lookup is only skipped when no file of H has launchers, and handedCredits reads it for those alone
+        const started = ctx.handed.some(entry => entry.launchers !== undefined);
+        const byFile = started && ctx.coverageAnalysis !== 'all' ? testsByFile(tests, ctx.cwd, new Set(ctx.handOffTests)) : undefined;
+        return handedCredits(ctx.handed, byFile);
+    }
+
+    /** The files of H among `notLoaded` that hold a mutant id, by how publication credits them (M1 names them), as the messages show them. */
+    private handedSummary(ctx: DryRunContext, credits: readonly HandedCredit[], notLoaded: readonly string[]): HandedSummary {
+        const left = new Set(notLoaded);
+        const named = credits.filter(credit => credit.ids.length > 0 && left.has(credit.file));
+        const started = named.filter(credit => credit.startedBy !== undefined && credit.every === undefined);
+        const every = named.filter(credit => credit.startedBy === undefined || credit.every === true);
+        return {
+            started:   this.projectPathsOf(ctx, started.map(credit => credit.file)),
+            testFiles: new Set(started.flatMap(credit => credit.startedBy!.testFiles)).size,
+            every:     this.projectPathsOf(ctx, every.map(credit => credit.file)),
+        };
+    }
+
     /** Log `message` at `level`, and at debug, for each list it shortened, the entries it left out (see listText). */
     private logListed(level: 'info' | 'warn' | 'error', message: string, lists: readonly (readonly [what: string, entries: readonly string[]])[]): void {
         this.logger[level]('%s', message);
@@ -2283,6 +2354,8 @@ export class BunTestRunner implements TestRunner {
      */
     private async decideShape(ctx: DryRunContext): Promise<{ readonly decision: ShapeDecision, readonly roots: readonly string[] }> {
         const started = performance.now();
+        // Until the scan has answered, no hand-off is read.
+        ctx.handOffsUnread = true;
         try {
             const input = await this.importScanInput(ctx);
             if('problem' in input) {
@@ -2293,14 +2366,20 @@ export class BunTestRunner implements TestRunner {
             const report = await runImportScan(input.input, { bunPath: this.bunPath, workDir: ctx.runDir });
             // executeDryRun took the legacy shortcut already, and decideFromScan's legacy test is the same one.
             const decision = decideFromScan(report.result, ctx.eager, ctx.always, this.importDiscovery) as ShapeDecision;
+            // H changes nothing about the decision: only publication reads it (see handedCredits).
+            ctx.handed = report.result.handed;
+            ctx.handOffTests = input.input.tests;
+            ctx.handOffsUnread = report.failure !== null;
             if(report.failure === null) {
                 this.logger.debug('%s', scanMessage({
                     answer:       report.result.answer,
-                    wallMs:       report.wallMs,
+                    // The answer's time: the hand-off work after it is not the scan's (its time still counts towards d, below).
+                    wallMs:       report.answerMs,
                     scannedFiles: report.result.scannedFiles,
                     matched:      ctx.eager.length,
                     statically:   this.projectPathsOf(ctx, decision.sources.statically),
                     named:        this.projectPathsOf(ctx, decision.sources.named),
+                    handed:       this.projectPathsOf(ctx, report.result.handed.map(entry => entry.file)),
                     always:       this.projectPathsOf(ctx, decision.sources.always),
                     reasons:      decision.kind === 'dynamic' ? decision.reasons : report.result.reasons,
                     notes:        report.result.notes,
@@ -2343,13 +2422,17 @@ export class BunTestRunner implements TestRunner {
             return { problem: bunfig.problem };
         }
         const { preloads } = bunfig;
+        // A test file that is also a preload runs for every test file: it is a root, not one of the tests.
+        const preloaded = new Set([...preloads, ...launch.preloads]);
         return {
             input: {
-                eager:      ctx.eager,
-                roots:      [...new Set([...expanded.files, ...preloads, ...launch.preloads])],
-                always:     ctx.always,
-                tsconfig:   await this.applicableTsconfig(ctx.cwd),
-                projectDir: ctx.cwd,
+                eager:         ctx.eager,
+                roots:         [...new Set([...expanded.files, ...preloaded])],
+                tests:         expanded.files.filter(file => !preloaded.has(file)),
+                always:        ctx.always,
+                tsconfig:      await this.applicableTsconfig(ctx.cwd),
+                projectDir:    ctx.cwd,
+                handOffBudget: this.handOffBudget,
             },
         };
     }
@@ -2512,9 +2595,12 @@ export class BunTestRunner implements TestRunner {
         }
         this.warnEagerFailures(ctx, launch.record);
         if(outcome.kind === 'publish') {
-            const left = this.projectPathsOf(ctx, ctx.eager.filter(file => !decision.list.includes(file)));
+            const notImported = ctx.eager.filter(file => !decision.list.includes(file));
+            const left = this.projectPathsOf(ctx, notImported);
+            // A launch to publish is green, and a green launch has its publication.
+            const handed = this.handedSummary(ctx, this.handedCreditsOf(ctx, launch.publication!.tests), notImported);
             this.logListed('info', importListOneRunMessage(
-                { matched: ctx.eager.length, left, incremental: this.incremental },
+                { matched: ctx.eager.length, left, handed, incremental: this.incremental },
                 { statically: decision.sources.statically.length, named: decision.sources.named.length, always: decision.sources.always.length }
             ), [['the files the runner does not import', left]]);
         }
@@ -2594,7 +2680,9 @@ export class BunTestRunner implements TestRunner {
             return this.refuseDryRun([MISSING_COVERAGE_FOR_RULE_3_3]);
         }
         const early = outcome.early.map(observation => observation.file);
-        this.reportTwoRunPublication(ctx, { cause, list, observed, early, watched: facts.watched }, publishedOrdinal, discoveryOrdinal);
+        // A launch to publish is green, and a green launch has its publication.
+        const credits = this.handedCreditsOf(ctx, launch.publication!.tests);
+        this.reportTwoRunPublication(ctx, { cause, list, observed, early, watched: facts.watched, credits }, publishedOrdinal, discoveryOrdinal);
         this.warnEagerFailures(ctx, launch.record);
         return this.publishDryRun(ctx, launch, early);
     }
@@ -2602,7 +2690,15 @@ export class BunTestRunner implements TestRunner {
     /** The messages of a two-run publication: M-G3a, M1 (when something is left out) and, after step 3c, M-named. */
     private reportTwoRunPublication(
         ctx: DryRunContext,
-        run: { readonly cause: TwoRunCause, readonly list: readonly string[], readonly observed: ReadonlySet<string>, readonly early: readonly string[], readonly watched: boolean },
+        run: {
+            readonly cause:    TwoRunCause
+            readonly list:     readonly string[]
+            readonly observed: ReadonlySet<string>
+            readonly early:    readonly string[]
+            readonly watched:  boolean
+            /** How publication credits the files of H (M1 names those left out). */
+            readonly credits:  readonly HandedCredit[]
+        },
         publishedOrdinal: RunOrdinal,
         discoveryOrdinal: RunOrdinal
     ): void {
@@ -2612,10 +2708,12 @@ export class BunTestRunner implements TestRunner {
         }
         const kept = new Set(run.list);
         if(run.watched) {
-            const left = this.projectPathsOf(ctx, ctx.eager.filter(file => !kept.has(file)));
+            const notImported = ctx.eager.filter(file => !kept.has(file));
+            const left = this.projectPathsOf(ctx, notImported);
+            const handed = this.handedSummary(ctx, run.credits, notImported);
             const fromObservation = run.list.filter(file => run.observed.has(file)).length;
             this.logListed('info', importListTwoRunMessage(
-                { matched: ctx.eager.length, left, incremental: this.incremental },
+                { matched: ctx.eager.length, left, handed, handOffsUnread: ctx.handOffsUnread, incremental: this.incremental },
                 { observed: fromObservation, always: run.list.length - fromObservation },
                 publishedOrdinal,
                 discoveryOrdinal
@@ -2766,6 +2864,14 @@ export class BunTestRunner implements TestRunner {
      * a Complete result has anything to persist; any other is returned as it is. A run whose
      * watch list cannot be published with its registry is an Error instead.
      *
+     * The mutants of the files of H, whether or not the run also loaded them in the test
+     * process, are credited to the tests of the test files that start them, or to every test
+     * ({@link handedCredits}, {@link creditHandedCoverage}), in the result handed to Stryker
+     * only, after every check; the files of H that hold an id are stored with the campaign,
+     * before the registry is written, for their mutants' runs, which have neither the witness
+     * nor a hit limit (see mutantRunGuards). Nothing after the registry is written depends on
+     * how many ids there are.
+     *
      * @param seen - Files of E outside L the run's sensors saw (and so loaded): not watched; none by default
      */
     // Stryker disable next-line ArrayDeclaration: equivalent — watchList only drops the files of E found in seen, and E holds absolute paths, never "Stryker was here"
@@ -2781,7 +2887,9 @@ export class BunTestRunner implements TestRunner {
         // earlier versions wrote, with no correction, no generation and no watch list. With
         // coverageAnalysis 'off' the campaign watches nothing (see runWithoutCoverage).
         const watched = ctx.coverageAnalysis === 'off' ? [] : watchList(ctx.eager, launch.list, seen);
-        const campaign = isGreen(launch.result) ? { timeoutCorrectionMs: correction, watched, matched: ctx.matched } : undefined;
+        // Each test gets the every-test credits only where Stryker reads them: with ignoreStatic (never with 'all').
+        const handed = creditHandedCoverage(launch.result, this.handedCreditsOf(ctx, tests), file => shownPath(file, ctx.cwd), this.ignoreStatic && ctx.coverageAnalysis !== 'all');
+        const campaign = isGreen(launch.result) ? { timeoutCorrectionMs: correction, watched, matched: ctx.matched, handed: handed.files } : undefined;
         const unpublished = await this.buildAndPersistTestRegistry(tests, testNameIndex, testFileCoverage, campaign);
         ctx.profile?.at('registryWritten');
         if(unpublished !== undefined) {
@@ -2790,7 +2898,28 @@ export class BunTestRunner implements TestRunner {
         }
         this.warnOnUnidentifiedDryRunFailure(processResult, parsed, tests);
         this.warnOnTightDryRunTimeout(totalElapsedMs);
-        return launch.result;
+        for(const line of handed.debug) {
+            this.logger.debug('%s', line);
+        }
+        if(handed.warning !== undefined) {
+            this.logger.warn('%s', handed.warning);
+        }
+        return handed.result;
+    }
+
+    /**
+     * When the coverage exists but covers no mutant at all, every mutant will be NoCoverage
+     * (Stryker's executeNoCoverage): warn, since that is a legitimate outcome only when the
+     * tests really never touch the mutated files ('off' records no hit, so it is not judged).
+     */
+    private warnIfNoMutantCovered(result: { readonly mutantCoverage?: MutantCoverage }, coverageAnalysis: CoverageAnalysis | undefined): void {
+        if(result.mutantCoverage !== undefined && coverageAnalysis !== 'off' && !coversAnyMutant(result.mutantCoverage)) {
+            this.logger.warn(
+                'The dry run\'s coverage data shows no mutant covered by any test, per test or statically, so Stryker will report every mutant as NoCoverage. '
+                + 'Check that the mutate globs (%s) match the source files your tests import, and that the tests import those files rather than a built copy (e.g. dist/).',
+                this.mutateGlobs.join(', ') || '(none)'
+            );
+        }
     }
 
     /**
@@ -3163,7 +3292,7 @@ export class BunTestRunner implements TestRunner {
             return await this.buildGatedDryRunResult(
                 result, parsed, testHierarchy, executionOrder, totalElapsedMs,
                 { wasClosedUnexpectedly, closeInfo, duplicateFoundIdCount: collisionStats.duplicateFoundIdCount },
-                { coverageAnalysis, imported: list, coverageFile },
+                { coverageAnalysis, imported: list, coverageFile, handedIdsHeld: holdsAnyId(ctx.handed) },
                 { command: spawned.command, cwd, syncToken: syncServer.token },
                 profile
             );
@@ -3222,7 +3351,7 @@ export class BunTestRunner implements TestRunner {
         executionOrder:        number[],
         totalElapsedMs:        number,
         inspectorState:        { wasClosedUnexpectedly: boolean, closeInfo: InspectorCloseInfo, duplicateFoundIdCount: number },
-        run:                   { coverageAnalysis: CoverageAnalysis | undefined, imported: readonly string[], coverageFile: string | undefined },
+        run:                   { coverageAnalysis: CoverageAnalysis | undefined, imported: readonly string[], coverageFile: string | undefined, handedIdsHeld: boolean },
         spawnInfo:             SpawnInfo,
         profile?:              RunProfile
     ): Promise<PublishedPass> {
@@ -3264,7 +3393,7 @@ export class BunTestRunner implements TestRunner {
 
         // Like the gate, before the registry is persisted: a dry run failed for missing
         // coverage must not leave a registry behind for other workers.
-        const coverageResult = this.checkCoverageData(mutantCoverage, tests, run.coverageAnalysis, result.stderr, run.coverageFile);
+        const coverageResult = this.checkCoverageData(mutantCoverage, tests, run, result.stderr);
         if(coverageResult) {
             return { result: coverageResult };
         }
@@ -3316,9 +3445,10 @@ export class BunTestRunner implements TestRunner {
    * and its failed-test report is the more useful message.
    *
    * When coverage exists but covers no mutant at all, every mutant will be
-   * NoCoverage (Stryker's executeNoCoverage) — warn, since that is a legitimate
-   * outcome only when the tests really never touch the mutated files ('off' records
-   * no hit, so it is not judged).
+   * NoCoverage (Stryker's executeNoCoverage) — warn ({@link warnIfNoMutantCovered}).
+   * When a file of H holds a mutant id (`handedIdsHeld`), there is no warning:
+   * a coverage that covers nothing measures no id as static, so publication
+   * credits that id, and some mutant is covered.
    *
    * `[Stryker Coverage]` diagnostics from the preload are otherwise dropped on a
    * green run (the child's stderr is only shown on failure), so they are
@@ -3327,24 +3457,20 @@ export class BunTestRunner implements TestRunner {
     private checkCoverageData(
         coverage:         MutantCoverage | undefined,
         tests:            readonly RunnerTestResult[],
-        coverageAnalysis: CoverageAnalysis | undefined,
-        stderr:           string,
-        coverageFile:     string | undefined
+        run:              { readonly coverageAnalysis: CoverageAnalysis | undefined, readonly coverageFile: string | undefined, readonly handedIdsHeld: boolean },
+        stderr:           string
     ): DryRunResult | null {
         const preloadLines = extractPreloadCoverageDiagnostics(stderr);
         if(coverage !== undefined || tests.some(t => t.status === TestStatus.Failed)) {
             if(preloadLines.length > 0) {
                 this.logger.warn('The coverage preload reported problems on the dry-run child\'s stderr:\n%s', preloadLines.join('\n'));
             }
-            if(coverage !== undefined && coverageAnalysis !== 'off' && !coversAnyMutant(coverage)) {
-                this.logger.warn(
-                    'The dry run\'s coverage data shows no mutant covered by any test, per test or statically, so Stryker will report every mutant as NoCoverage. '
-                    + 'Check that the mutate globs (%s) match the source files your tests import, and that the tests import those files rather than a built copy (e.g. dist/).',
-                    this.mutateGlobs.join(', ') || '(none)'
-                );
+            if(!run.handedIdsHeld) {
+                this.warnIfNoMutantCovered({ mutantCoverage: coverage }, run.coverageAnalysis);
             }
             return null;
         }
+        const { coverageAnalysis, coverageFile } = run;
         return this.missingCoverageResult(coverageAnalysis, preloadLines, coverageFile);
     }
 
@@ -3426,7 +3552,7 @@ export class BunTestRunner implements TestRunner {
         tests: RunnerTestResult[],
         testNameIndex: Map<string, string>,
         testFileCoverage: TestFileCoverage | undefined,
-        campaignInput: { readonly timeoutCorrectionMs: number, readonly watched: readonly string[], readonly matched: readonly string[] } | undefined
+        campaignInput: CampaignInput | undefined
     ): Promise<string | undefined> {
         this.cachedTestNames = new Set(tests.map(t => t.name));
         // Stryker disable all: defensive check — buildTestsFromInspector always deduplicates names, so tests.length === cachedTestNames.size in normal operation; this entire block is unreachable defensive code
@@ -3532,7 +3658,7 @@ export class BunTestRunner implements TestRunner {
             readonly testFileDurations: ReadonlyMap<string, number>
         },
         testFileCoverage: TestFileCoverage | undefined,
-        campaignInput: { readonly timeoutCorrectionMs: number, readonly watched: readonly string[], readonly matched: readonly string[] } | undefined
+        campaignInput: CampaignInput | undefined
     ): Promise<void> {
         // registryPath lives in the run's private temp directory, resolved (created/verified)
         // now rather than reused from init (cwd may differ from init's). Safe to call
@@ -3575,21 +3701,20 @@ export class BunTestRunner implements TestRunner {
         if(campaign !== undefined) {
             // The registry now names a new generation: an earlier campaign's marker is stale.
             await removeQuietly(path.join(runDir, ABORT_MARKER_FILE));
-            this.campaign = { ...campaign, dir: runDir, watched: new Set(campaign.watchList) };
+            this.campaign = campaignOf(campaign, runDir);
         }
         // Stryker disable next-line StringLiteral: diagnostic logging message
         this.logger.debug('Wrote dryRun registry to %s (%d entries)', registryPath, indexes.cachedTestNames.size);
     }
 
     /**
-     * A new campaign's state for the registry: a new generation, W, and (inPlace only) the
-     * fingerprint of every file matched by mutate (test files included, as init() computes
-     * it in rejectIfCampaignStopped); W is written first, under the generation's own name.
+     * A new campaign's state for the registry: a new generation, W, the files of H whose
+     * mutants publication credited for being handed to a worker or a child process, and
+     * (inPlace only) the fingerprint of every file matched by mutate (test files included,
+     * as init() computes it in rejectIfCampaignStopped); W is written first, under the
+     * generation's own name. The state goes into the registry, which is renamed into place.
      */
-    private async writeCampaignFiles(
-        runDir: string,
-        campaignInput: { readonly watched: readonly string[], readonly matched: readonly string[] }
-    ): Promise<CampaignState> {
+    private async writeCampaignFiles(runDir: string, campaignInput: CampaignInput): Promise<CampaignState> {
         const { watched } = campaignInput;
         const generation = newGeneration();
         const watchListFile = watched.length === 0 ? null : watchListFileFor(generation);
@@ -3597,6 +3722,7 @@ export class BunTestRunner implements TestRunner {
             generation,
             watchList:   [...watched],
             watchListFile,
+            handed:      [...campaignInput.handed],
             // Only inPlace campaigns share a run directory (see rejectIfCampaignStopped).
             fingerprint: watchListFile === null || !this.inPlace ? null : await campaignFingerprint(campaignInput.matched),
         };
@@ -3787,6 +3913,36 @@ export class BunTestRunner implements TestRunner {
         return corrected.timeoutMs;
     }
 
+    /**
+     * The file of the active mutant (Stryker's `sandboxFileName`, the file as E names it) when
+     * the campaign credited its mutants for being handed to a worker or a child process, to the
+     * tests that start it or to every test; undefined otherwise.
+     */
+    private handedFileOf(options: MutantRunOptions): string | undefined {
+        // Stryker's type says a mutant run always has one; a caller that gives none exempts nothing.
+        if(typeof options.sandboxFileName !== 'string') {
+            return undefined;
+        }
+        const file = path.resolve(options.sandboxFileName);
+        return this.campaign?.handedFiles.has(file) === true ? file : undefined;
+    }
+
+    /**
+     * The hit limit and the watch list of a mutant run's child. A mutant of a file handed to a
+     * worker or a child process, however publication credited it, may run there first: what the
+     * tests load and execute in the test process afterwards (a fallback that imports a support
+     * file and the handed file, and runs its code many times) follows from the mutant. So its run
+     * has no witness, which looks only at the mutant's first execution in the test process, and
+     * no hit limit, which Stryker derived from hits that measured nothing of the worker or the
+     * child (see creditHandedCoverage); the run's timeout still applies. Every other run gets both.
+     */
+    private mutantRunGuards(options: MutantRunOptions): { readonly hitLimit: number | undefined, readonly watchList: string | undefined } {
+        if(this.handedFileOf(options) !== undefined) {
+            return { hitLimit: undefined, watchList: undefined };
+        }
+        return { hitLimit: options.hitLimit, watchList: this.watchListForMutantRuns() };
+    }
+
     /** The watch list every mutant run's child gets: the campaign's, when it watches anything. */
     private watchListForMutantRuns(): string | undefined {
         const { campaign } = this;
@@ -3919,6 +4075,7 @@ export class BunTestRunner implements TestRunner {
         this.currentAbortController = abortController;
         // Per spawn, so neither a retry nor a later run can accept another child's report.
         const hitLimitToken = newHitLimitToken();
+        const guards = this.mutantRunGuards(options);
         // Narrowed to the covering tests' own files when the run is targeted; the full
         // list whenever it is not, or whenever the narrowing cannot be proven safe (see
         // resolveCoveringTestFiles). A file-scoped run (Stryker's testFiles option) runs
@@ -3938,9 +4095,9 @@ export class BunTestRunner implements TestRunner {
                 bunArgs:               this.mutantBunArgs, // No --randomize/--seed: see stripRandomizeArgs
                 bunfigPath,
                 activeMutant:          options.activeMutant.id,
-                hitLimit:              options.hitLimit, // Arms the instrumenter's infinite-loop protection in the preload
+                hitLimit:              guards.hitLimit, // Arms the instrumenter's infinite-loop protection in the preload
                 hitLimitToken, // The preload signs its hit-limit report with it; see readReportedHitCount
-                watchList:             this.watchListForMutantRuns(), // The witness's files, signed with the same token; see enforceWitness
+                watchList:             guards.watchList, // The witness's files, signed with the same token; see enforceWitness
                 bail:                  !options.disableBail, // Bail on first failure unless Stryker's disableBail is set
                 sequentialMode:        true,            // Match dryRun's serialized execution for deterministic results
                 preloadScript:         this.preloadScriptPath, // Needed to set globalThis.__stryker__.activeMutant

@@ -490,8 +490,9 @@ describe('BunTestRunner cheapest-first file order and fixed test order in mutant
         const CHEAPEST = [BETA, GAMMA, ALPHA];
         const durations: [string, number][] = [[ALPHA, 30], [BETA, 5], [GAMMA, 12]];
         const ALL_TESTS = [id(ALPHA, 'a1'), id(BETA, 'b1'), id(GAMMA, 'g1')];
-        /** lib.ts instrumented: mutants 7, 8 and 9. */
-        const LIB_CODE = 'export const f = () => stryMutAct_9fa48("7") ? 0 : (stryCov_9fa48("7", "8"), stryMutAct_9fa48("8") ? 1 : stryMutAct_9fa48("9") ? 2 : 3);';
+        /** lib.ts instrumented: mutants 7, 8 and 9 (after the header's helpers, whose bodies do not matter here). */
+        const LIB_CODE = 'function stryCov_9fa48() {}\nfunction stryMutAct_9fa48(id) {}\n'
+          + 'export const f = () => stryMutAct_9fa48("7") ? 0 : (stryCov_9fa48("7", "8"), stryMutAct_9fa48("8") ? 1 : stryMutAct_9fa48("9") ? 2 : 3);';
 
         const killedIn = (file: string, test: string): typeof mutantOutcome => ({ exitCode: 1, stdout: '', stderr: `${file}:\n(fail) ${test} [1.00ms]\nBailed out after 1 failure\n`, timedOut: false });
         const survived = (): typeof mutantOutcome => ({ exitCode: 0, stdout: ' 3 pass\n', stderr: '', timedOut: false });

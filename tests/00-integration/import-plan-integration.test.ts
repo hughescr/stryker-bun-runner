@@ -235,7 +235,7 @@ describe('the dry run\'s import plan (real bun children)', () => {
         expect(result.status).toBe(DryRunStatus.Complete);
         expect(logged.debug).toContain(
             'The import scan was not started: the bunfig\'s [loader] maps file extensions to loaders, which the import scan does not model. '
-            + 'A plain run of the tests is observed first, then the run that publishes results.'
+            + 'A plain run of the tests is observed first, then the run that publishes results. Files handed to a worker or a child process are not read.'
         );
         expect(runsOf(logged)).toEqual({ plain: 1, inspected: 1 });
         // flag.js was seen loading, so the published run imported it first: its module-level mutant is static.
@@ -256,7 +256,7 @@ describe('the dry run\'s import plan (real bun children)', () => {
         expect(result.status).toBe(DryRunStatus.Complete);
         expect(logged.debug).toContain(
             'The import scan was not started: the bunfig\'s [test].pathIgnorePatterns makes bun skip matching test files even when the runner names them, '
-            + 'and the runner does not reproduce bun\'s matching. A plain run of the tests is observed first, then the run that publishes results.'
+            + 'and the runner does not reproduce bun\'s matching. A plain run of the tests is observed first, then the run that publishes results. Files handed to a worker or a child process are not read.'
         );
         expect(runsOf(logged)).toEqual({ plain: 1, inspected: 1 });
     }, 90_000);

@@ -210,7 +210,7 @@ describe('the sensors: every way of loading a file that a plain run must see', (
 
     it('sensors: `dynamic` (createRequire), two runs; the plain run sees every file of the matrix but the documented residue', async () => {
         // No comparison with bun.alwaysImport 'all' here: importing 0-pending.js before the tests never settles.
-        const { dir } = await projects.enter('sensors', F.SENSORS);
+        const { dir, instrumented } = await projects.enter('sensors', F.SENSORS);
 
         const { result, logged } = await dryRunOnce({ mutate: F.SENSORS_MUTATE });
 
@@ -219,14 +219,24 @@ describe('the sensors: every way of loading a file that a plain run must see', (
         expect(result.status).toBe(DryRunStatus.Complete);
         expect(testsOf(result).every(([, status]) => status === 0)).toBe(true);
         // Seen, so imported first: h-plain, h-throw, h-evict, h-query, h-linked (by header); 0-plain, 0-slow,
-        // 0-preload-kept, 0-create-require (in the module cache). Not seen: the residue, h-dep-parent (its body never
-        // ran) and h-never (never loaded).
+        // 0-preload-kept, 0-create-require (in the module cache). Not seen: the residue, h-dep-parent (its body
+        // never ran), h-never (never loaded), and h-worker and h-child, which run in a worker and a child process.
         expect(await watchedFiles(dir)).toEqual([
             'src/0-dep-throws.js', 'src/0-evict-esm.js', 'src/0-evict-hook.js', 'src/0-evict.cjs', 'src/0-pending.js', 'src/0-preload-transient.cjs',
             'src/0-throw.cjs', 'src/0-throw.mjs', 'src/h-child.js', 'src/h-dep-parent.js', 'src/h-never.js', 'src/h-worker.js',
         ]);
+        expect(logged.debug.find(line => line.startsWith('Import scan: '))).toContain(', 2 handed to a worker or a child process [src/h-child.js, src/h-worker.js], ');
         expect(logged.info).toHaveLength(1);
         expect(logged.info[0]).toStartWith('Dry run: of the 21 files matched by mutate, the runner imports 9 before the tests of the second run: the 9 that a first run of the tests was seen to load. ');
+        expect(logged.info[0]).toContain(' The tests hand 2 of them to a worker or a child process (src/h-child.js, src/h-worker.js), so their mutants are reported as covered by every test. If the tests do load one of the others ');
+        // The preload's createRequire can load anything, so their mutants are reported as static, and Stryker runs every
+        // test against each of them. The test files that can start them are credited too: a.test.js, which starts them,
+        // and b.test.js, whose require.cache the scan cannot follow.
+        const handedIds = [...idsIn(instrumented, dir, 'src/h-child.js'), ...idsIn(instrumented, dir, 'src/h-worker.js')];
+        const starters = testsOf(result).map(([id]) => id).filter(id => id.startsWith('a.test.js > ') || id.startsWith('b.test.js > ')).toSorted((a, b) => a.localeCompare(b));
+        expect(handedIds.length).toBeGreaterThan(1);
+        expect(starters).toContain('b.test.js > 0-evict-hook');
+        expect(handedIds.map(id => ownersOf(result, id))).toEqual(handedIds.map(() => ['static', ...starters]));
         expect(logged.warn).toEqual([
             'Importing src/h-throw.js before the tests failed: Error: h-throw. The dry run continued, as earlier versions did without saying so. A test that loads this file afterwards gets the same error.',
         ]);

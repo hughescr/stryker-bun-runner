@@ -120,15 +120,55 @@ export interface DiscoveryRecord extends ObservationRecord {
 /** The input file of the import scan helper. Every path is absolute. */
 export interface ImportScanInput {
     /** E, in E's order. */
-    readonly eager:      readonly string[]
+    readonly eager:          readonly string[]
     /** The test files bun will run, the project's `[test].preload` files and the user's `--preload` files. */
-    readonly roots:      readonly string[]
+    readonly roots:          readonly string[]
+    /**
+     * The roots that are test files and not also preloads: a file of H whose hand-offs only
+     * these can reach is credited to their tests; one that another root can reach, to every
+     * test (see the scan's attribution of H).
+     */
+    readonly tests:          readonly string[]
     /** K, as E strings. */
-    readonly always:     readonly string[]
+    readonly always:         readonly string[]
     /** The project's applicable tsconfig, or null when it has none. */
-    readonly tsconfig:   string | null
+    readonly tsconfig:       string | null
     /** The project directory: a file whose real path is inside it and has no `node_modules` segment below it is project code. */
-    readonly projectDir: string
+    readonly projectDir:     string
+    /** What reading H may cost; the helper's own defaults (HAND_OFF_BUDGET in import-scan.ts) when absent. */
+    readonly handOffBudget?: HandOffBudget
+}
+
+/**
+ * The budget of the import scan's hand-off work (H), kept apart from the scan's answer: over
+ * any of its limits, or on any error, H is discarded (empty, with a note) and the answer, its
+ * sets, its reasons and its statistics are what they are without it.
+ */
+export interface HandOffBudget {
+    /** Wall time in milliseconds of all the hand-off work: reading hand-offs in the files the answer reads, the walk over H's closure, and reading the mutant ids of H's files. */
+    readonly wallMs: number
+    /** How many files the walk over H's closure may visit. */
+    readonly files:  number
+    /** How many mutant ids H's files may hold in all. */
+    readonly ids:    number
+}
+
+/** A file of H, and the ids of the mutants its instrumented code holds (read from its tokens by the helper; see instrumentedMutantIds in import-scan.ts). */
+export interface HandedFile {
+    /** An E string. */
+    readonly file:       string
+    /** Each id once, in the order of the file's first call of it. */
+    readonly ids:        readonly string[]
+    /**
+     * The test files (strings of the input's `tests`, in its order) that can start a
+     * hand-off leading to the file: a test file whose own code, or code it can load, holds
+     * such a hand-off. Absent when the scan could not tell which test files can, or none is
+     * known and a root that is not a test file (a preload) can reach such a hand-off: every
+     * test may then start one.
+     */
+    readonly launchers?: readonly string[]
+    /** Beside {@link launchers} only: a root that is not a test file can reach such a hand-off too, so every test may start one as well. */
+    readonly every?:     true
 }
 
 /**
@@ -146,13 +186,23 @@ export interface ImportScanResult {
     readonly mandatory:    readonly string[]
     /** B: files of E reached only through a string-literal `import()` or `require()` written in a root file (and what those import statically). */
     readonly named:        readonly string[]
+    /**
+     * H: files of E that a root, or project code the roots reach, hands to a worker or a
+     * child process by a literal path, and what those import statically or load with a
+     * literal `require()` or `import()`, each with its mutant ids and the test files that
+     * can start it, in E's order. It changes neither the answer nor the list: at
+     * publication, the mutants of a file of H are credited to the tests of those test
+     * files, or to every test (see handedCredits). Empty when the hand-off work went over
+     * its budget or failed (a note says why).
+     */
+    readonly handed:       readonly HandedFile[]
     /** Why the answer is `dynamic`: the first decisive reason. Empty otherwise. */
     readonly reasons:      readonly string[]
     /** Facts worth logging at debug that do not change the answer. */
     readonly notes:        readonly string[]
-    /** How many files the scan read. */
+    /** How many files the scan read for its answer (the hand-off work's own files not counted). */
     readonly scannedFiles: number
-    /** Time spent inside the helper, in milliseconds (the parent measures the whole launch itself). */
+    /** Time spent inside the helper on the answer, in milliseconds (the hand-off work not counted; the parent measures the whole launch itself). */
     readonly elapsedMs:    number
 }
 

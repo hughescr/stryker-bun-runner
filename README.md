@@ -208,9 +208,19 @@ What can change after you upgrade:
   imported, to see which files they load ([details](#if-the-dry-run-runs-your-tests-twice)).
 - **A test that passed only because a file was imported first** can now fail, and the dry run
   stops ([what to do](#if-the-first-plain-run-of-the-tests-fails)).
-- **A file that only a package, a worker or a child process loads** is not seen by the runner.
-  List it in `bun.alwaysImport`. If a mutant run later finds that a package loaded such a file, it
-  stops the Stryker run and names the file ([what to do](#if-a-mutant-run-stops-the-campaign)).
+- **A file that only a package loads** is not seen by the runner. List it in `bun.alwaysImport`.
+  If a mutant run later finds that a package loaded such a file, it stops the Stryker run and names
+  the file ([what to do](#if-a-mutant-run-stops-the-campaign)).
+- **A file that the tests run in a worker or a child process** now has its mutants tested.
+  Before, a mutant there that no test reached in the test process was NoCoverage. When the path is
+  written out in the call that starts the worker or the child (for a child, as the script that bun
+  or node runs), the runner reports every mutant of that file as covered by the tests in the test
+  files that start it, so Stryker runs those tests against each of them; when a preload may start
+  it, or the runner cannot tell all the test files that do, by every test too (a
+  [static mutant](#terms)), beside the tests of the test files it knows to start it. This
+  holds also for a file that a test imports as well. The runner does not import a file in the test
+  process because the tests hand it to a worker or a child
+  ([details](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process)).
 - **`coverageAnalysis: 'all'` and `'off'` now do what Stryker says they do**
   ([coverageAnalysis](#coverageanalysis)). Before, the runner gave Stryker per-test coverage
   whatever the value, so they behaved like `'perTest'`. Now, with `'all'`, each mutant that some
@@ -473,6 +483,13 @@ differ with `'off'` as well:
 Stryker cannot see that a new or changed test now reaches a mutant, so it keeps the earlier result
 of a mutant that was Survived or NoCoverage. With these values, run with `--force` (or set
 `incremental: false`) each time you need results that reflect your current tests, not only once.
+The same holds, with any value, for the mutants of the files that your tests
+[hand to a worker or a child process](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process):
+the tests recorded as covering them (the tests known to start their file and those that reach them
+in the test process; every test for those covered by every test only with `ignoreStatic`, since
+without it that coverage is static, which names no test; none with `'all'`) do not show what the
+worker or the child does, so run with `--force` after upgrading the runner and whenever the tests
+that drive the worker or the child change.
 
 With `'all'`, Stryker may warn that static mutants take most of the time and suggest
 `ignoreStatic`. With `'all'` every mutant that some test reaches is a [static mutant](#terms) to
@@ -522,9 +539,24 @@ that runs none of your code. Then:
   files load, and then makes the dry run proper with those files imported first
   ([details](#if-the-dry-run-runs-your-tests-twice)).
 
+A mutated file that your tests, or the code they import, start in a `Worker` or a child process
+is not imported for that. When its path is written out in that call, the runner reports its
+mutants as covered by the tests in the test files that start it, and, when a preload may start it,
+by every test too ([details](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process)).
+
 When some files are left out, an info line after the dry run says which ones, for example:
 
 > `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests: <M> that the test files or preloads import statically. It does not import the other <K> itself: <files>. If the tests do load one of those in a way the runner cannot see (through a package, a worker or a child process), add it to bun.alwaysImport.`
+
+When some of those files are ones that the tests start in a worker or a child process, a sentence
+after the list names them and says how their mutants are covered:
+`The tests hand <n> of them to a worker or a child process (<files>), so their mutants are reported as covered by the tests in <m> test files that start them.`
+For files that every test may start (a preload starts them, say) it ends `as covered by every test.`
+instead, and when there are files of both kinds it names each kind:
+`The tests hand <n> of them to a worker or a child process: the mutants of <a> (<files>) are reported as covered by the tests in <m> test files that start them, and those of <b> (<files>) as covered by every test.`
+The advice that follows is then for the other files, and for loads in the test process only:
+`If the tests do load one of the others in a way the runner cannot see (through a package), add it to bun.alwaysImport. A file that only a worker or a child process runs is not covered by that: it needs the call that starts it written in a form the runner reads (the file's path written out in the call), or coverageAnalysis: 'off'.`
+When the tests hand all of them to a worker or a child process, there is no advice.
 
 The two options that change what is imported are `bun.alwaysImport` and `bun.importDiscovery`
 ([options table](#configuration)). With Stryker's `incremental` set, every message below that
@@ -559,6 +591,11 @@ they load, and then the dry run proper, with those files imported first.
 run":
 
 > `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests of the second run: the <M> that a first run of the tests was seen to load. It does not import the other <K> itself: <files>. If the tests do load one of those in a way the runner cannot see (through a package, a worker or a child process), add it to bun.alwaysImport.`
+
+When a setting stopped the runner from reading the imports at all (below), or that reading gave
+no usable answer, the last sentence reads instead:
+`If the tests do load one of those in a way the runner cannot see (through a package), add it to bun.alwaysImport. A file that only a worker or a child process runs is not covered by that: it needs the call that starts it written in a form the runner reads (the file's path written out in the call), or coverageAnalysis: 'off'.`
+(see [If a test runs a mutated file in a worker or a child process](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process)).
 
 If what is left of Stryker's time budget for the dry run looks too short for the next run, a
 warning says so:
@@ -778,19 +815,284 @@ results as incomplete.
 
 ### If a test runs a mutated file in a worker or a child process
 
-**The situation.** A test runs a mutated file only inside a `Worker` or a child process. The runner
-sees only what loads in the test process, so it does not import that file before the tests.
-
-**The message.** None. The file's mutants that no test reaches in the test process are NoCoverage.
-
-**What to do.** Add the file to `bun.alwaysImport`, which imports it before the tests as earlier
-versions did:
+**The situation.** A test runs a mutated file inside a `Worker` or a child process, for example:
 
 ```javascript
-bun: {
-  alwaysImport: ['src/workers/resize.ts'],
-},
+// src/pool.ts, which a test imports
+const worker = new Worker(new URL('./resize-worker.ts', import.meta.url));
+
+// a test file
+Bun.spawnSync([process.execPath, 'src/cli.ts', '--help']);
 ```
+
+**What the runner does.** When the file's path is written out in the call that starts the worker
+or the child, the runner reports every mutant in that file, and in the mutated files that it
+loads, as covered by the tests that can start it: every test in each test file whose own code, or
+code that it loads, makes that call. Stryker then runs those tests against each of these mutants.
+When a preload, or another file that runs for every test file, can make the call, or the runner
+cannot tell which test files can, it reports the mutants as covered by every test too, as
+[static mutants](#terms), so that Stryker runs your whole suite against each of them. With
+`ignoreStatic: true` it also reports them as covered by each test that ran in the dry run, so that
+Stryker still runs your whole suite against them (see below for the limit). The files it loads
+are those of its `import` statements, and those of a `require('…')` or an `import('…')` whose path is a string, wherever it is in the file
+(in a function that may never run, too), and so on from each of those, whether or not `mutate`
+matches them (an `entry.cjs` that only does `require('./cli.js')`, say), also in a file that has
+something else the runner cannot follow, such as a CommonJS main guard (`if (require.main ===
+module)`); a `require()` or an `import()` whose path is computed is not followed. When a file that
+the worker or the child loads has something the runner cannot follow (a main guard, a
+`require(process.argv[2])`, a computed `import()`), the tests that start it are taken for tests
+that can start every such file, so a weaker test that starts the same file another way is never
+its only test. In the test process, a file with a main guard (a test file, or a file a test loads)
+is one the runner cannot read in full: it does not take that file's `require('…')` calls for
+files to import before the tests (see
+[If the dry run runs your tests twice](#if-the-dry-run-runs-your-tests-twice)). It still reads the
+calls in that file that start a worker or a child
+(`const { execFileSync } = require('node:child_process')` beside `if (require.main === module)`):
+reading `require.main` does not stop it from trusting the file's `require`.
+
+This holds whether or not a test also imports the file. A file that a unit test imports and a CLI
+test runs in a child process is covered by the unit test, for what it runs in the test process,
+and by every test in the CLI test's file, for what the child runs, so a weak unit test no longer
+hides the CLI test that would kill the mutant.
+
+The runner does not import a file in the test process because the tests hand it to a worker or a
+child process, so a file that no test imports runs only where your tests start it. The mutant is
+active there: the runner names the mutant to run in an environment variable when it starts the
+tests, and the worker or the child receives it with the rest of the environment. So the test that
+checks what the worker or the child does can kill the mutant, wherever it is in the file: in code
+that runs when the file loads, or in a message handler that runs later. That holds for the calls in
+a test file, in a preload and in the code that they load (by `import` statements, or by a
+`require('…')` or an `import('…')` whose path is a string, as above), and for a file that the
+worker or the child starts in turn (its tests are those that start the first one). When the file
+that the worker or the child starts with is not one that `mutate` matches (a small launcher
+script, say), the mutated files that it loads are reported the same way. The info line after the
+dry run names those of these files that the runner does not import before the tests, and says how
+their mutants are covered; a file that the tests also import is counted only in a debug line.
+
+To find the test files that can start a file, the runner follows what each test file loads: its
+`import` statements, and the files it, or the files it loads, name in a `require('…')` or an
+`import('…')` whose path is a string. A test file that loads something the runner cannot follow (a
+computed `import()`, say) is taken for one that can start every such file, and so is a test file
+whose call the runner recognises but whose path it cannot read (see below): a path held in a `let`
+or computed, a worker with a `preload` option (the files it preloads run in the worker too, and
+the runner does not read them; the worker's own file is read as usual), a `fork` with an
+`execArgv` option (`fork('./main.cjs', [], { execArgv: ['-r', './src/setup.js'] })`: node's flags
+load files before the script, which the runner does not read; the script is read as usual), a
+command line run through a shell (`exec` and `execSync` of `node:child_process`, bun's `` $`…` ``
+from `bun` or `Bun.$`), a function that starts a worker or a child used other than by calling it
+where it is named (`const execFileAsync = promisify(execFile)`, `const run = Bun.spawnSync`,
+`{ execFile }` stored or exported, `class Pool extends Worker {}`: what it starts is called
+somewhere the runner does not look; an `import`, `typeof` or `instanceof` of it does not count),
+bun or node started with
+something other than a script (`['bun', 'test']`, `-e`, a
+script of your `package.json` such as `['bun', 'run', 'verify']`), a path that names no file that
+exists, a command it cannot read, or one that may run through a shell, say. So does a test file
+that starts a file whose own call the runner cannot read in that sense (a driver script that starts
+what its arguments name), or that loads something the runner cannot follow (above). So a test
+file that starts the CLI with a computed path, beside another that
+writes the path out, has its tests run against the CLI's mutants too. A call whose command is a
+plain program name (`Bun.spawnSync(['git', 'status'])`) starts none of your files and changes
+nothing. A test that starts the worker or the child through code that its own file does not load
+(a function that another file put on `globalThis`, say) is not counted. When the runner cannot
+tell which test bun ran in which file, bun ran a test file the runner did not read, or a test file
+it names as a starter ran no test, it reports these mutants as covered by every test too, beside
+the tests of the starters it can tell.
+
+This works only when the runner can read your tests' imports before the dry run. A setting that
+stops it from reading them (a `[loader]` section or `jsx` settings in your bunfig, or flags such as
+`--conditions`, `--loader` or `--define` in `bun.bunArgs`: see
+[If the dry run runs your tests twice](#if-the-dry-run-runs-your-tests-twice)) also stops it from
+reading these calls, and so does a reading that fails. The debug line `The import scan was not
+started: …` or the info line `The import scan gave no usable answer: …` then ends with
+`Files handed to a worker or a child process are not read.` The mutants that run only in the
+worker or the child are then NoCoverage. Listing their files in `bun.alwaysImport` does not help:
+it imports them in the test process, not where they run. If you cannot drop the setting, use
+Stryker's `coverageAnalysis: 'off'`: Stryker then runs every test against every mutant, those
+mutants included, at the cost of a run of your suite per mutant.
+
+What to know about it:
+
+- Each of these mutants costs a run of the tests in the test files that start its file, or of your
+  whole suite when it is covered by every test.
+- Stryker's `ignoreStatic: true` runs a static mutant only against the tests that the coverage
+  names for it, and skips one that has none. With it, the mutants covered by every test are
+  covered by each test too, so it runs every test against them. That costs one entry per test and
+  mutant in the coverage handed to Stryker; past 5,000,000 entries (1,000 tests and 6,000 such
+  mutants, say) the runner reports them as static only and warns: Stryker then skips them, or runs
+  only the tests known to start their file. To test them, run without `ignoreStatic`, or write the
+  path of the worker's or the child's file out in the test file that starts it, so that the runner
+  can tell which tests start it.
+  A mutant that runs when a test imports its file stays static, and the tests that start the file
+  are among its tests, so with `ignoreStatic` those tests run for it. The mutants covered only by
+  the tests that start their file are not static, and run as usual.
+- A file that a test also imports, or that `bun.alwaysImport` keeps, is imported in the test
+  process like any other file the tests load: its mutants keep the coverage that the tests reach
+  there, and are covered by the tests that start the worker or the child too. A mutant that runs
+  when the file loads in the test process is static, and stays so. There is no need to list a file
+  in `bun.alwaysImport` because a worker or a child process runs it.
+- In a mutant run of one of these mutants, the runner does not check for mutated files that the dry
+  run missed (see [Mutant runs](docs/internals.md#the-witness-in-mutant-runs)), and does not apply
+  Stryker's hit limit (the run's timeout still applies): the mutant may run in the worker or the
+  child first, and what a test then loads and runs in the test process (a fallback that imports a
+  support file and the mutated file and calls it many times, say) follows from the mutant. Stryker
+  sets the hit limit from the hits the dry run counted, and for these mutants that count says
+  nothing of what the worker or the child runs: it is one hit for each test the runner reports,
+  beside what the tests reached in the test process. The runs of every other mutant keep both.
+- With Stryker's `incremental`, Stryker reuses the result that an earlier run saved for one of these
+  mutants unless it sees a change in the mutant or in a test that it records as covering it. By
+  default those are the tests known to start its file and the tests that reach it in the test
+  process: a mutant covered by every test is static, which names no test, so a change in any other
+  test goes unseen. Only with `ignoreStatic` are such mutants recorded as covered by every test that
+  ran; with `coverageAnalysis: 'all'`, by none. Run with `--force` after upgrading the runner, and
+  whenever the tests that drive the worker or the child change.
+- When the runner takes a file for one that a worker or a child process runs and it is not, its
+  mutants run against the tests that seem to start it (or your whole suite) and show as Survived
+  instead of NoCoverage, and their runs have neither the check nor the hit limit above. Nothing
+  else changes: which files are imported, and how many times the dry run runs your tests, do not
+  depend on what the runner reads here.
+
+The runner reads these calls, and in each only the argument that names the code to run:
+
+- `new Worker(…)` (the global one, `globalThis.Worker`, or `Worker` from `node:worker_threads`) and
+  `fork(…)` from `node:child_process`: the first argument. A worker whose options may hold `eval`
+  (anything but `eval: false`, or options that are not written out as an object) runs that argument
+  as code, so the runner reads nothing. A worker whose options hold `preload` runs those files
+  first, which the runner does not read: it reads the worker's own file, and takes the call for one
+  whose path it cannot read as well (above). So it does for a `fork` whose options may hold
+  `execArgv` (one other than `execArgv: false`, or options that are not written out as an object).
+- `Bun.spawn(…)` and `Bun.spawnSync(…)`, and `spawn`, `spawnSync`, `execFile` and `execFileSync`
+  from `node:child_process`: the script, when the command is bun or node (`process.execPath`,
+  `process.argv0`, `process.argv[0]`, `'bun'` or `'node'`; `process` may be the global or a
+  default or namespace import of `node:process`, and `execPath` may be imported from it). The
+  script is the first argument after the command, or after `run` for bun. For node, any word there
+  is the path of the script (`['node', 'cli']` runs `./cli.js`). For bun, a word with a `.` or a `/`
+  is a path (after `run`, only one that starts with `./` or `../`, or is absolute); any other word
+  (`['bun', 'cli']`, `['bun', 'run', 'cli']`) names a script of your `package.json` first, so the
+  runner reads it as a file only when the nearest `package.json` from where the child runs has no
+  script of that name, and takes the call for one whose path it cannot read when it has one. A few
+  flags that take no value may come before it (`--smol`, `--bun`, `--hot`, `--watch`,
+  `--no-install`, `--no-warnings`); after any other flag (`-e`, `--preload`, `--cwd`, …) or a
+  subcommand of bun (`bun test`, `bun x`), the runner reads nothing. Each of
+  these words may be held in a `const` (below): `const mode = 'run'` reads as `'run'` written in the
+  call. With any other command, such as `echo` or `git`, it reads only the command itself, when that
+  is the path of a script. For the functions of `node:child_process`, it reads nothing when the
+  options may run the command through a shell: a `shell` option other than `shell: false`, or
+  options that are not written out as an object. `exec` and `execSync`, and bun's shell (`$` from
+  `bun`, `Bun.$`), always run a command line through a shell, so the runner reads nothing in them,
+  and takes the call for one whose path it cannot read.
+
+That argument can be a path written as a string, `new URL('…', import.meta.url)` (with or without
+`.href` or `.pathname`), `import.meta.resolve('…')`, `require.resolve('…')`, or
+`path.join(import.meta.dir, '…')` (also `path.resolve`, `join` or `resolve` imported from
+`node:path`, `import.meta.dirname` and `__dirname`). It can also be a name that a `const` in the
+same file sets to one of these, at the top level or in a block around the call, when nothing else
+in the file declares that name:
+
+```js
+const CLI = path.join(import.meta.dir, '../src/cli.ts');
+test('help', () => { Bun.spawnSync([process.execPath, CLI, '--help']); });
+```
+
+A plain string is read as bun reads it:
+relative to the directory the worker or the child runs in, which is your project directory, or the
+`cwd` written as a string in the call's options. It is not relative to the file that makes the
+call. When the `cwd` is not written out as a string, or something else in the options could supply
+it (a second `cwd`, a spread, a getter), the runner does not read a relative path. Anything else in
+the call (other arguments, the rest of the options, the environment) is ignored. An array with a
+hole before the script (`[process.execPath, , './a.js']`) gives nothing. In a file that calls
+`process.chdir` anywhere (also `chdir` imported from `node:process`), the runner does not read a
+path relative to the working directory (`'./cli.js'`, also with a relative `cwd`): write it
+relative to the file (`new URL('./cli.js', import.meta.url)`, `path.join(import.meta.dir,
+'cli.js')`) or absolute. Only a `process.chdir` in the file that makes the call counts: a helper
+of another file that changes directory around a callback that starts the child (`inFixture(() =>
+Bun.spawnSync([process.execPath, './cli.js']))`) is not seen, and the path is read against the
+project directory.
+
+When bun runs the script (a `Worker`, `fork`, or a command that is bun), the runner finds the file
+the way bun does: `./src/cli.js` names `src/cli.ts` when there is no `src/cli.js`, `.jsx` names
+`.tsx`, `.mjs` names `.mts`, `.cjs` names `.cts`, a path without an extension (`./src/cli`)
+takes the extension of the file that exists, and a directory its `index` file. For `node`, it finds
+the file the way node finds its main script: the path as written, else with `.js` (`./cli` names
+`cli.js`; node adds no `.mjs`, `.cjs` or `.ts`), else a directory's `index.js`. A directory with a
+`package.json` is not read (bun runs the file of its `module` field before that of `main`): name
+the file. For a command that is itself a script, the path is taken as written. A path that names no
+file that exists makes the call one whose path the runner cannot read (see above). What the script
+loads in turn is resolved as bun resolves it, also for a child started with `node`: node resolves a
+`require('./x')` its own way, so where an `x.js` and an `x.ts` stand side by side, the child may
+load another file than the one the runner follows.
+
+To keep it simple, the runner does not follow scopes: when a file declares or assigns the name of
+the function it would read (`spawn`, `path`, `URL`, say) anywhere else, as a parameter, a variable
+or the target of an assignment, it reads no call of that name in the file, and the mutants of the
+file it starts keep the coverage that the tests reach in the test process. The same holds when the
+file assigns the function as a property (`globalThis.Worker = FakeWorker`, `Bun.spawn = fake`,
+`childProcess.fork = fake`) or assigns the global itself (`Worker = FakeWorker`), under any
+spelling: a write through `globalThis`, `global`, `self` or `window`
+(`globalThis.Bun.spawnSync = fake`) stops the runner from reading the other spellings too
+(`Bun.spawnSync(…)`, `new globalThis.Worker(…)`). A local that only shadows the global (`const Worker = FakeWorker`)
+leaves `new globalThis.Worker(…)` read. A default value declares nothing: in
+`function start(worker = new Worker('./src/w.ts'))`, the call is read. `import process from
+'node:process'` (or `* as process`, or `const process = require('node:process')`) is the real
+`process`, not a shadow; any other declaration of `process` is.
+
+**What is still not covered.** When the runner does not recognise the call, the file's mutants that
+no test reaches in the test process are NoCoverage:
+
+- **Any call, when the runner cannot read your tests' imports**: see the start of this section;
+  `coverageAnalysis: 'off'` is the workaround.
+- **Any call, when `bun.alwaysImport` keeps every file that `mutate` matches** (`'all'`, or
+  patterns that match them all): the runner then imports them all with no import scan, so it reads
+  no call that starts a worker or a child, and what runs only there is NoCoverage. Keep a handed
+  file out of `bun.alwaysImport`, or use `coverageAnalysis: 'off'`.
+- **A path the runner cannot read, when no other call names the file**: one held in a `let` or a
+  `var`, built from a template with `${…}`, passed in from somewhere else, or held in a `const` that
+  the runner does not read (one in another function, or set to another name). When another call
+  names the file in a form the runner reads, the tests of a call it cannot read are run against the
+  file's mutants too (see above); when none does, write the path out in the call, or hold it in a
+  `const` as shown above.
+- **A call only in a file that the tests reach solely through an `import('…')` or a `require('…')`
+  in a helper (not in the test file itself), when no other call hands a file off**: the runner reads
+  the files reached only that way for these calls only once it has found another call that hands a
+  file off, so that a project without workers or child processes pays nothing for them. A call whose
+  path or command it cannot read (an `exec`, a `` $`…` `` of bun's shell) does not count: when the
+  tests have no call the runner reads except behind such an `import('…')` or `require('…')`, the
+  files that call starts are NoCoverage. Import that file with an `import` statement, or name the
+  path in the test file.
+- **An executable script without a file extension**, started on its own (`Bun.spawn(['./bin/tool'])`
+  for a script that begins with `#!/usr/bin/env bun`): the runner reads only paths of code files.
+- **An entry point named through a package's `exports` or `imports` map that gives `import` and
+  `require` different files**: the runner follows the file that its own reading resolves to, and
+  the worker or the child may load the other one.
+- **A worker or a child whose code is too large to read in the time the runner gives it** (about a
+  quarter of a second, apart from the rest of the dry run): the runner then reads none of the files
+  handed to a worker or a child process, says so at debug (`hand-offs not read: …`), and the dry
+  run goes on as it would without them. When only finding the test files that start them takes
+  too long, their mutants are covered by every test, which the debug line also says
+  (`hand-offs credited to every test: …`).
+- **A launch function taken out of `Bun`, or from `await import('node:child_process')`**: a function
+  taken out of the global `Bun` object by destructuring or assignment (`const { spawnSync } = Bun`,
+  `const start = globalThis.Bun.spawnSync`), or taken from that import
+  (`const { execFileSync } = await import('node:child_process')`), is not recognised. A launch written
+  through it is not read, and it does not count as a launch the runner cannot read either. So when
+  another test starts the same file with a spelling the runner reads, only that other test is credited,
+  and a mutant that only the first test would kill is reported as Survived. A plain
+  `const start = Bun.spawnSync`, without `globalThis`, is not this case: the runner takes it for a call
+  it cannot read, as for `const run = Bun.spawnSync` above. Call `Bun.spawnSync(…)` directly, or import
+  the function statically (`import { spawnSync } from 'bun'`,
+  `import { execFileSync } from 'node:child_process'`).
+
+When the runner does recognise the call, but **the child is started with an environment of its
+own** (an `env` option without `process.env` in it), the child does not receive the variable that
+names the mutant, so it runs the original code and the mutants in its file are Survived rather than
+NoCoverage. A bun `Worker`, and a child that `Bun.spawn` starts without `env`, receive the
+environment that the test process started with; `Worker` from `node:worker_threads` and the
+functions of `node:child_process` receive `process.env` as it is when they start. Both hold the
+variable.
+
+With Stryker's `incremental`, a result that an earlier run saved for one of these mutants
+(NoCoverage from a version of the runner that did not recognise the call, or Survived) is reused
+until you run with `--force`, even when the tests change, unless Stryker sees a change in a test
+that it records as covering the mutant.
 
 ### If one of your preloads loads a mutated file at the very end
 
@@ -1095,7 +1397,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `Bun exited with code <N> and its console output reported <N> failed test(s), but no failing test could be identified` | Usually an unhandled error between tests (a rejected promise nobody awaited). | Look for unawaited async work, especially in the file that ran last. |
 | `mutant coverage was recorded between tests, after '<test>' completed` | Async work from that test kept running after it ended, or a `beforeAll` ran between tests. | `await` the work in the test. Harmless if it is a `beforeAll`. |
 | `Failed to write dryRun registry file` | Other workers cannot read the dry run's test names. | Check the temporary directory; mutants still run, with less precise test selection. |
-| `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests` ... `It does not import the other <K> itself: <files>.` (info) | Which mutated files the dry run imported before the tests, and why. Shown only when some files were left out. | Nothing, unless a test loads one of the files that it does not import in a way that the runner cannot see (through a package, a worker or a child process): add that file to `bun.alwaysImport`. See [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports). |
+| `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests` ... `It does not import the other <K> itself: <files>.` (info) | Which mutated files the dry run imported before the tests, and why. Shown only when some files were left out. When it says `The tests hand <n> of them to a worker or a child process`, the mutants of those files are tested against the tests in the test files that start them, or against every test, as it says. | Nothing, unless a test loads one of the files that it does not import in a way that the runner cannot see (through a package): add that file to `bun.alwaysImport`. For a file that a worker or a child process runs, see [If a test runs a mutated file in a worker or a child process](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process). See [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports). |
 | `<file> was loaded during the dry run, but the scan of the test files' imports found no route to it. The run is discarded, and the dry run starts again` ... | The file loaded during the dry run although the test files' import statements do not lead to it (a package loaded it, say). The runner starts again with a plain run first: three runs in all. A variant names a test file that ran but that the runner did not read. | See [If a test loads a mutated file late](#if-a-test-loads-a-mutated-file-late). |
 | `The first run of the dry run failed while the runner imported first, among others, <n> files that test files or preloads reach only through a literal import() or require().` ... | A test file names a file in an `import()` or `require()` that never runs (a dead branch, a skipped test), and importing that file first may have broken the run. The runner recovered, in three runs. | Remove the `import()` or `require()` that never runs, or set `bun.importDiscovery: 'run'`. See [the related case](#if-a-mutated-file-fails-when-it-is-imported-before-the-tests). |
 | `The second run of the dry run (a plain run of the tests, with no mutated file imported first, made because the first run failed) did not complete cleanly either: <reasons>. The first run's result is returned.` | As above, but the plain run failed too, so Stryker sees the first run's failing tests. | Fix the failing tests that Stryker lists. |
@@ -1105,7 +1407,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `bun test child exceeded maxChildRss (<N> bytes observed) during the dry run's plain run of the tests — killing it` | The plain run of the tests went over `bun.maxChildRss`; the dry run then fails. | Raise `bun.maxChildRss` above what one run of your suite needs. |
 | `The dry run has used <x> s and <y> s remain of dryRunTimeoutMinutes (<n>); it now runs the tests again.` | The dry run needs another run of the tests, which may not fit in Stryker's time budget for the dry run. | If the dry run then times out, raise `dryRunTimeoutMinutes` to the value that the message suggests. See [If the dry run runs your tests twice](#if-the-dry-run-runs-your-tests-twice). |
 | `bun.alwaysImport pattern "<pattern>" matches none of the <N> files matched by mutate` | A glob in `bun.alwaysImport` keeps no file. It is matched against the project-relative paths of the files that `mutate` matches, and cannot add other files. | Fix the glob, or remove it. |
-| `The import scan gave no usable answer: <reason>.` (info) | The short `bun` process that reads the tests' imports failed or timed out, so the runner makes a plain run of the tests first. | Nothing; report it if it recurs. |
+| `The import scan gave no usable answer: <reason>.` (info) | The short `bun` process that reads the tests' imports failed or timed out, so the runner makes a plain run of the tests first, and reads no file handed to a worker or a child process. | Nothing; report it if it recurs. |
 
 Inspector diagnostics such as `Inspector data looks abnormal` need no action unless the dry run
 also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics).
@@ -1137,10 +1439,15 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
 - **`mock.module()` of a mutated file** that the tests load has no effect in the dry run, because
   the dry run imports that file before the tests run. Use dependency injection or spy on methods
   instead ([details](#if-a-test-replaces-a-mutated-file-with-mockmodule)).
+- **Workers and child processes.** The runner records no coverage inside a worker or a child
+  process. When it can read the call that starts one, every mutant of the file that runs there is
+  tested against the tests that can start it, or your whole suite when it cannot tell which those
+  are; when no call that starts the file is one it can read (a path held in a `let`, an executable
+  script without an extension), the mutants that no test reaches in the test process are
+  NoCoverage ([details](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process)).
 - **Files that load where the runner cannot see them** are not imported before the tests, and a
   mutant there that no test reaches is NoCoverage. In each case, list the file in
   `bun.alwaysImport`:
-  - a file that runs only in a worker or a child process;
   - a file that only a package loads, and only when the other files are not imported first
     (importing them first can change what the tests do). `bun.importDiscovery: 'run'` also helps
     here. If a mutant run later sees such a file loaded, it stops the Stryker run and names the file

@@ -144,6 +144,14 @@ export interface CampaignState {
     /** The watch list's file name in the registry's directory ({@link watchListFileFor} the generation), or null when nothing is watched. */
     readonly watchListFile: string | null
     /**
+     * The files of E that the tests hand to a worker or a child process and whose mutants the
+     * dry run credited for it, to the tests that start them or to every test (see
+     * handed-coverage.ts), as absolute E strings, each once: a mutant run of one of their
+     * mutants has neither the witness nor a hit limit (its mutant may first run in the worker
+     * or the child, and what the test process then loads and runs follow from it).
+     */
+    readonly handed:        readonly string[]
+    /**
      * With `inPlace` only: the fingerprint of E at publication ({@link campaignFingerprint});
      * null without `inPlace` (each campaign then has a run directory of its own) and when
      * nothing is watched (no marker can then belong to it).
@@ -151,21 +159,31 @@ export interface CampaignState {
     readonly fingerprint:   string | null
 }
 
-/** `value` as a {@link CampaignState}, or undefined when it is not one (a watch list must be named exactly when files are watched, and by its generation). */
+/** Whether `value` is a list of distinct absolute paths. */
+function isPathSet(value: unknown): value is string[] {
+    return Array.isArray(value) && value.every(file => typeof file === 'string' && path.isAbsolute(file)) && new Set(value).size === value.length;
+}
+
+/**
+ * `value` as a {@link CampaignState}, or undefined when it is not one (a watch list must be
+ * named exactly when files are watched, and by its generation; `handed` must list distinct
+ * absolute paths: a handed file may be on the watch list or, when the tests also load it in
+ * the test process, not).
+ */
 export function parseCampaignState(value: unknown): CampaignState | undefined {
     if(typeof value !== 'object' || value === null) {
         return undefined;
     }
-    const { generation, watchList, watchListFile, fingerprint } = value as Record<string, unknown>;
+    const { generation, watchList, watchListFile, fingerprint, handed } = value as Record<string, unknown>;
     const isList = Array.isArray(watchList) && watchList.every(file => typeof file === 'string' && file !== '');
     if(typeof generation !== 'string' || generation === '' || !isList || (fingerprint !== null && typeof fingerprint !== 'string')) {
         return undefined;
     }
     const expectedFile = watchList.length === 0 ? null : watchListFileFor(generation);
-    if(watchListFile !== expectedFile) {
+    if(watchListFile !== expectedFile || !isPathSet(handed)) {
         return undefined;
     }
-    return { generation, watchList: watchList as string[], watchListFile: expectedFile, fingerprint };
+    return { generation, watchList: watchList as string[], watchListFile: expectedFile, handed, fingerprint };
 }
 
 /** The campaign of the registry at `registryFile`, or undefined when it cannot be read or has none. */

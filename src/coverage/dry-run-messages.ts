@@ -92,22 +92,97 @@ function incrementalAdvice(incremental: boolean): string {
     return incremental ? INCREMENTAL_ADVICE : '';
 }
 
-/** The last sentence of M1. */
+/**
+ * {@link INCREMENTAL_ADVICE} for the mutants of files handed to a worker or a child process,
+ * which M1 adds when Stryker's `incremental` option is set: Stryker reuses the result an
+ * earlier run saved for them (NoCoverage from a version that did not credit them, or
+ * Survived) unless it sees a change in the mutant or in a test it records as covering it
+ * (for those credited to every test, with ignoreStatic, every test that ran; without it, none).
+ */
+export const HANDED_INCREMENTAL_ADVICE = ' Results for these files that an earlier run saved are reused: run once with --force after upgrading, and again whenever the tests that drive the worker or the child change.';
+
+/** The last sentence of M1 (a project whose tests hand no file to a worker or a child process, as far as the runner read). */
 const UNSEEN_LOAD_ADVICE = 'If the tests do load one of those in a way the runner cannot see (through a package, a worker or a child process), add it to bun.alwaysImport.';
+/**
+ * The sentence after M1's bun.alwaysImport advice when the message concerns hand-offs: importing a file in the test
+ * process does not cover what runs in a worker or a child, so that advice is for a package's loads only.
+ */
+const WORKER_CHILD_ADVICE = 'A file that only a worker or a child process runs is not covered by that: it needs the call that starts it written in a form '
+  + 'the runner reads (the file\'s path written out in the call), or coverageAnalysis: \'off\'.';
+/** The end of M1 when it names some of the files as handed to a worker or a child process: the advice is for the others only. */
+const UNSEEN_LOAD_ADVICE_OTHERS = `If the tests do load one of the others in a way the runner cannot see (through a package), add it to bun.alwaysImport. ${WORKER_CHILD_ADVICE}`;
+/** The end of M1 when the import scan did not run or gave no usable answer, so that no file handed to a worker or a child process was read. */
+const UNSEEN_LOAD_ADVICE_UNREAD = `If the tests do load one of those in a way the runner cannot see (through a package), add it to bun.alwaysImport. ${WORKER_CHILD_ADVICE}`;
+/** The end of M-scan when the scan did not run or gave no usable answer. */
+const HAND_OFFS_UNREAD = 'Files handed to a worker or a child process are not read.';
+
+/**
+ * The files of E not imported that the tests hand to a worker or a child process (H) and that hold a mutant id,
+ * project-relative and in E's order, by how publication credits their mutants (see handedCredits).
+ */
+export interface HandedSummary {
+    /** Those credited to the tests of the test files that start them alone. */
+    readonly started:   readonly string[]
+    /** How many test files start those, all of them together. */
+    readonly testFiles: number
+    /** Those credited to every test (reported as static, and, with ignoreStatic, to each test as well, so that it runs every test too). */
+    readonly every:     readonly string[]
+}
 
 /** What M1 needs to know about the list the published run imports. */
 export interface ImportListSummary {
     /** How many files `mutate` matched (E). */
-    readonly matched:     number
+    readonly matched:         number
     /** The files of E not imported, project-relative, in E's order. */
-    readonly left:        readonly string[]
-    readonly incremental: boolean
+    readonly left:            readonly string[]
+    /** Those of `left` that the tests hand to a worker or a child process, by how their mutants are credited; none when absent. */
+    readonly handed?:         HandedSummary
+    /** Whether the import scan did not run or gave no usable answer, so that no file handed to a worker or a child process was read. */
+    readonly handOffsUnread?: boolean
+    readonly incremental:     boolean
 }
 
-/** The end of M1: the files not imported, and the advice. */
+/** "the tests in N test file(s) that start it/them". */
+function startersText(testFiles: number, one: boolean): string {
+    return `the tests in ${count(testFiles, 'test file')} that start ${one ? 'it' : 'them'}`;
+}
+
+/**
+ * M1's sentence on the files not imported that the tests hand to a worker or a child
+ * process: those whose mutants are reported as covered by the tests that start them (in
+ * how many test files), and those whose mutants are reported as covered by every test
+ * (Stryker then runs every test against them, with ignoreStatic too: publication then credits
+ * each test with them as well as `static`, up to a bound past which it warns), with {@link HANDED_INCREMENTAL_ADVICE} when
+ * `incremental`; empty without any.
+ */
+function handedText(handed: HandedSummary, incremental: boolean): string {
+    const { started, every, testFiles } = handed;
+    const total = started.length + every.length;
+    if(total === 0) {
+        return '';
+    }
+    const advice = incremental ? HANDED_INCREMENTAL_ADVICE : '';
+    const head = ` The tests hand ${total} of them to a worker or a child process`;
+    if(started.length > 0 && every.length > 0) {
+        return `${head}: the mutants of ${started.length} (${listText(started)}) are reported as covered by ${startersText(testFiles, started.length === 1)}, `
+          + `and those of ${every.length} (${listText(every)}) as covered by every test.${advice}`;
+    }
+    const one = total === 1;
+    const by = every.length === 0 ? startersText(testFiles, one) : 'every test';
+    return `${head} (${listText(every.length === 0 ? started : every)}), so ${one ? 'its' : 'their'} mutants are reported as covered by ${by}.${advice}`;
+}
+
+/** The end of M1: the files not imported, those of them the tests hand to a worker or a child process, and the advice for the rest. */
 function leftOutText(summary: ImportListSummary, imported: number): string {
     const verb = imported === 0 ? 'It does not import any of them itself' : `It does not import the other ${summary.left.length} itself`;
-    return `${verb}: ${listText(summary.left)}. ${UNSEEN_LOAD_ADVICE}${incrementalAdvice(summary.incremental)}`;
+    const handed = summary.handed ?? { started: [], testFiles: 0, every: [] };
+    const named = handed.started.length + handed.every.length;
+    // No advice for a file M1 has just named as handed: importing it in the test process is what must not happen.
+    // Without the scan, H is empty and unread: bun.alwaysImport is no remedy for a file only a worker or a child runs.
+    const unseen = summary.handOffsUnread === true ? UNSEEN_LOAD_ADVICE_UNREAD : UNSEEN_LOAD_ADVICE;
+    const others = named === 0 ? ` ${unseen}` : ` ${UNSEEN_LOAD_ADVICE_OTHERS}`;
+    const advice = named === summary.left.length ? '' : others;
+    return `${verb}: ${listText(summary.left)}.${handedText(handed, summary.incremental)}${advice}${incrementalAdvice(summary.incremental)}`;
 }
 
 /**
@@ -163,6 +238,7 @@ export interface ScanSummary {
     readonly matched:      number
     readonly statically:   readonly string[]
     readonly named:        readonly string[]
+    readonly handed:       readonly string[]
     readonly always:       readonly string[]
     readonly reasons:      readonly string[]
     readonly notes:        readonly string[]
@@ -177,18 +253,32 @@ const SCAN_NEXT: Readonly<Record<ScanSummary['next'], string>> = {
     dynamic:  'A plain run of the tests is observed first, then the run that publishes results.',
 };
 
-/** M-scan (debug): the scan's answer, its sets (in full: the message is a debug one) and its reasons and notes, with their control characters escaped. */
+/** The start of each note of the scan's hand-off work ("hand-offs read in …", "hand-offs not read: …"). */
+const HAND_OFF_NOTE = 'hand-offs ';
+
+/**
+ * M-scan (debug): the scan's answer, its sets (in full: the message is a debug one) and its reasons and notes, with their
+ * control characters escaped. The files handed to a worker or a child process are a set of their own only when there are
+ * some, or a note of the hand-off work: a project without hand-offs gets the line of earlier versions.
+ */
 export function scanMessage(scan: ScanSummary): string {
-    const sets = `${scan.statically.length} imported statically [${scan.statically.join(', ')}], ${scan.named.length} named in import() or require() [${scan.named.join(', ')}], ${scan.always.length} kept by bun.alwaysImport [${scan.always.join(', ')}]`;
+    const handed = scan.handed.length > 0 || scan.notes.some(note => note.startsWith(HAND_OFF_NOTE))
+        ? `${scan.handed.length} handed to a worker or a child process [${scan.handed.join(', ')}], `
+        : '';
+    const sets = `${scan.statically.length} imported statically [${scan.statically.join(', ')}], ${scan.named.length} named in import() or require() [${scan.named.join(', ')}], `
+      + `${handed}${scan.always.length} kept by bun.alwaysImport [${scan.always.join(', ')}]`;
     const reasons = scan.reasons.length === 0 ? '' : `; reasons: ${escapeControlCharacters(scan.reasons.join('; '))}`;
     const notes = scan.notes.length === 0 ? '' : `; notes: ${escapeControlCharacters(scan.notes.join('; '))}`;
     return `Import scan: ${scan.answer} in ${Math.round(scan.wallMs)} ms over ${scan.scannedFiles} files; of the ${scan.matched} files matched by mutate, ${sets}${reasons}${notes}. ${SCAN_NEXT[scan.next]}`;
 }
 
-/** M-scan when the runner did not start the scan, or could not use its answer: the reason, with its control characters escaped (at debug for the first, info for the second). */
+/**
+ * M-scan when the runner did not start the scan, or could not use its answer: the reason, with its control characters
+ * escaped (at debug for the first, info for the second), and that no file handed to a worker or a child process is read.
+ */
 export function scanUnusableMessage(reason: string, started: boolean): string {
     const what = started ? 'The import scan gave no usable answer' : 'The import scan was not started';
-    return `${what}: ${escapeControlCharacters(reason)}. ${SCAN_NEXT.dynamic}`;
+    return `${what}: ${escapeControlCharacters(reason)}. ${SCAN_NEXT.dynamic} ${HAND_OFFS_UNREAD}`;
 }
 
 /** The common end of M-miss: what the runner does next, not how it will end. */

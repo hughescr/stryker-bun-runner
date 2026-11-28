@@ -472,7 +472,7 @@ describe('scanLaunchArguments', () => {
 
 describe('decideFromScan with bun.importDiscovery unset', () => {
     it('takes the default, \'scan\'', () => {
-        const scan = { answer: 'static' as const, mandatory: [A], named: [], reasons: [], notes: [], scannedFiles: 1, elapsedMs: 1 };
+        const scan = { answer: 'static' as const, mandatory: [A], named: [], handed: [], reasons: [], notes: [], scannedFiles: 1, elapsedMs: 1 };
         expect(decideFromScan(scan, E, [], undefined)).toEqual({ kind: 'static', list: [A], sources: { statically: [A], named: [], always: [] } });
     });
 });

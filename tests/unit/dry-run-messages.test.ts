@@ -13,6 +13,7 @@ import {
     eagerFailureMessage,
     importListOneRunMessage,
     importListTwoRunMessage,
+    HANDED_INCREMENTAL_ADVICE,
     INCREMENTAL_ADVICE,
     lateLoadEntries,
     lateLoadMessage,
@@ -31,11 +32,17 @@ import {
     shownPath,
     staleRegistryMessage,
     unpublishedCampaignMessage,
-    witnessMessage
+    witnessMessage,
+    type HandedSummary
 } from '../../src/coverage/dry-run-messages.js';
 
 const ADVICE = ' Results saved before the change are reused: run once with --force over the whole mutate scope, not only the files named here.';
 const SEEN = 'If the tests do load one of those in a way the runner cannot see (through a package, a worker or a child process), add it to bun.alwaysImport.';
+/** M1's advice when it concerns hand-offs: bun.alwaysImport for a package's loads, and what does cover a file only a worker or a child runs. */
+const WORKER_CHILD = 'A file that only a worker or a child process runs is not covered by that: it needs the call that starts it written in a form '
+  + 'the runner reads (the file\'s path written out in the call), or coverageAnalysis: \'off\'.';
+const SEEN_OTHERS = `If the tests do load one of the others in a way the runner cannot see (through a package), add it to bun.alwaysImport. ${WORKER_CHILD}`;
+const HANDED_ADVICE = ' Results for these files that an earlier run saved are reused: run once with --force after upgrading, and again whenever the tests that drive the worker or the child change.';
 const twelve = Array.from({ length: 12 }, (_, index) => `f${index}.ts`);
 
 describe('projectPath', () => {
@@ -89,6 +96,61 @@ describe('importListOneRunMessage (M1, one run)', () => {
         );
     });
 
+    /** The files handed to a worker or a child process, credited to every test. */
+    const toEvery = (...every: string[]): HandedSummary => ({ started: [], testFiles: 0, every });
+    /** The files handed to a worker or a child process, credited to the tests of `testFiles` test files that start them. */
+    const toTests = (testFiles: number, ...started: string[]): HandedSummary => ({ started, testFiles, every: [] });
+    const HEAD = 'Dry run: of the 4 files matched by mutate, the runner imports 1 before the tests: 1 that the test files or preloads import statically. It does not import the other 3 itself: a.ts, w.ts, c.ts.';
+    const ONE = { statically: 1, named: 0, always: 0 };
+
+    it('says which of the files not imported the tests hand to a worker or a child process, whose mutants are reported as covered by every test, and advises only on the others', () => {
+        expect(importListOneRunMessage({ matched: 4, left: ['a.ts', 'w.ts', 'c.ts'], handed: toEvery('w.ts', 'c.ts'), incremental: false }, ONE)).toBe(
+            `${HEAD} The tests hand 2 of them to a worker or a child process (w.ts, c.ts), so their mutants are reported as covered by every test. ${SEEN_OTHERS}`
+        );
+        // Every file left out is handed: no alwaysImport advice; with incremental, both pieces of advice on saved results.
+        expect(importListOneRunMessage({ matched: 2, left: ['w.ts'], handed: toEvery('w.ts'), incremental: true }, ONE)).toBe(
+            'Dry run: of the 2 files matched by mutate, the runner imports 1 before the tests: 1 that the test files or preloads import statically. '
+            + 'It does not import the other 1 itself: w.ts. The tests hand 1 of them to a worker or a child process (w.ts), so its mutants are reported as covered by every test.'
+            + `${HANDED_ADVICE}${ADVICE}`
+        );
+        expect(HANDED_INCREMENTAL_ADVICE).toBe(HANDED_ADVICE);
+        // incremental without a handed file: no word on them.
+        expect(importListOneRunMessage({ matched: 2, left: ['w.ts'], handed: toEvery(), incremental: true }, ONE)).not.toContain('earlier run saved');
+        // None handed: no such sentence, as when the list is absent.
+        expect(importListOneRunMessage({ matched: 2, left: ['w.ts'], handed: toEvery(), incremental: false }, ONE))
+            .toBe(importListOneRunMessage({ matched: 2, left: ['w.ts'], incremental: false }, ONE));
+    });
+
+    it('says of files credited to the tests that start them how many test files those are, in the singular for one', () => {
+        expect(importListOneRunMessage({ matched: 4, left: ['a.ts', 'w.ts', 'c.ts'], handed: toTests(3, 'w.ts', 'c.ts'), incremental: false }, ONE)).toBe(
+            `${HEAD} The tests hand 2 of them to a worker or a child process (w.ts, c.ts), so their mutants are reported as covered by the tests in 3 test files that start them. ${SEEN_OTHERS}`
+        );
+        expect(importListOneRunMessage({ matched: 4, left: ['a.ts', 'w.ts', 'c.ts'], handed: toTests(1, 'w.ts'), incremental: true }, ONE)).toBe(
+            `${HEAD} The tests hand 1 of them to a worker or a child process (w.ts), so its mutants are reported as covered by the tests in 1 test file that start it.${HANDED_ADVICE} `
+            + `${SEEN_OTHERS}${ADVICE}`
+        );
+    });
+
+    it('says which files are credited each way when some are credited to the tests that start them and some to every test', () => {
+        const both: HandedSummary = { started: ['w.ts'], testFiles: 2, every: ['a.ts', 'c.ts'] };
+        expect(importListOneRunMessage({ matched: 4, left: ['a.ts', 'w.ts', 'c.ts'], handed: both, incremental: true }, ONE)).toBe(
+            `${HEAD} The tests hand 3 of them to a worker or a child process: the mutants of 1 (w.ts) are reported as covered by the tests in 2 test files that start it, `
+            + `and those of 2 (a.ts, c.ts) as covered by every test.${HANDED_ADVICE}${ADVICE}`
+        );
+        expect(importListOneRunMessage({ matched: 4, left: ['a.ts', 'w.ts', 'c.ts'], handed: { started: ['w.ts', 'c.ts'], testFiles: 1, every: ['a.ts'] }, incremental: false }, ONE)).toBe(
+            `${HEAD} The tests hand 3 of them to a worker or a child process: the mutants of 2 (w.ts, c.ts) are reported as covered by the tests in 1 test file that start them, `
+            + 'and those of 1 (a.ts) as covered by every test.'
+        );
+    });
+
+    it('bounds the lists of handed files as its other lists', () => {
+        const many = Array.from({ length: 30 }, (_, index) => `f${index}.ts`);
+        const others = many.map(file => `g${file}`);
+        const message = importListOneRunMessage({ matched: 61, left: [...many, ...others], handed: { started: many, testFiles: 4, every: others }, incremental: false }, ONE);
+        expect(message).toContain(`the mutants of 30 (${listText(many)}) are reported as covered by the tests in 4 test files that start them, and those of 30 (${listText(others)}) as covered by every test`);
+        expect(listText(many)).not.toContain('f29.ts');
+    });
+
     it('leaves out the reasons with no file', () => {
         expect(importListOneRunMessage({ matched: 3, left: ['c.ts'], incremental: false }, { statically: 0, named: 0, always: 2 })).toBe(
             `Dry run: of the 3 files matched by mutate, the runner imports 2 before the tests: 2 kept by bun.alwaysImport. It does not import the other 1 itself: c.ts. ${SEEN}`
@@ -120,10 +182,34 @@ describe('importListTwoRunMessage (M1, two runs)', () => {
         );
     });
 
+    it('says which of the files not imported the tests hand to a worker or a child process', () => {
+        const handed: HandedSummary = { started: [], testFiles: 0, every: ['w.ts'] };
+        expect(importListTwoRunMessage({ matched: 3, left: ['x.ts', 'w.ts'], handed, incremental: false }, { observed: 1, always: 0 }, 'second', 'first')).toBe(
+            'Dry run: of the 3 files matched by mutate, the runner imports 1 before the tests of the second run: the 1 that a first run of the tests was seen to load. '
+            + `It does not import the other 2 itself: x.ts, w.ts. The tests hand 1 of them to a worker or a child process (w.ts), so its mutants are reported as covered by every test. ${SEEN_OTHERS}`
+        );
+        expect(importListTwoRunMessage({ matched: 3, left: ['x.ts', 'w.ts'], handed, incremental: true }, { observed: 1, always: 0 }, 'second', 'first')).toContain(
+            `covered by every test.${HANDED_ADVICE} ${SEEN_OTHERS}${ADVICE}`
+        );
+        expect(importListTwoRunMessage({ matched: 3, left: ['x.ts', 'w.ts'], handed: { started: ['w.ts'], testFiles: 2, every: [] }, incremental: false }, { observed: 1, always: 0 }, 'second', 'first')).toContain(
+            'The tests hand 1 of them to a worker or a child process (w.ts), so its mutants are reported as covered by the tests in 2 test files that start it. If the tests'
+        );
+    });
+
     it('says so when it imports none', () => {
         expect(importListTwoRunMessage({ matched: 2, left: ['a.ts', 'b.ts'], incremental: false }, { observed: 0, always: 0 }, 'second', 'first')).toBe(
             `Dry run: of the 2 files matched by mutate, the runner imports none before the tests of the second run. It does not import any of them itself: a.ts, b.ts. ${SEEN}`
         );
+    });
+
+    it('keeps bun.alwaysImport for a package\'s loads when the scan did not answer, and says that it does not cover a worker or a child', () => {
+        expect(importListTwoRunMessage({ matched: 2, left: ['a.ts'], handOffsUnread: true, incremental: true }, { observed: 1, always: 0 }, 'second', 'first')).toBe(
+            'Dry run: of the 2 files matched by mutate, the runner imports 1 before the tests of the second run: the 1 that a first run of the tests was seen to load. '
+            + 'It does not import the other 1 itself: a.ts. If the tests do load one of those in a way the runner cannot see (through a package), add it to bun.alwaysImport. '
+            + `${WORKER_CHILD}${ADVICE}`
+        );
+        // When the scan answered, the advice is that of earlier versions.
+        expect(importListTwoRunMessage({ matched: 2, left: ['a.ts'], handOffsUnread: false, incremental: false }, { observed: 1, always: 0 }, 'second', 'first')).toEndWith(` a.ts. ${SEEN}`);
     });
 });
 
@@ -135,23 +221,38 @@ describe('scanMessage and scanUnusableMessage (M-scan)', () => {
         matched:      30,
         statically:   ['a.ts'],
         named:        ['b.ts', 'c.ts'],
+        handed:       [],
         always:       [],
         reasons:      [],
         notes:        [],
         next:         'static' as const,
     };
 
-    it('gives the answer, the sets and what follows', () => {
+    it('gives the answer, the sets and what follows, as earlier versions did for a project without hand-offs', () => {
+        // The line of earlier versions, byte for byte: no files handed and no note of the hand-off work add nothing to it.
         expect(scanMessage(summary)).toBe(
             'Import scan: static in 16 ms over 40 files; of the 30 files matched by mutate, 1 imported statically [a.ts], 2 named in import() or require() [b.ts, c.ts], '
             + '0 kept by bun.alwaysImport []. One run of the tests, with those files imported first and the rest watched.'
         );
+        expect(scanMessage({ ...summary, notes: ['tsconfig: /p/tsconfig.json'] })).toBe(
+            'Import scan: static in 16 ms over 40 files; of the 30 files matched by mutate, 1 imported statically [a.ts], 2 named in import() or require() [b.ts, c.ts], '
+            + '0 kept by bun.alwaysImport []; notes: tsconfig: /p/tsconfig.json. One run of the tests, with those files imported first and the rest watched.'
+        );
+    });
+
+    it('names the files handed to a worker or a child process when there are some, or when a note of the hand-off work says something of them', () => {
+        const sets = '1 imported statically [a.ts], 2 named in import() or require() [b.ts, c.ts], ';
+        expect(scanMessage({ ...summary, handed: ['g.ts'] })).toContain(`${sets}1 handed to a worker or a child process [g.ts], 0 kept by bun.alwaysImport []. One run`);
+        expect(scanMessage({ ...summary, notes: ['hand-offs not read: reading them took more than 250 ms'] })).toContain(
+            `${sets}0 handed to a worker or a child process [], 0 kept by bun.alwaysImport []; notes: hand-offs not read: reading them took more than 250 ms. One run`
+        );
+        expect(scanMessage({ ...summary, notes: ['tsconfig: /p/t.json', 'hand-offs read in 3 ms over 2 files'] })).toContain(`${sets}0 handed to a worker or a child process [], 0 kept`);
     });
 
     it('separates the files of each set, and the notes, with commas and semicolons', () => {
-        expect(scanMessage({ ...summary, statically: ['a.ts', 'e.ts'], named: ['b.ts', 'c.ts'], always: ['d.ts', 'f.ts'], notes: ['n1', 'n2'] })).toBe(
+        expect(scanMessage({ ...summary, statically: ['a.ts', 'e.ts'], named: ['b.ts', 'c.ts'], handed: ['g.ts', 'h.ts'], always: ['d.ts', 'f.ts'], notes: ['n1', 'n2'] })).toBe(
             'Import scan: static in 16 ms over 40 files; of the 30 files matched by mutate, 2 imported statically [a.ts, e.ts], 2 named in import() or require() [b.ts, c.ts], '
-            + '2 kept by bun.alwaysImport [d.ts, f.ts]; notes: n1; n2. One run of the tests, with those files imported first and the rest watched.'
+            + '2 handed to a worker or a child process [g.ts, h.ts], 2 kept by bun.alwaysImport [d.ts, f.ts]; notes: n1; n2. One run of the tests, with those files imported first and the rest watched.'
         );
     });
 
@@ -163,12 +264,14 @@ describe('scanMessage and scanUnusableMessage (M-scan)', () => {
         expect(scanMessage({ ...summary, answer: 'full', next: 'full' })).toContain('. One run of the tests, with every file matched by mutate imported first.');
     });
 
-    it('says why there is no usable answer, and whether the scan was started', () => {
+    it('says why there is no usable answer, whether the scan was started, and that no hand-off is read', () => {
         expect(scanUnusableMessage('the scan helper did not finish within 10000 ms', true)).toBe(
-            'The import scan gave no usable answer: the scan helper did not finish within 10000 ms. A plain run of the tests is observed first, then the run that publishes results.'
+            'The import scan gave no usable answer: the scan helper did not finish within 10000 ms. A plain run of the tests is observed first, then the run that publishes results. '
+            + 'Files handed to a worker or a child process are not read.'
         );
         expect(scanUnusableMessage('bun.bunArgs contains "--define"', false)).toBe(
-            'The import scan was not started: bun.bunArgs contains "--define". A plain run of the tests is observed first, then the run that publishes results.'
+            'The import scan was not started: bun.bunArgs contains "--define". A plain run of the tests is observed first, then the run that publishes results. '
+            + 'Files handed to a worker or a child process are not read.'
         );
     });
 
@@ -177,7 +280,7 @@ describe('scanMessage and scanUnusableMessage (M-scan)', () => {
             String.raw`; reasons: cannot scan a\x0ab.js; r\x1b2; notes: tsconfig: /p/t\x0dc.json. A plain run`
         );
         expect(scanUnusableMessage('the scan helper exited with code 1: \u001B[31mboom\n[Stryker] forged', true)).toBe(
-            String.raw`The import scan gave no usable answer: the scan helper exited with code 1: \x1b[31mboom\x0a[Stryker] forged. A plain run of the tests is observed first, then the run that publishes results.`
+            String.raw`The import scan gave no usable answer: the scan helper exited with code 1: \x1b[31mboom\x0a[Stryker] forged. A plain run of the tests is observed first, then the run that publishes results. Files handed to a worker or a child process are not read.`
         );
     });
 });

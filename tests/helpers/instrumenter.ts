@@ -13,6 +13,8 @@ export interface PlacedMutant {
     readonly fileName:    string
     readonly mutatorName: string
     readonly replacement: string
+    /** `Ignored` for a mutant a disable comment turned off: the instrumenter does not place it in the code. */
+    readonly status?:     string
 }
 
 /** What {@link instrument} returns: each file's instrumented content, and the mutants placed in them. */
@@ -57,7 +59,7 @@ export async function instrument(sources: Readonly<Record<string, string>>): Pro
     const result = await new Instrumenter(SILENT_LOGGER).instrument(files, { plugins: null, excludedMutations: [], ignorers: [], noHeader: false });
     return {
         files:   Object.fromEntries(result.files.map(file => [file.name, file.content])),
-        mutants: result.mutants.map(({ id, fileName, mutatorName, replacement }) => ({ id, fileName, mutatorName, replacement })),
+        mutants: result.mutants.map(({ id, fileName, mutatorName, replacement, status }) => ({ id, fileName, mutatorName, replacement, ...status === undefined ? {} : { status } })),
     };
 }
 

@@ -14,7 +14,7 @@ import type { Logger } from '@stryker-mutator/api/logging';
 import type { Instrumenter as InstrumenterClass } from '@stryker-mutator/instrumenter';
 import { describe, it, expect, mock } from 'bun:test';
 import {
-    TestFileCoverage, compareKillerRanks, mutantIdsInInstrumentedSource, namedAfter, orderLikelyKillersFirst, type KillerRank
+    TestFileCoverage, compareKillerRanks, instrumenterSuffix, mutantIdsInInstrumentedSource, namedAfter, orderLikelyKillersFirst, type KillerRank
 } from '../../src/utils/likely-killer-order.js';
 
 /**
@@ -36,18 +36,45 @@ describe('mutantIdsInInstrumentedSource', () => {
             '    for(let i = 0; i < values.length; i++) { total += values[i]; }',
             '    return total > 10 ? total : -total;',
             '}',
+            'export class Shape { constructor(private readonly sides: number) {} kind(): string { switch(this.sides) { case 3: return "tri"; case 4: return `quad`; default: return "n"; } } }',
+            'export const pick = (o: { a?: number }, flag: boolean) => ({ a: o.a ?? 1, b: flag && !o.a, c: [1, 2].map(x => x * 2) });',
+            'self.onmessage = (event: MessageEvent) => { if(event.data === "go") { postMessage("done"); } };',
         ].join('\n');
 
         const { Instrumenter } = await import(INSTRUMENTER_MODULE) as { Instrumenter: typeof InstrumenterClass };
 
         const result = await new Instrumenter(logger).instrument([{ name: 'src/lib.ts', content: source, mutate: true }], { plugins: null, excludedMutations: [], ignorers: [] });
 
-        expect(result.mutants.length).toBeGreaterThan(5);
+        expect(result.mutants.length).toBeGreaterThan(30);
+        expect(instrumenterSuffix(result.files[0].content)).toMatch(/^[\w$]+$/);
         expect(mutantIdsInInstrumentedSource(result.files[0].content)).toEqual(new Set(result.mutants.map(mutant => mutant.id)));
     });
 
     it('finds none in a file that was not instrumented', () => {
         expect(mutantIdsInInstrumentedSource('export const x = 1; // stryMutAct("1")')).toEqual(new Set());
+        expect(mutantIdsInInstrumentedSource('stryMutAct_9fa48("1") ? a : (stryCov_9fa48("1"), b);')).toEqual(new Set());
+        expect(instrumenterSuffix('stryMutAct_9fa48("1");')).toBeUndefined();
+    });
+
+    /** A header that declares both helpers with `suffix`, as the instrumenter writes it. */
+    const header = (suffix: string): string => `function stryNS_${suffix}() {}\nfunction stryCov_${suffix}() {}\nfunction stryMutAct_${suffix}(id) { return false; }\n`;
+
+    it('reads the helpers\' suffix from the file\'s own header, which must declare both with the same one', () => {
+        expect(instrumenterSuffix(header('ab$1'))).toBe('ab$1');
+        expect(instrumenterSuffix('function stryMutAct_s(id) {}\nfunction stryCov_t() {}')).toBeUndefined();
+        expect(instrumenterSuffix('function stryMutAct_s(id) {}')).toBeUndefined();
+        expect(instrumenterSuffix('function stryCov_s() {}')).toBeUndefined();
+        // No switch declared: no suffix, whatever counter names the file holds.
+        expect(instrumenterSuffix('function stryCov_undefined() {}')).toBeUndefined();
+        expect(instrumenterSuffix('function stryMutAct_(id) {}\nfunction stryCov_() {}')).toBeUndefined();
+    });
+
+    it('counts the ids of both helpers\' calls, every argument of the counter, and only the helpers the header declares', () => {
+        const code = `${header('x$y')}a = stryMutAct_x$y("12") ? 1 : (stryCov_x$y("13", "14"), 2);\n`
+          + 'stryMutAct_other("90"); notstryMutAct_x$y("91"); stryCov_x$yz("92"); o.stryCov_x$y; stryCov_x$y(id); stryCov_x$y("a\\b");\n'
+          + 'stryCov_x$y(f("93"));\n';
+        expect(mutantIdsInInstrumentedSource(code)).toEqual(new Set(['12', '13', '14']));
+        expect(mutantIdsInInstrumentedSource(`${header('s')}stryCov_s("7");`)).toEqual(new Set(['7']));
     });
 });
 

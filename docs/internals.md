@@ -245,6 +245,11 @@ selects.
   not stop a campaign (the token guards against such accidents, not against project code that sets
   out to stop its own campaign: a project preload that runs first can read it). The runner accepts the line only with that token and only when every file it names is in
   W, and it takes priority over the run's own verdict (Killed, Survived, Timeout).
+- **Not armed** for a run of a mutant of a file whose mutants the dry run credited for being handed
+  to a worker or a child process, however it credited them: the runner passes that child no watch list (see
+  [Files handed to a worker or a child process](#files-handed-to-a-worker-or-a-child-process)). The
+  check has no moment other than the mutant's first execution in the test process, so nothing of it
+  is left in such a run.
 - **Disarmed** for a run in which the active mutant had already executed when the check was armed (a
   project preload ran mutated code): such a run cannot tell a load the tests made from one the
   mutant caused.
@@ -439,7 +444,12 @@ milliseconds instead of running until the timeout.
 A loop that is merely hot is not affected: a mutant has to run 100 times more often than in the
 whole dry run before it is stopped. A mutant that loops forever without passing through its own
 mutant switch on each iteration still runs until the timeout, as does any run where Stryker
-supplies no hit limit (for example with `coverageAnalysis: 'off'`).
+supplies no hit limit (for example with `coverageAnalysis: 'off'`), and any run of a mutant whose
+file the dry run credited for being handed to a worker or a child process: Stryker's limit for it is
+100 × hits that measured nothing of the worker or the child (one per credited test, beside what the
+tests reached in the test process), which an in-process fallback that executes the mutant more often
+would pass, so the runner does not apply it (see
+[Files handed to a worker or a child process](#files-handed-to-a-worker-or-a-child-process)).
 
 In a small project with 7 such mutants, a full Stryker run took 4 s instead of 18 s with identical
 results. A single `i++` to `i--` mutant took about 0.7 s instead of about 4.7 s with Stryker's
@@ -556,6 +566,15 @@ tests load. Terms used below:
   it matches one that was taken out of E, otherwise as matching none of the files.
 - **Roots**: the test files the dry run hands bun (directory entries expanded with the runner's own
   walker), every `[test].preload` file, and every `--preload` in `bun.bunArgs`.
+- **H**: the files of E that a root, or project code the roots import statically, name, or load
+  with a literal `require()` or `import()` (below), hands to a worker or a child process by a
+  literal path, with the files of E those import statically, load with a literal `require()` or
+  `import()`, or hand on in turn (through project code outside E too), each with the ids of the
+  mutants its code holds and the test files that can start it (its launchers), with or without a
+  mark that every test may too, or none when only every test is known to. H changes nothing in the
+  procedure below: not L, not the scan's
+  answer, not the number of runs, not the scan's time beyond its own small budget. Only publication
+  reads it (see [Files handed to a worker or a child process](#files-handed-to-a-worker-or-a-child-process)).
 - **L**: the list the run that publishes results imports first, E's own strings in E's order.
 
 **The procedure** (with `coverageAnalysis` `'perTest'` or `'all'`; with `'off'` nothing is imported
@@ -605,17 +624,19 @@ first, see [coverageAnalysis](#coverageanalysis)):
 `dist/templates/import-scan.js`) that executes nothing of the project. It is started from the run's
 private directory, with `--no-macros`, an empty `--config` (so no bunfig of the project, and no
 preload in it, applies), and without `BUN_OPTIONS` and `NODE_OPTIONS`; a file with a macro import is
-not transpiled. It is killed after 5 s, and a failure or a timeout is `dynamic`. For each project
-file it reaches, it takes bun's own transpiled output (types and comments removed, imports used
-only as types removed as bun removes them at run time, and in TypeScript unused imports too) and
-reads:
+not transpiled. It prints its answer, sets, reasons and statistics on a first line as soon as they
+are settled, then does the hand-off work (H, below) and prints it on a second line. It is killed
+after 5 s, and a failure or a timeout before the first line is `dynamic`. For each project file it
+reaches, it takes bun's own transpiled output (types and comments removed, imports used only as
+types removed as bun removes them at run time, and in TypeScript unused imports too) and reads:
 
 | In a scanned file | Treated as |
 |---|---|
 | `import`, `export ... from` | a static edge |
 | a literal `import("…")`, or a direct `require("…")` with one string argument, in a root | a named edge |
 | the same in any other file; a literal `require.resolve()` of a file of E | a possible load |
-| a computed, aliased or passed `import()` or `require`, a member-accessed `require`, computed access on `module`, `import.meta` or a loader alias, a call through a computed key that is not a literal (a string, a number, a plain template, `true`, `false` or `null`) on `globalThis`, `global`, `self` or `window` (`globalThis[k](…)`, also inside grouping parentheses such as `(globalThis?.[k])(…)`, and `new window[k]` when that member is itself the constructor, not `new window[k].C()`; reading, writing or deleting such a key, as a copy of jsdom's globals does, loads nothing), `module.constructor._load`, `createRequire`, `eval`, the `Function` constructor (aliased, passed or called) other than the instrumentation header's exact `new Function("return this")`, `Bun.plugin`, a `plugin` from `bun`, an import of `node:module` or `node:vm`, a macro import; a file it cannot read or tokenize | unknown |
+| the path that names the code a call starting a worker or a child process runs (below) | a hand-off, never a reason |
+| a computed, aliased or passed `import()` or `require`, a member-accessed `require`, `require.main` (a CommonJS main guard, `if (require.main === module)`, included: its file's literal `require()` calls then give no edge, as for any `require` that is not the plain one; the hand-off reader still reads its launchers bound through `require`), computed access on `module`, `import.meta` or a loader alias, a call through a computed key that is not a literal (a string, a number, a plain template, `true`, `false` or `null`) on `globalThis`, `global`, `self` or `window` (`globalThis[k](…)`, also inside grouping parentheses such as `(globalThis?.[k])(…)`, and `new window[k]` when that member is itself the constructor, not `new window[k].C()`; reading, writing or deleting such a key, as a copy of jsdom's globals does, loads nothing), `module.constructor._load`, `createRequire`, `eval`, the `Function` constructor (aliased, passed or called) other than the instrumentation header's exact `new Function("return this")`, `Bun.plugin`, a `plugin` from `bun`, an import of `node:module` or `node:vm`, a macro import; a file it cannot read or tokenize | unknown |
 
 The transpiler replaces some expressions with constants and drops the branch a constant condition
 rules out, with every load in it. Three of those constants are not what a `bun test` child sees, so
@@ -647,8 +668,511 @@ or used makes the answer `dynamic` unless the roots and K already cover E. The a
 when the static and named edges with K cover E; otherwise `dynamic` when the files within reach
 over all edges hold an unknown or a file of E outside that cover; otherwise `static`. One worklist
 is shared, and the walk over possible loads stops at the first decisive reason. The scan's answer,
-its sets, its reasons and its time are logged at debug (`Import scan: <answer> in <N> ms over <M>
-files; ...`).
+its sets (H among them), its reasons and notes, and its time and file count are logged at debug
+(`Import scan: <answer> in <N> ms over <M> files; ...`); the time is the launch's up to the first
+line, and the count is of the files read for the answer, neither counting the hand-off work after
+it.
+
+**Hand-offs.** In each file the scan reads that contains one of the words `Worker`, `spawn`,
+`spawnSync`, `fork`, `execFile` and `execFileSync`, two more passes over its tokens (not over the
+file: one pairs the brackets and reads the declarations, the other the calls of the few names that
+can start anything) find the calls that start a worker or a child process, and read only the slot
+that names the code it runs:
+
+- `new Worker(x, …)` (the global `Worker`, `globalThis.Worker`, or `Worker` from
+  `node:worker_threads`) and `fork(x, …)`: `x`, the first argument;
+- `Bun.spawn(…)` and `Bun.spawnSync(…)` (or `spawn` and `spawnSync` from `bun`) with `[command, …]`
+  or `{ cmd: [command, …] }`, and `spawn`, `spawnSync`, `execFile` and `execFileSync` from
+  `node:child_process` with `(command, [args])`: when the command is `process.execPath`,
+  `process.argv0`, `process.argv[0]` (of the global `process`, or of a name bound once to the whole
+  of `node:process` or `process` by a default or namespace import or a whole `require()`),
+  `execPath`, `argv0` or `argv[0]` bound once to that export of `node:process`, `"bun"` or
+  `"node"`, the script, the first argument after any
+  of a short list of flags that take no value (`--smol`, `--bun`, `--hot`, `--watch`,
+  `--no-install`, `--no-warnings`, `--no-deprecation`, `--expose-gc`, `--trace-warnings`) and, but
+  for node, one `run`. For node, any literal there is the path of its main entry (`node cli` runs
+  `./cli.js`), but `inspect` (its debugger), which means no hand-off. For bun, a literal with a `.`
+  or a `/` is a path (after `run`, only one that starts with `./` or `../` or is absolute); without
+  `run`, one of bun's own subcommands (`BUN_SUBCOMMANDS`: `test`, `x`, `build`, `install`, … and
+  the names bun reserves) means no hand-off; any other word, with `run` or without, is a hand-off
+  marked `packageScript`. Measured on bun 1.4.5: `bun cli` and `bun run cli` run the script `cli`
+  of the nearest `package.json` from the working directory (that one only: an empty
+  `package.json` in the directory hides a parent's script, and with none there the parent's
+  applies), else the file `cli` resolves to, before a `node_modules/.bin/cli`. The scan resolves a
+  `packageScript` hand-off as a path only when that nearest `package.json` (from the child's
+  working directory, above) has no script of that name, or there is none; one that has it, cannot
+  be read or parsed, or whose `scripts` is not an object makes the launch unreadable. Any other
+  flag (`-e`, `--eval`, `-p`, `--preload`, `--cwd`, …) or a spread or a computed argument before
+  the script means no hand-off. The command and each argument are read through a `const` (below) before this grammar
+  (`literalThrough`, and `runtimeAt` for the command), so a name bound to `"run"`, a flag, a
+  script's name or `process.execPath` reads as that expression written in its place. Any other
+  command (`echo`, `git`, `bunx`) hands off nothing but itself, when it is a
+  path (a literal with a `/`, or one of the forms below): an executable script. A command of
+  `node:child_process` hands off nothing when its options may run it through a shell: a `shell`
+  property that is not the literal `false`, or options that are not an object literal it can read.
+- A worker whose options may hold `eval` (a property that is not the literal `false`, or options
+  that are not an object literal it can read) runs its first argument as code: no hand-off. One
+  whose options may hold `preload` (a property that is not the literal `false`) runs those files
+  in the worker before its own, which the reader does not read: the worker's path is still a
+  hand-off, and the launch is unreadable too (below).
+
+An array or argument list with a hole (an empty entry before the last: `[process.execPath, ,
+"./a.js"]`) gives nothing, since what follows the hole is not where it seems. Reading a property of
+an options object (`cmd`, `cwd`, `eval`, `shell`) takes only a single `key: value`; a second
+property of that key, a spread, a computed key, a getter, a setter, a method or a shorthand that
+could supply it makes the property unknown, which gives no hand-off where the property matters.
+
+The slot holds, as the whole of it, a string literal or a template without substitutions, or
+`new URL("…", import.meta.url)` (with `.href` or `.pathname`, and `URL` declared nowhere in the
+file), `import.meta.resolve("…")`, `require.resolve("…")`, or `path.join`/`path.resolve` (or a bare
+`join`/`resolve`, and in either case bound to `node:path` once) of `import.meta.dir`,
+`import.meta.dirname` or `__dirname` and literals (bun's transpiler, at the scan's options, declares
+`var __dirname = ""` itself in every file that uses it, so a declaration of `__dirname` is not
+looked at). How bun resolves each was
+measured (bun 1.4.5): a plain relative path is relative to the working directory of the worker or
+the child, not to the calling file (`new Worker("./worker.ts")` in `sub/driver.js` runs the
+project directory's `worker.ts`; `Bun.spawnSync([process.execPath, "./child.js"], { cwd: "./other" })`
+runs `other/child.js`, as do `child_process.spawnSync`, `execFileSync` and `fork` with that `cwd`,
+and a relative command path with a `cwd` runs the file there). The scan resolves it against the
+project directory (where `bun test` runs), or against a literal `cwd` of the options object; a
+`cwd` that is not a literal, an options argument that is not an object literal (or a second
+argument of `spawn` or `fork` that is neither an array nor an object literal), a spread or a
+computed key in the options gives no hand-off for a relative path. Nor does any relative path in a
+file that calls `process.chdir` (also `process?.chdir`, a member of a literal
+`require("node:process")`, `chdir` of a name bound to that module, or its `chdir` export however
+bound) anywhere, unless its `cwd` is an absolute literal: no flow is followed,
+and a test that changes directory before it starts `./cli.js` runs the file of that directory, not
+the project's. The other forms keep their own
+meaning: the URL as that URL, the resolves as they resolve from the file, the joined path from the
+file's directory, in that file too. Anything that only resembles one of them (`new URL("…", base)`)
+gives nothing, and so does anything else in the call (the options, an `env` value, the arguments
+of another command). The slot may also be a name bound by a `const` whose whole initialiser is one
+of these forms (`const CLI = path.join(import.meta.dir, "../src/cli.ts")`, then
+`Bun.spawnSync([process.execPath, CLI])`), read as if the initialiser were written in the slot: the
+`const` must be the name's only declaration anywhere in the file (a parameter, a second declarator,
+a destructuring target or an import of the same name gives nothing, as for a launcher's name) and
+stand at the top level or in a block (`{ … }`) that holds the launch. A `let` or a `var`, a
+`const` in a `for` head or a destructuring, a `const` in another block, and a name bound to another
+name (one step only) give nothing.
+
+**Unreadable launches.** A launch the reader recognises (a real `new Worker(…)` or `fork(…)`, or a
+spawn of the list above, through a launcher the file does not replace) that gives no hand-off is
+unreadable: a worker or a `fork` without a path the reader can read, or with `eval`; a command that
+runs bun or node without a script it can read (after another flag, a subcommand such as `bun test`,
+a word that names a script of the nearest `package.json`, a spread, a hole, a computed path, or a
+relative path whose working directory it cannot tell); a
+command it cannot read (`Bun.spawn(cmd)`, `[tool, …]`); or a command of `node:child_process` that
+may run through a shell. So is a launch whose path the reader reads but which names no file that
+exists as the receiving runtime resolves it (below), or that cannot be looked at (a name too long):
+a misread path is then a widened credit, never a silent nothing. A command written as a bare name (a literal without a `/`: `git`,
+`echo`, `bunx`, also through a `const`) runs no file of the project and is no launch at all. A file
+with an unreadable launch can start any handed file: see
+[the launchers of H](#which-mutated-files-are-imported-first) below. A reader that fails on a file
+counts as an unreadable launch there. Unreadable launches never add a file to H; a worker with
+`preload` (above) adds its own file, and is unreadable for its preload files, and so is a `fork`
+whose options may hold `execArgv` (an `execArgv` other than `false`, or options that are not an
+object literal it can read): node's command line before the script
+(`['-r', './src/setup.js']`, which bun's `fork` runs, measured on bun 1.4.5) loads files the reader
+does not read. Bun's `Worker` takes `execArgv` only as the worker's `process.execArgv` and runs
+nothing of it (measured on bun 1.4.5), so that option of a worker changes nothing. A command line
+run through a shell is unreadable whatever it holds, written out or not: `exec` and `execSync` of
+`node:child_process` (a `spawn` with `shell` above is the same case), and bun's shell, `$` from
+`bun` (or a member of a namespace or default import of it) and `Bun.$`, tagging a template or
+called (`$.escape(…)` and `$.braces(…)` start nothing). Before, the reader saw no launch in either.
+
+**A launcher that escapes a direct call.** A launcher the reader recognises (the real `Worker`,
+`fork`, the commands of `node:child_process` including `exec` and `execSync`, `Bun.spawn`,
+`Bun.spawnSync`, bun's `$`, through any binding above) that the file uses other than by calling
+or constructing it where it names it is an unreadable launch (`HandOffReader.escapes`): passed
+(`promisify(execFile)`, `promisify(cp.execFile)`,
+`promisify(require("node:child_process").execFile)`), assigned or bound to another name
+(`const W = Worker`, `const s = Bun.spawn`), stored (`{ execFile }`, `{ run: execFile }`), returned,
+exported (`export { execFile }`, `export default execFile`, `module.exports = { fork }`), extended
+(`class P extends Worker {}`), or read as a property (`execFile.call(…)`, `Bun.spawnSync.bind(Bun)`);
+and a whole module of launchers handed on (`helper(cp)` for a binding of `node:child_process`,
+`node:worker_threads` or `bun`, or `module.exports = require("node:child_process")`, a literal
+`require()` of one that is not the whole initialiser of a declarator). What it starts is then
+called where the reader does not look. Not counted: a declaration of it (an import, a `require`
+binding, whole, destructured or one member, which binds the name whose uses are judged instead),
+`typeof` and `instanceof`, a property key (`{ Worker: 1 }`, a method `spawn() {}`), the names of an
+`export { … } from` (no binding of the file) and an exported name after `as`
+(`export { pool as Worker }`), and a launcher the file replaces or declares itself,
+which is no launcher of it. A feature test such as `if (globalThis.Worker)` counts: it only widens
+the credit. So a test file that runs the CLI through `promisify(execFile)` is a launcher of every
+file of H, and its tests run against a file that another test file's launch names. The reader runs
+on a file only when its text holds a launcher's word (`HAND_OFF_WORDS`, with `child_process` and
+`worker_threads`, through which `exec`, `execSync` and a module handed on whole must be bound),
+`Bun.$`, or both `bun` as a module name and a `$` of its own: a project without them reads nothing
+more.
+
+The script of a launch that bun runs (a worker, `fork`, a command that runs bun) names the file the
+receiving bun resolves as its entry point, and the scan resolves the absolute path (from a plain
+path, a URL or a joined path) with `Bun.resolveSync` to get it. Measured on bun 1.4.5 for a
+`Worker`, `Bun.spawn` and `fork`, with only TypeScript files present: `./w.js` runs `w.ts`, `w.tsx`
+or `w.mts`; `.jsx` runs `.tsx`, `.mjs` runs `.mts`, `.cjs` runs `.cts`; an extensionless path takes
+the extension of the file that exists, and a directory its `index`; `.mjs` and `.cjs` do not run a
+`.ts`, nor `.js` a `.cts` (bun finds no file); a `.js` file that exists runs itself, even beside a
+`.ts` of the same name. `Bun.resolveSync` of the absolute path gave the file bun ran in every case
+but one: a directory with a `package.json` that has both `module` and `main`, where `bun ./dir`
+runs `module` and `Bun.resolveSync` gives `main`. A script that names a directory with a
+`package.json` is therefore not read at all. The script of `node` is resolved as node resolves its
+main entry (`entryFile`; measured on node 26 with `"type": "module"`): the path as written when it
+is a file (an extensionless file too), else with `.js`, `.json`, then `.node`, before any
+directory of that name; else, for a directory without a `package.json`, its `index` with those
+extensions. Node adds no `.mjs`, `.cjs`, `.ts` or `.mts` (`node ./cli` with only `cli.mjs` or
+`cli.ts` fails), and takes a directory's `main` (not read, as for bun). A command that is itself a
+path keeps its spelling: the operating system runs the file as written. Whatever the runtime, a
+resolved path that names no file that exists is an unreadable launch (above).
+
+A callee counts through a named import (aliases included), a namespace or default import, a
+`const`/`let`/`var` binding of a literal `require()` (whole, destructured, or one member) that is
+the whole of its initialiser (`require("child_process") || x` binds nothing), or a member of a
+literal `require()` itself; a call may be optional (`spawn?.(…)`). The scan does not model scopes,
+so it is conservative: a launcher name that the file declares anywhere other than by its one
+recognised binding (another declarator of any `var`/`let`/`const` list, a parameter of a function,
+method, arrow or `catch`, a function or class name, a destructuring target, an assignment, plain,
+compound or destructuring, or an update) gives no hand-off through that name anywhere in the file,
+and a global (`Worker`, `Bun`, `globalThis`, `URL`, and `process` for the command) declared
+anywhere is not the global, except `process` declared once by a default or namespace import of
+`node:process` or `process`, or a whole `require()` of one (`processBinding`): that is the real
+one. An unrelated `function noop(spawn) {}` thus silences a real call
+elsewhere. A default value in a parameter list or a destructuring pattern (`function
+start(worker = new Worker("./w.js"))`, `{ a = spawn(…) } = o`) declares nothing: the reader passes
+over it when it collects the names a pattern binds, and reads its calls as any others. A launcher
+the file writes as a member, plainly or compounded (`globalThis.Worker = …`, also through
+`global`, `self` or `window`; `Bun.spawn = …`, `Bun.spawnSync = …`; `cp.fork = …` through a binding
+of `node:child_process`, or `require("child_process").fork = …`), is replaced in that file as an
+assigned name is: no hand-off is read through it (for `Bun.spawn`, nor through `spawn` from `bun`).
+Each launcher has one key (`launcherKey`) for its writes and its calls, whatever the spelling: the
+global `Worker` written bare (`Worker = …`, an assignment that is not a declaration) or through
+`globalThis`, `global`, `self` or `window` stops `new Worker(…)` and `new globalThis.Worker(…)`
+alike, and `Bun.spawnSync` written through such an object (`globalThis.Bun.spawnSync = …`), or the
+whole `Bun` (`Bun = …`, `globalThis.Bun = …`), stops `Bun.spawnSync(…)` and the `spawnSync` of
+`bun`. A local that only shadows a global (`const Worker = Fake`) writes nothing of it, and a
+global object the file declares is not the global. No flow is followed: the write counts wherever
+it is in the file. Nor does a binding through `require`, or `require.resolve`, count in a file where some
+`require` is aliased, passed, shadowed or reached as a member (a `require.resolve(…)` whose argument
+is not a single literal, as Stryker's instrumentation writes a mutated one, does not count against
+it, nor does a read of `require.main`: a CommonJS main guard, `require.main === module` or
+`module === require.main`, or `require.main.filename`, reads the plain `require`'s main module, so
+`const { execFileSync } = require("node:child_process")` beside it is read; what is reached through it is
+judged on its own, and `require.main.require(…)` is a `require` reached as a member). Only the
+reader trusts `require` there (`CallCollector.requireAliased`): for the answer, the file keeps the
+unknown and the edges it had, as before hand-offs were read. A missed hand-off leaves the file's mutants as measured, or, when another launch of the file
+is read, leaves its test file out of the file's launchers (see
+[Files handed to a worker or a child process](#files-handed-to-a-worker-or-a-child-process)).
+
+In a mutated file, Stryker's mutant switches (`stryMutAct_<suffix>("1") ? mutated : (stryCov_<suffix>("1"),
+original)`, nested for several mutants) are looked through to the original expression, as is the
+counter's group on its own where bun's transpiler moved the switch outward (it rewrites
+`require.resolve(c ? a : b)` into `c ? require.resolve(a) : require.resolve(b)`). Only in a file
+with Stryker's real instrumentation header, and only its own helpers called with string literals,
+are switches looked through. The real header (`instrumentationHeader` in
+`src/coverage/import-scan.ts`) is the first `function stryNS_<suffix>` at the top level, followed
+token for token by the whole header that `@stryker-mutator/instrumenter` writes for that suffix
+(`instrumentationHeaderSource`, a copy of the instrumenter's `instrumentationBabelHeader`), with the
+three helpers used nowhere else in the file but as direct calls (a member or a method of that name
+declares nothing; another declaration, a parameter, an assignment, an alias or a read of one
+disqualifies the file). A look-alike (`function stryMutAct_fake(id){return true} function
+stryCov_fake(){} new Worker(stryMutAct_fake('1') ? './a.js' : './b.js')`) yields nothing, and so
+does a switch of the real names in a file without the real header. Unit tests feed files
+instrumented by the installed instrumenter through the reader and compare their hand-offs with
+those of the source, and check that its header is recognised for every loader the scan uses.
+
+A path counts when its real path is a file of E, or another code file of project code (not under
+`node_modules`): an entry point outside `mutate`, whose loads the scan follows to the files of E
+(below). A path that names package code or a file that is not code is ignored; one that names no
+file that exists, or cannot be looked at (one too long for the file system), is an unreadable
+launch (above). Nothing about a hand-off is a reason, a failure while reading one is a missed
+hand-off, and a hand-off is not who loads a file in a reason's `(from …)`. Hand-offs are taken from
+the roots and from the files the static and named edges reach, and then (`loadedHandOffs`, before
+the launchers) from the files those load in turn over a static import or a literal `require()` or
+`import()` (`testProcessFiles`); a file reached only through a `require.resolve()` gives none. That
+second walk runs only when the first found a file of H; an unreadable launch alone (an `exec`, a
+`` $`…` `` of bun's shell, with H empty) does not start it: a project without hand-offs reads no
+file more than the answer did (measured on bun 1.4.5, on a project whose one test imports a helper
+that lazily imports 252 files: the hand-off work takes 0.2 ms, where running the second walk there
+took about 51 ms). So a project with no readable launch except in a file reached solely through
+such a literal call in a helper gets no H, and NoCoverage for what runs only in the worker or the
+child, whatever unreadable launches it has (the remedy: import that file statically, or name the
+path in the test file). H is
+read after the scan's answer and reasons are settled and printed: the scan follows the static
+imports and the hand-offs of each handed file, and its literal `require("…")` and `import("…")`
+(the calls its records hold, at any position in the file) that resolve to project code, a file of E
+or not (an `entry.cjs` that only requires `./cli.js`), as it follows a static import, adds the
+files of E among them to H, and reads nothing in them as a reason. A `require()` or
+`import()` with a computed specifier is not followed. A literal `require()` in a file whose
+`require` is not the plain one (`require(process.argv[2])` beside `require("./src/lib.cjs")`, or a
+CommonJS main guard, `require.main === module`) is followed too: the answer records no edge for it (`CodeFacts.unprovenCalls` keeps its specifier
+apart), and H's walks alone resolve it, when they reach the file (`walkEdges`), so the answer's
+walks neither see it nor pay for it. Such a file still has something unknown, which widens the
+launchers (below). The calls are followed in this walk only, never for the answer or L: a file of H is at most
+a whole-suite run for its mutants, so no proof that the call runs is needed. So a project gets the same answer, reasons and sets but H with
+its hand-offs as with them held in variables (tested on the issue's, the pool's and a side-effect
+shape).
+
+**The mutant ids of H.** For each file of E in H the scan transpiles the file again and reads, from
+its tokens, the string literals of the direct calls of the mutant switch (`stryMutAct_<suffix>("1")`,
+one argument) and of the coverage counter (`stryCov_<suffix>("1", "2")`) of its real header (above);
+a call with any other argument (or an id longer than 32 characters) gives nothing. A file without
+the real header (not instrumented, a look-alike, or a file a `Stryker disable all` comment leaves
+without a mutant, where the instrumenter writes no header) has none, and nothing in a comment or a
+string counts: a comment is not in bun's output, and a string is one token. A unit test instruments
+sources with the installed instrumenter and compares the ids read with the mutants it placed (an
+ignored mutant is not placed). The transpiler drops a branch whose condition it folds to a
+constant, and the ids in it: measured on bun 1.4.5, a branch of `?:`, `&&` or `||` whose test the
+instrumenter leaves unmutated and bun folds (a literal such as `0`, `null`, `undefined` or `NaN`,
+`typeof require`, `typeof window`, `import.meta.hot`, a function literal). Such a branch is dead
+code wherever bun runs the file too, and its lost id only leaves its mutant NoCoverage.
+
+**The launchers of H.** Once H and its ids are settled, the scan names for each file of H the test
+files that can start it (`ImportScan.attribute`). The scan's input names which roots are test files
+(`tests`: the test files bun runs, without any that is also a preload, compared by real path); the
+other roots are preloads, which run for every test file. The scan walks the roots' loading closure
+over static, named and possible edges (every load it knows of in the test process, not only the
+static imports, so that a test reaching a hand-off through a literal `require()` or `import()` in a
+helper counts), reading a file the answer's walks did not read when it must. It takes those edges
+as H's walks do (`walkEdges`, with the literal requires of a file whose `require` is not the plain
+one), so every file whose hand-offs add to H is in that closure. Every file of that
+closure with a hand-off is a site, H's own or not; the roots that reach a site, over those edges
+reversed, can start it. A file of the closure with something unknown (a computed `import()`, a file
+that cannot be read) can load any file, and a file with an unreadable launch (above) can start any
+file, so the roots that reach either can start every site: a test file is then a launcher of every
+file of H, and a preload makes every file of H credited to every test as well. A site whose handed
+closure holds a file with an unreadable launch (a driver script that starts what its arguments
+name), or with anything the answer would take for unknown (a `require` that is not the plain one,
+a computed `import()`, a loader, a file that cannot be read: `ImportScan.incomplete`), starts any
+file of H too: the roots that can start that site can start every file of H. An incomplete closure
+so widens the credit, and never leaves a weaker test, which starts the same file another way, as its
+only owner. A
+file of H gets as launchers the test files among the roots of every site whose handed closure (as
+H's walk follows it: static and handed edges, and literal calls of project code) holds it; when a
+root that is not a test file can start one of those sites, it is marked `every` too, which means
+every test as well as those launchers (and every test alone when it has no launcher). A site that
+only a `require.resolve()` reaches adds launchers to the files of H it starts, never a file to H.
+An unusable tsconfig (the transpiled output and the resolution may differ from bun's), a file of
+the walk whose hand-offs could not be read, the budget's time running out, or any other failure,
+in the attribution or in growing H from the files the test process loads through a literal call,
+gives every file of H as far as it was settled no launchers, with the note `hand-offs credited to
+every test: <reason>` (no note when H was still empty), and leaves H as it is; so does a total of
+more than 100,000 launchers (`MAX_LAUNCHERS`), where the launchers known are dropped with the rest,
+since printing them is what the bound is for. A file of H that no site credits (which the shared
+edges above should rule out) is printed without launchers, for every test, and the other files keep
+theirs. The hand-off line carries each file of H as
+`{ file, ids, launchers, every }`, the launchers as ascending indices into the input's `tests`,
+the key absent for every test alone, and `every: true` only beside launchers; the runner checks
+that they are distinct indices in range, in ascending order, and not an empty list, that `every`
+is absent or `true` beside launchers, and reads them back as the test files' paths. A project
+without hand-offs does none of the attribution.
+
+**The hand-off work's budget.** All of H's work (reading the hand-offs of the files the answer
+reads, the walk over H's closure, reading H's ids, and naming its launchers) has its own budget
+inside the helper: 250 ms of wall time and 1,000 files visited by the walk, and at most 100,000 ids
+in all. Over any of them before H's first walk is settled, or on any error there (a handed file
+whose ids cannot be read, say), H is empty and the result notes `hand-offs not read: <reason>`; the
+answer, its sets, reasons and statistics are those printed before it. Over any of them while H grows
+from the files the test process loads through a literal call, or while the launchers are named, H
+stays as the first walk settled it (or as grown) and every file of it is credited to every test
+(above). The time is checked before each file of the walk and between the resolutions of a
+file's imports; reading hand-offs while the answer is read is timed against the same budget, and
+once it is spent no file's hand-offs are read. The budget was chosen by measurement: this
+repository's whole scan takes about 120 ms over 150 files, of which reading hand-offs takes about
+10 ms, and H's walk costs about a millisecond for a file of ordinary size; a few hundred handed
+files fit. The runner, for its part, gives the hand-off line the budget's wall time and 250 ms of
+grace after the answer's line, and then kills the helper and uses the answer without H, so that
+not even one file of the closure that is slow to transpile can delay the dry run by more. It takes
+the output as soon as the hand-off line's newline is in, without waiting for the pipes to close (a
+grandchild of a wrapper script given as `bun.bunPath` can hold them open). It does not signal the
+helper then: a wrapper may still have work to do as it exits (removing a lock it took, say), so the
+runner clears its timers, drops whatever the process prints later, and unreferences the process and
+its streams, so that they hold neither the worker's event loop nor anything else while the process
+ends by itself. The kill is kept for the failures: the time limit, the output limit, and a hand-off
+line that does not follow in time. A hand-off line without its newline, or one that cannot be used,
+gives no H. A
+regression test runs the real helper on a project whose only difference from another is a
+never-called hand-off to an entry point whose closure is past a small budget, and gets the same
+answer, runs and time to the answer. The time of the whole launch, H's work included, counts
+towards the timeout correction (see below): it is time the dry run spent.
+
+Limits of the reading, by design (a file whose only launches the reader cannot read gets
+NoCoverage, as before hand-offs were read; when another launch of the same file is read, an
+unreadable launch credits its tests too, see above): a path held in a `let`, a `var`, a parameter
+or anything but a `const` of the same file; an extensionless executable script with a bun shebang (not
+a code file); an entry point named through a package `exports`/`imports` map that gives `import`
+and `require` different files (the scan follows the one its resolve gives); a child started with an
+environment that omits the parent's variables (see below); a scan that is not started (the
+command line, the environment or the bunfig can change what it would model) or gives no usable
+answer reads no hand-off at all, which its M-scan line ends by saying (`Files handed to a worker or
+a child process are not read.`); a `bun.alwaysImport` that keeps every file of E (`'all'`, or
+patterns that match them all) takes the shortcut of step 1, with no scan, so no hand-off is read
+and what runs only in a worker or a child is NoCoverage (`legacyReason` in `bun-test-runner.ts`).
+Whenever M1 concerns hand-offs (it names handed files, or none
+were read), it gives `bun.alwaysImport` as the remedy for a package's loads only, since importing a
+file in the test process does not cover what runs in a worker or a child, and says in a sentence of
+its own that such a file needs its launch written in a form the scan reads, or `coverageAnalysis:
+'off'`; otherwise M1 is that of earlier versions, byte for byte. The static closure of a handed
+entry point is resolved with the scan helper's own package conditions, so a child started with
+others (`--conditions`, or `node` in place of bun) may load a different conditional target of a
+package `exports` map; in the same way a child started with `node` resolves a `require("./x")` as
+node does, and the scan as bun does, so an `x.js` beside an `x.ts` may be the file the child loads
+where the scan follows the other. A `process.chdir` counts only in the file that holds the launch:
+a helper of another file that changes directory around a callback that makes the launch is not
+seen, and a relative path is read against the project directory. A project with no readable launch
+except in a file reached solely through a literal `import()` or `require()` in a helper gets no H,
+whatever unreadable launches it has (see `loadedHandOffs` above). A hand-off nested inside a handed file that itself runs with another `cwd`
+is resolved against the project directory, not that `cwd`. A worker or a child started through a package-style specifier (a `#alias` of the
+`imports` map, a tsconfig path, a package name) is not read: only a path is; write the path. A launcher
+taken out of the global `Bun` object by destructuring or assignment (`const { spawnSync } = Bun`,
+`const start = globalThis.Bun.spawnSync`), or taken from `await import("node:child_process")`, is not
+recognised: a launch written through it is not read, and it does not count as an unreadable launch
+either (a plain `const start = Bun.spawnSync`, without `globalThis`, is an unreadable launch instead: see
+"A launcher that escapes a direct call", above), so when another test starts the same file with a spelling
+the reader reads, only that other test is credited, and a mutant that only the first test would kill is
+Survived. Write `Bun.spawnSync(…)` directly, or import the function statically
+(`import { spawnSync } from "bun"`, `import { execFileSync } from "node:child_process"`). The runs of
+handed mutants have no check for unexpected loads (the witness, see below), so a suite whose
+behaviour differs between the dry run and later runs for its own reasons (a cache left in the
+sandbox, say, that makes a later run skip the child and load the code in the test process) goes
+undetected for those mutants.
+
+The M-scan line names the files handed to a worker or a child process as a set of its own (`<n>
+handed to a worker or a child process [<files>]`, between the named files and those of
+`bun.alwaysImport`) only when there are some or a note of the hand-off work says something of them
+(`hand-offs read in …`, `hand-offs not read: …`); a project without hand-offs gets the line of
+earlier versions, byte for byte.
+
+#### Files handed to a worker or a child process
+
+A file of H is never imported in the test process because it is handed: running a worker or a
+child script there would run its top-level code in the wrong process (a side effect such as setting
+a global changes what the tests reach). Instead, at publication, after every check of the published
+run has passed (the rules, the completeness gate, the timeout correction, the reached-ids
+comparison), the runner credits every mutant id the scan read in each file of H (see
+[The mutant ids of H](#which-mutated-files-are-imported-first)), whether or not the run also loaded
+the file in the test process (`src/coverage/handed-coverage.ts`):
+
+- **To the tests that start it**, when the scan named its launchers and the results tell the tests
+  of at least one of them: each test that ran (not a skipped one) of each launcher whose tests are
+  known gets one hit of the id in its per-test entry, beside what it measured (a measured count is
+  never lowered). A test belongs to the file its `fileName` names, resolved against the project
+  directory: the file bun ran it in, which the coverage preload takes from `Bun.main` for each test
+  that starts (with and without `--isolate`; a nested `describe` or an `.each` name changes nothing
+  of it).
+- **To every test**, as one hit in `mutantCoverage.static`: Stryker then runs every test for it.
+  With Stryker's `ignoreStatic` (the runner reads it from the Stryker options it is given), which
+  runs only the per-test entries of a static mutant, also as one hit in the per-test entry of each
+  test of the dry run that ran (not a skipped one), beside what it measured (a measured count is
+  never lowered), so that Stryker runs every test there too, never only a weaker test that reached
+  it in the test process. Without `ignoreStatic` those entries would change nothing, so none is
+  added. This applies beside the launchers' tests when the scan marks it `every` (a
+  root that is not a test file can start it too) or the mapping cannot be trusted in full (a test
+  that ran names no file, from bun's console or an inspector id that no event described, or a file
+  that is not among the scan's tests, whose hand-offs the scan did not read; or one of the launchers
+  has no test that ran); alone when the scan named no launcher (only a root that is not a test file
+  is known to start it, the attribution failed, the launchers numbered more than `MAX_LAUNCHERS`, or
+  no site credited the file), and when no launcher's test is known. With `coverageAnalysis: 'all'`
+  (every reached mutant runs every test there, and Stryker rejects `ignoreStatic`) every file is
+  credited to every test, as the `static` hit alone.
+
+An id already measured as static keeps its measured count either way (no hit in `static` is
+added or lowered), and still gets the per-test hits of its launchers' tests, and, with
+`ignoreStatic`, of every test: Stryker runs only those entries of a static mutant, so a mutant at
+load of a file a weak test imports, which a strong test runs in a child, is run against the strong
+test rather than Ignored. With `ignoreStatic`, the cost is a per-test entry for each test and each
+id credited to every test, in the result handed to Stryker and in Stryker's own map of tests by
+mutant (3,000 tests and 5,000 ids took 508 ms and 132 MB of JSON). It is bounded by
+`EVERY_TEST_ENTRY_LIMIT` (`coverage/handed-coverage.ts`, 5,000,000 entries): past it, those ids
+are reported as static alone, the launchers' tests keep their entries, and one warning names how
+many mutants that leaves to Stryker's `ignoreStatic` filter (Ignored, or run against only the
+tests known to start or reach them), with the remedy: run without `ignoreStatic`, or write the
+worker's or the child's path out in the test file that starts it. The parent reads no handed file: it
+may run under Node, without bun's transpiler, and the helper already tokenises exactly these files.
+The ids and the tests are taken one by one, so that no number of them overflows a call's arguments,
+and before the registry is written: the files of H that hold an id are stored with the campaign
+(`handed`, beside the watch list, in the registry that is renamed into place; a list of distinct
+absolute paths, which may name a file that is not watched), and nothing after the write depends on
+how many ids there are. A file that holds no id adds nothing and is said at debug, with how many
+ids were credited each way. With `'off'` there is no coverage to add to (Stryker runs every test
+anyway). The warning that no mutant is covered by any test is not given when H holds an id: a
+coverage that covers nothing measures no id as static, so publication credits that id; any other
+launch warns as earlier versions did.
+
+What Stryker does with them (`@stryker-mutator/core`, `mutants/mutant-test-planner.js` and
+`mutants/test-coverage.js`): a mutant with per-test entries and no `static` count runs the tests of
+those entries, as any mutant the tests reach in the test process; the runner turns their ids into
+the test files to hand bun and a `--test-name-pattern` (see [Mutant runs](#mutant-runs)). A mutant
+with a `static` count above 0 is static, so it gets a run plan with the whole suite: with
+Stryker's `testFiles` set, the project's test files as `testFilter` and `mutantActivation:
+'runtime'`, else no filter and `mutantActivation: 'static'` (the runner sets the environment
+variable either way); with `ignoreStatic` it is Ignored (`Static mutant (and "ignoreStatic" was
+enabled)`), or, when it has per-test entries too, runs only those. Its hit limit is 100 × the hits
+Stryker sums, a count that measured nothing of the worker or the child; the runner does not apply
+it in such a run (below), and the run's timeout still does. With `incremental`, Stryker's differ
+reuses the result an earlier run saved for such a mutant (NoCoverage from a version that did not
+credit it, or Survived) unless it sees a change in the mutant or in a test it records as covering
+it (the tests of its per-test entries: by default the launchers' tests and those that reached it in
+the test process, since the every-test credit is then the `static` hit alone, which names no test,
+so a change in another test goes unseen; with `ignoreStatic`, every test that ran too; with
+`coverageAnalysis: 'all'`, none): M1 says so when it names handed files, and advises
+`--force` after upgrading and whenever the tests that drive the worker or the child change. In the mutant run the
+instrumentation header of the worker or the child takes the active mutant from
+`process.env.__STRYKER_ACTIVE_MUTANT__`, which the runner sets in the environment it starts `bun
+test` with (measured on bun 1.4.5): a bun `Worker` and a child of `Bun.spawn` without `env` get the
+environment the test process started with, not changes made to `process.env` since; a `Worker` of
+`node:worker_threads` and a child of `node:child_process` get `process.env` as it is when they
+start. A child given an `env` of its own without that variable runs the original code, and its
+mutants survive. `tests/00-integration/worker-child-integration.test.ts` kills, through a worker
+and a child, mutants at load and in a message handler, in the pool shape and through an entry point
+outside `mutate`; a file that a weak unit test imports and a strong CLI test runs in a child, covered
+by exactly the unit test and the tests of the CLI test's file; a file that one of three test files
+starts, whose mutant's run executes that file's tests alone, with and without `--isolate`; and a
+file a preload starts, credited to every test, and killed with `ignoreStatic`'s filter too. The registry's per-file coverage gets nothing from
+the credit: it records what the tests reached in the test process, so a static one's full-suite
+runs put a test file named after the source file first, and otherwise keep cheapest first (see
+[Mutant runs](#mutant-runs)).
+
+Such a file stays on the watch list when the run did not load it, but a mutant run of one of its own
+mutants, however publication credited it, has neither the witness nor a hit limit: the runner passes
+that child no watch list and no hit limit (every other mutant run is as before, its own file and the
+other watched files guarded). Its mutant may first run
+in the worker or the child, and what the tests then load and execute in the test process follows
+from it: a fallback that, when the worker's reply is wrong, imports a support file and the handed
+file and calls its code. The witness looks at the module cache when the mutant first executes in
+the test process, which here is after that fallback's loads, and would take them for loads the dry
+run missed; the hit limit, 100 × hits that measured nothing of the worker or the child, would score a
+fallback that calls the mutated code more than 100 times as a Timeout. The worker decides by
+Stryker's `sandboxFileName` of the active mutant, against the campaign's `handed` in the registry.
+`tests/00-integration/worker-child-integration.test.ts` has both cases (a watched support file
+loaded by the fallback, and 150 calls under a planner-style hit limit of 100) Killed by their test,
+and the first also with `coverageAnalysis: 'off'`.
+
+A file of H that the tests also load in the test process (on L, or seen loading) keeps its measured
+coverage, and its mutants get the credit beside it, so that one that runs only in the worker or the
+child is no longer NoCoverage and the tests that start the worker or the child run for each one. A
+file wrongly taken for a handed one costs runs of the tests credited for its mutants, which then
+show as Survived where they showed NoCoverage, and their own runs have neither the witness nor a hit
+limit: H changes neither L, nor the scan's answer, nor the number of runs, nor W, nor any check of
+the dry run.
+
+The launchers follow the loads the scan knows. A test file that can reach an unreadable launch (a
+script held in a `let` or computed, a path that names no file, a command it cannot read, a worker
+with `preload`, a `fork` with `execArgv`, a command line run through a shell, a launcher passed on
+as in `promisify(execFile)`), or that
+starts a file whose handed closure has one or has something unknown, is a launcher of every file of H, so its tests run for
+the mutants of a file that another test file's launch names: a mutant that only they kill is Killed
+(`tests/00-integration/worker-child-integration.test.ts` has that case). When a preload can reach
+one, the files of H are credited to every test, with `ignoreStatic` per test too, so that it still runs every
+test (the integration test has that case too, and one of an unmutated `entry.cjs` that requires the
+CLI, one of a CommonJS entry point with a main guard beside a weaker test that starts its library
+another way, one of a mutant at load of a file a weak test imports, run with `ignoreStatic`'s
+filter by the strong test that starts it in a child, and one of a test file whose `require` is not
+the plain one and which reaches a launch only through its literal `require()`, beside a weak test
+that imports a file another test starts in a child, killed with `ignoreStatic`'s filter, and one of
+a CLI with a main guard that a test requires, which starts a child through
+`const { execFileSync } = require("node:child_process")`, beside a weaker test that requires the library). A command written as a bare name (`['git', 'status']`) makes no test file a launcher. What the
+reader does not recognise as a launch at all (a launcher the file replaces or declares itself, or
+one reached through code its file does not load, such as a function another file put on
+`globalThis`) does not count: a mutant that only such a test kills is Survived.
 
 What a `static` answer establishes: no statement of the recognised subset, in project code the
 roots can reach, can load a file of E outside L. It says nothing of package code, which is assumed
@@ -676,7 +1200,9 @@ sensor that cannot be installed makes the run's observations untrustworthy (M-re
 sensors cannot see: a file without a header (no mutants) that is loaded and gone before the end of
 the run, never finishes loading, or is cached only under another spelling; a file loaded and
 discarded by a project preload before the sensors exist; a file executed only in a worker or a child
-process; a file first loaded by an `afterAll` hook of a project preload that bun runs after the
+process (the scan's hand-offs credit one started with a literal path to the tests that start it: see
+[Files handed to a worker or a child process](#files-handed-to-a-worker-or-a-child-process)); a
+file first loaded by an `afterAll` hook of a project preload that bun runs after the
 runner's own final `afterAll`, which writes the run's record. Nothing of the runner runs in the
 child after that hook (under `bun test` neither an `exit` nor a `beforeExit` listener runs:
 measured on bun 1.4.5), so such a

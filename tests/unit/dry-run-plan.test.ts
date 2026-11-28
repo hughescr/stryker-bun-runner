@@ -31,9 +31,9 @@ const DOT = `${P}/.config/x.ts`;
 /** E, in E's order (sorted, as resolveEagerModulesFromGlobs returns it). */
 const E = [DOT, A, B, C];
 
-/** A scan result with the given answer and sets, nothing else. */
-function scan(answer: ImportScanResult['answer'], mandatory: string[], named: string[] = [], reasons: string[] = []): ImportScanResult {
-    return { answer, mandatory, named, reasons, notes: [], scannedFiles: 3, elapsedMs: 1.5 };
+/** A scan result with the given answer and sets (each handed file with one mutant id), nothing else. */
+function scan(answer: ImportScanResult['answer'], mandatory: string[], named: string[] = [], reasons: string[] = [], handed: string[] = []): ImportScanResult {
+    return { answer, mandatory, named, handed: handed.map(file => ({ file, ids: ['1'] })), reasons, notes: [], scannedFiles: 3, elapsedMs: 1.5 };
 }
 
 describe('selectAlways', () => {
@@ -123,6 +123,15 @@ describe('decideFromScan', () => {
         expect(decision).toEqual({ kind: 'full', list: E, sources: { statically: [A, B], named: [C], always: [DOT] } });
     });
 
+    it('takes no account of H: the files handed to a worker or a child process change neither the shape nor the list', () => {
+        for(const [answer, mandatory, named, reasons] of [['full', [A, B, C, DOT], [], []], ['static', [A], [], []], ['dynamic', [A], [], ['odd']]] as const) {
+            const without = decideFromScan(scan(answer, [...mandatory], [...named], [...reasons]), E, [], 'scan');
+            expect(decideFromScan(scan(answer, [...mandatory], [...named], [...reasons], [B, C]), E, [], 'scan')).toEqual(without);
+            expect(decideFromScan(scan(answer, [...mandatory], [...named], [...reasons], E), E, [], 'run')).toEqual(decideFromScan(scan(answer, [...mandatory], [...named], [...reasons]), E, [], 'run'));
+        }
+        expect(decideFromScan(scan('static', [A], [], [], [B, C, DOT]), E, [], 'scan')).toEqual({ kind: 'static', list: [A], sources: { statically: [A], named: [], always: [] } });
+    });
+
     it('is full whatever the scan answered and under importDiscovery run: with nothing left out there is nothing to discover', () => {
         const expected: ScanDecision = { kind: 'full', list: E, sources: { statically: [DOT, A], named: [B, C], always: [] } };
 
@@ -137,13 +146,13 @@ describe('decideFromScan', () => {
     });
 
     it('ignores strings of the scan that are not in E', () => {
-        expect(decideFromScan(scan('static', [A, '/elsewhere.ts'], ['/other.ts']), E, [], 'scan')).toEqual({
+        expect(decideFromScan(scan('static', [A, '/elsewhere.ts'], ['/other.ts'], [], ['/third.ts']), E, [], 'scan')).toEqual({
             kind: 'static', list: [A], sources: { statically: [A], named: [], always: [] },
         });
     });
 
     it('is dynamic, with the scan\'s reasons, when the scan gave a reason', () => {
-        expect(decideFromScan(scan('dynamic', [A], [], ['a computed import() in helper.js']), E, [], 'scan')).toEqual({
+        expect(decideFromScan(scan('dynamic', [A], [], ['a computed import() in helper.js'], [B]), E, [], 'scan')).toEqual({
             kind: 'dynamic', cause: 'scan', reasons: ['a computed import() in helper.js'], sources: { statically: [A], named: [], always: [] },
         });
         expect(decideFromScan(scan('static', [A], [], ['odd']), E, [], 'scan')).toEqual({

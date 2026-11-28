@@ -578,6 +578,7 @@ async function writeFixture(name: string, spec: FixtureSpec): Promise<{ dir: str
         input: {
             eager:      spec.candidates.map(rel => abs(rel)).toSorted((a, b) => a.localeCompare(b)),
             roots:      [...Object.keys(spec.tests), ...spec.roots ?? []].map(rel => abs(rel)),
+            tests:      Object.keys(spec.tests).map(rel => abs(rel)),
             always:     (spec.always ?? []).map(rel => abs(rel)),
             tsconfig,
             projectDir: dir,
@@ -741,7 +742,7 @@ describe('the instrumentation header of the installed @stryker-mutator/instrumen
         await writeFile(path.join(dir, 'a.test.ts'), `${T}import { a } from './src/a.ts';\ntest('a', async () => { await import('./src/lazy.js'); expect(a({ n: 1 })).toBe(1); });\n`);
         const eager = Object.keys(sources).toSorted((x, y) => x.localeCompare(y));
 
-        const report = await runImportScan({ eager, roots: [path.join(dir, 'a.test.ts')], always: [], tsconfig: null, projectDir: dir }, { bunPath: process.execPath, workDir });
+        const report = await runImportScan({ eager, roots: [path.join(dir, 'a.test.ts')], tests: [path.join(dir, 'a.test.ts')], always: [], tsconfig: null, projectDir: dir }, { bunPath: process.execPath, workDir });
 
         expect(report.failure).toBeNull();
         expect(relative(dir, report.result)).toEqual({ answer: 'static', mandatory: ['src/a.ts', 'src/c.ts'], named: ['src/lazy.js'], reasons: [] });

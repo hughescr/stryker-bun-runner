@@ -26,16 +26,46 @@ import path from 'node:path';
 import { TEST_FILE_SUFFIX_RE } from './test-name-pattern.js';
 
 /**
- * The instrumenter's mutant switch, `stryMutAct_9fa48("<id>")`: every mutant in an
- * instrumented file has one (@stryker-mutator/instrumenter, util/syntax-helpers.js).
- * Pinned against the installed instrumenter's real output by a unit test.
+ * The declaration of the mutant switch in the header the instrumenter writes at the top
+ * of an instrumented file, `function stryMutAct_<suffix>(id)`, next to the coverage
+ * counter's, `function stryCov_<suffix>()` (@stryker-mutator/instrumenter,
+ * util/syntax-helpers.js). Pinned against the installed instrumenter's real output by a
+ * unit test, so a change of the format fails it.
  */
-// Stryker disable next-line Regex: version-coupled to the instrumenter's helper name; covered by the real-instrumenter test in likely-killer-order.test.ts
-const MUTANT_SWITCH_RE = /stryMutAct_9fa48\("([^"\\]+)"\)/g;
+const SWITCH_DECLARATION_RE = /function stryMutAct_([\w$]+)\(/;
+/** A call of either helper, with its argument list (ids are string literals; no argument holds a parenthesis). */
+const HELPER_CALL_RE = /(?<![\w$])(?:stryMutAct|stryCov)_([\w$]+)\(([^()]*)\)/g;
+/** A mutant id in a helper's argument list. */
+const ID_ARGUMENT_RE = /"([^"\\]+)"/g;
 
-/** The ids of the mutants an instrumented source file contains, from its mutant switches. */
+/**
+ * The suffix of the instrumenter's helpers that `code` declares in its header, read from
+ * the file itself rather than assumed: undefined when it declares no switch, or no
+ * coverage counter with the same suffix (a file that was not instrumented).
+ */
+export function instrumenterSuffix(code: string): string | undefined {
+    const suffix = SWITCH_DECLARATION_RE.exec(code)?.[1];
+    // Without a switch, suffix is undefined, which is what either branch then returns.
+    return code.includes(`function stryCov_${suffix}(`) ? suffix : undefined;
+}
+
+/**
+ * The ids of the mutants an instrumented source file contains: every mutant the
+ * instrumenter placed has a switch called with its id, and the coverage counter is called
+ * with the ids it counts. Only calls of the helpers its own header declares count, so a
+ * file that was not instrumented has none, and neither has a look-alike call.
+ */
 export function mutantIdsInInstrumentedSource(code: string): Set<string> {
-    return new Set(Array.from(code.matchAll(MUTANT_SWITCH_RE), match => match[1]));
+    const ids = new Set<string>();
+    const suffix = instrumenterSuffix(code);
+    for(const [, callSuffix, args] of code.matchAll(HELPER_CALL_RE)) {
+        if(callSuffix === suffix) {
+            for(const [, id] of args.matchAll(ID_ARGUMENT_RE)) {
+                ids.add(id);
+            }
+        }
+    }
+    return ids;
 }
 
 /** How {@link TestFileCoverage} is persisted: a file table, and per mutant the indices of its files. */

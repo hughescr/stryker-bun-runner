@@ -249,17 +249,33 @@ describe('analyseOutput', () => {
         }
     });
 
+    it('takes a CommonJS main guard for an unknown, as any other use of require.main or module, and keeps its literal requires for H\'s walk alone (the reviewer\'s primary-write)', () => {
+        for(const code of [
+            'const { value } = require("./src/lib.cjs");\nif (require.main === module) console.log(value());',
+            'if (module === require.main) main();\nrequire("./src/lib.cjs");',
+            'if (require.main !== module) {}\nrequire("./src/lib.cjs");',
+            'const where = require.main.filename;\nrequire("./src/lib.cjs");',
+        ]) {
+            const { records, unknown, unprovenCalls } = facts(code);
+            expect({ code, records, unknown: typeof unknown, unprovenCalls }).toEqual({ code, records: [], unknown: 'string', unprovenCalls: ['./src/lib.cjs'] });
+        }
+        // import.meta.main is a named property of import.meta.
+        expect(facts('if (import.meta.main) { await import("./run.js"); }')).toEqual({ records: [{ kind: 'call', specifier: './run.js' }], unknown: undefined });
+    });
+
     it('treats a require call after typeof as the call it is: typeof evaluates its operand', () => {
         expect(facts('const t = typeof require("./flag.cjs");')).toEqual({ records: [{ kind: 'call', specifier: './flag.cjs' }], unknown: undefined });
         expect(facts('const t = typeof require.resolve("./flag.cjs");')).toEqual({ records: [{ kind: 'resolve', specifier: './flag.cjs' }], unknown: undefined });
         expect(facts('const t = typeof require; const u = (typeof require) === "function";')).toEqual({ records: [], unknown: undefined });
     });
 
-    it('takes no require edges from a file where some require is not the plain one (a shadowing parameter)', () => {
+    it('takes no require edges from a file where some require is not the plain one (a shadowing parameter), and keeps its literal requires apart for H\'s walk', () => {
         expect(facts('function f(require) { return require("./flag.cjs"); }\nimport("./a.js");')).toEqual({
-            records: [{ kind: 'call', specifier: './a.js' }],
-            unknown: 'a computed, aliased or passed require',
+            records:       [{ kind: 'call', specifier: './a.js' }],
+            unknown:       'a computed, aliased or passed require',
+            unprovenCalls: ['./flag.cjs'],
         });
+        expect(facts('require(process.argv[2]);\nconst { value } = require("./src/lib.cjs");')).toEqual({ records: [], unknown: 'a computed, aliased or passed require', unprovenCalls: ['./src/lib.cjs'] });
         expect(facts('globalThis.require("./x.cjs"); require("./flag.cjs");').records).toEqual([]);
         // An unknown that is not about require leaves the require edges in place.
         expect(facts('eval("1"); require("./flag.cjs");')).toEqual({ records: [{ kind: 'call', specifier: './flag.cjs' }], unknown: 'eval is used' });
@@ -450,7 +466,7 @@ describe('readCompilerOptions', () => {
 });
 
 describe('parseScanInput', () => {
-    const valid: ImportScanInput = { eager: ['/p/a.ts'], roots: ['/p/a.test.ts'], always: [], tsconfig: null, projectDir: '/p' };
+    const valid: ImportScanInput = { eager: ['/p/a.ts'], roots: ['/p/a.test.ts', '/p/setup.ts'], tests: ['/p/a.test.ts'], always: [], tsconfig: null, projectDir: '/p' };
     const text = (fields: Record<string, unknown>): string => JSON.stringify({ ...valid, ...fields });
 
     it('reads a valid input, with or without a tsconfig', () => {
@@ -462,6 +478,9 @@ describe('parseScanInput', () => {
         expect(() => parseScanInput('[]')).toThrow('the input is not a JSON object');
         expect(() => parseScanInput(text({ eager: 'a' }))).toThrow('eager must be an array of absolute paths');
         expect(() => parseScanInput(text({ roots: ['relative.ts'] }))).toThrow('roots must be an array of absolute paths');
+        expect(() => parseScanInput(text({ tests: undefined }))).toThrow('tests must be an array of absolute paths');
+        expect(() => parseScanInput(text({ tests: ['a.test.ts'] }))).toThrow('tests must be an array of absolute paths');
+        expect(() => parseScanInput(text({ tests: ['/p/a.test.ts', '/p/b.test.ts'] }))).toThrow('tests must be roots');
         expect(() => parseScanInput(text({ always: [1] }))).toThrow('always must be an array of absolute paths');
         expect(() => parseScanInput(text({ tsconfig: 'tsconfig.json' }))).toThrow('tsconfig must be an absolute path or null');
         expect(() => parseScanInput(text({ tsconfig: undefined }))).toThrow('tsconfig must be an absolute path or null');
@@ -471,7 +490,7 @@ describe('parseScanInput', () => {
 
 describe('scanImports, in this process', () => {
     const scanOf = (dir: string, eager: string[], roots: string[], extra: Partial<ImportScanInput> = {}): ReturnType<typeof scanImports> => scanImports({
-        eager: eager.map(rel => path.join(dir, rel)), roots: roots.map(rel => path.join(dir, rel)), always: [], tsconfig: null, projectDir: dir, ...extra,
+        eager: eager.map(rel => path.join(dir, rel)), roots: roots.map(rel => path.join(dir, rel)), tests: roots.map(rel => path.join(dir, rel)), always: [], tsconfig: null, projectDir: dir, ...extra,
     });
     const rel = (dir: string, files: readonly string[]): string[] => files.map(file => path.relative(dir, file));
 
@@ -482,6 +501,57 @@ describe('scanImports, in this process', () => {
         expect(missing.answer).toBe('dynamic');
         expect(missing.reasons).toEqual([expect.stringMatching(/^cannot scan gone\.test\.js \(/) as unknown as string]);
         expect(scanOf(dir, ['src/a.js'], ['a.test.js', 'gone.test.js'])).toMatchObject({ answer: 'full', reasons: [] });
+    });
+
+    it('gives a file with a CommonJS main guard the answer it had before hand-offs were read: unknown, with none of its literal requires imported first (the reviewer\'s primary-write and ordinary-guard)', async () => {
+        // An opt-in generator that a main guard requires: importing it first would write the file the test says is absent.
+        const write = await project('main-guard-write', {
+            'package.json':     '{}',
+            'example.test.cjs': 'const { test, expect } = require("bun:test");\nconst { existsSync } = require("node:fs");\n'
+              + 'if (require.main === module && process.argv.includes("--update")) require("./src/generate.cjs");\n'
+              + 'test("generation is opt in", () => expect(existsSync("generated.txt")).toBe(false));\n',
+            'src/generate.cjs': 'require("node:fs").writeFileSync("generated.txt", "generated");\n',
+        });
+        // An ES test importing a CommonJS file with a main guard.
+        const guard = await project('main-guard-import', {
+            'package.json':   '{}',
+            'cli.test.js':    'import { test, expect } from "bun:test";\nimport cli from "./src/cli.cjs";\ntest("library", () => expect(cli.value()).toBe("good"));\n',
+            'src/cli.cjs':    'exports.value = () => "good";\nif (require.main === module) console.log(exports.value());\n',
+            'src/unused.cjs': 'module.exports = "unused";\n',
+        });
+
+        const written = scanOf(write, ['src/generate.cjs'], ['example.test.cjs']);
+        const imported = scanOf(guard, ['src/cli.cjs', 'src/unused.cjs'], ['cli.test.js']);
+
+        // What the scan gave before it read hand-offs (ff4ce98), field by field.
+        expect({ ...written, mandatory: rel(write, written.mandatory), elapsedMs: 0 }).toEqual({
+            answer: 'dynamic', mandatory: [], named: [], handed: [], reasons: ['a computed, aliased or passed require in example.test.cjs'], notes: [], scannedFiles: 1, elapsedMs: 0,
+        });
+        expect({ ...imported, mandatory: rel(guard, imported.mandatory), elapsedMs: 0 }).toEqual({
+            answer: 'dynamic', mandatory: ['src/cli.cjs'], named: [], handed: [], reasons: ['a computed, aliased or passed require in src/cli.cjs'], notes: [], scannedFiles: 2, elapsedMs: 0,
+        });
+    });
+
+    it('gives a project whose main-guarded CLI starts a child through a require binding the answer it had before hand-offs were read, and reads the launch beside it (the reviewer\'s guardlaunch)', async () => {
+        const dir = await project('main-guard-launch', {
+            'package.json':    '{}',
+            'strong.test.cjs': 'const { test, expect } = require("bun:test");\nconst { run } = require("./src/cli.cjs");\ntest("CLI returns a banner", () => expect(run()).toBe("ready"));\n',
+            'weak.test.cjs':   'const { test, expect } = require("bun:test");\nconst { message } = require("./src/value.cjs");\ntest("message is text", () => expect(typeof message()).toBe("string"));\n',
+            'src/cli.cjs':     'const { execFileSync } = require("node:child_process");\nfunction run() { return execFileSync(process.execPath, ["./src/tool.cjs"], { encoding: "utf8" }).trim(); }\n'
+              + 'if (require.main === module) console.log(run());\nmodule.exports = { run };\n',
+            'src/tool.cjs':  'console.log(require("./value.cjs").message());\n',
+            'src/value.cjs': 'exports.message = () => "ready";\n',
+        });
+
+        const result = scanOf(dir, ['src/value.cjs'], ['strong.test.cjs', 'weak.test.cjs']);
+
+        // What the scan gave before it read hand-offs (ff4ce98), field by field.
+        const { handed, notes, ...primary } = result;
+        expect({ ...primary, mandatory: rel(dir, primary.mandatory), named: rel(dir, primary.named), elapsedMs: 0 }).toEqual({
+            answer: 'full', mandatory: [], named: ['src/value.cjs'], reasons: [], scannedFiles: 4, elapsedMs: 0,
+        });
+        expect(handed.map(entry => ({ file: path.relative(dir, entry.file), launchers: rel(dir, entry.launchers ?? []) }))).toEqual([{ file: 'src/value.cjs', launchers: ['strong.test.cjs'] }]);
+        expect(notes).toEqual([expect.stringMatching(/^hand-offs read in \d+ ms over 2 files$/) as unknown as string]);
     });
 
     it('ignores built-ins, bun\'s own modules, assets and real packages, and strips a query before following a file', async () => {
@@ -518,7 +588,7 @@ describe('scanImports, in this process', () => {
 
         const result = scanOf(dir, ['src/a.js', 'src/z.js'], ['a.test.js']);
         expect({ ...result, mandatory: rel(dir, result.mandatory), named: rel(dir, result.named), elapsedMs: 0 }).toEqual({
-            answer: 'static', mandatory: [], named: ['src/a.js'], reasons: [], notes: [], scannedFiles: 3, elapsedMs: 0,
+            answer: 'static', mandatory: [], named: ['src/a.js'], handed: [], reasons: [], notes: [], scannedFiles: 3, elapsedMs: 0,
         });
     });
 

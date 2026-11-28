@@ -74,6 +74,8 @@ export interface RunnerSetup {
     readonly mutate?:           readonly string[]
     readonly inPlace?:          boolean
     readonly coverageAnalysis?: CoverageAnalysis
+    /** Stryker's ignoreStatic (false by default, as Stryker's own default). */
+    readonly ignoreStatic?:     boolean
     /** The runner class to construct: BunTestRunner, or a subclass that changes what it lets a test change. */
     readonly runnerClass?:      typeof BunTestRunner
 }
@@ -92,6 +94,7 @@ export function newRunner(logger: Logger, setup: RunnerSetup = {}): BunTestRunne
         mutate:           setup.mutate ?? ['src/**/*.js'],
         inPlace:          setup.inPlace === true,
         coverageAnalysis: setup.coverageAnalysis ?? 'perTest',
+        ignoreStatic:     setup.ignoreStatic === true,
         testRunner:       { name: 'bun' },
     } as unknown as StrykerOptions);
 }

@@ -113,7 +113,7 @@ async function scanProject(files: Record<string, string>): Promise<ReturnType<ty
         // eslint-disable-next-line no-await-in-loop -- as above
         await writeFile(path.join(dir, rel), content);
     }
-    const result = scanImports({ eager: ['src/a.js', 'src/b.js'].map(file => path.join(dir, file)), roots: [path.join(dir, 'a.test.js')], always: [], tsconfig: null, projectDir: dir });
+    const result = scanImports({ eager: ['src/a.js', 'src/b.js'].map(file => path.join(dir, file)), roots: [path.join(dir, 'a.test.js')], tests: [path.join(dir, 'a.test.js')], always: [], tsconfig: null, projectDir: dir });
     return { ...result, dir };
 }
 
