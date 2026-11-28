@@ -63,12 +63,49 @@ interface ConfigView {
     bun?:       { bunArgs?: string[], testFiles?: string[] }
 }
 
-/** The project's own typescript, or undefined when it cannot be loaded (then the checker cannot run either). */
-function loadTypeScript(cwd: string): TS | undefined {
+/** The compiler API functions this module calls: a `typescript` export without all of them cannot be used. */
+const COMPILER_API = [
+    'createProgram',
+    'formatDiagnostic',
+    'getParsedCommandLineOfConfigFile',
+    'isExternalModule',
+    'isModuleDeclaration',
+    'isStringLiteral',
+    'parseJsonSourceFileConfigFileContent',
+    'parseJsonText',
+    'preProcessFile',
+    'resolveModuleName',
+] as const;
+
+/** Why this module cannot use the typescript in `cwd` when it cannot be loaded or has no usable compiler API. */
+function cannotLoad(cwd: string): { problem: string } {
+    return { problem: `typescript cannot be loaded from ${cwd}; install it there` };
+}
+
+/**
+ * `exported`, what `typescript` in `cwd` exports, as the compiler, or why this module cannot use
+ * it (the reason, to log): it lacks one of the {@link COMPILER_API} functions (a null export, or
+ * a shim). An export without them whose version is 7 or later is TypeScript 7, whose package
+ * exports only its version, and gets its own reason.
+ */
+function checkTypeScript(exported: unknown, cwd: string): { ts: TS } | { problem: string } {
+    const candidate = exported as Partial<Record<string, unknown>> | null | undefined;
+    if(COMPILER_API.every(name => typeof candidate?.[name] === 'function')) {
+        return { ts: exported as TS };
+    }
+    const version = String(candidate?.version);
+    if(Number.parseInt(version, 10) >= 7) {
+        return { problem: `typescript ${version} in ${cwd} is TypeScript 7 or later, which has no compiler API to read the tsconfig with, so the config is left as it is; install typescript 6 or earlier, which Stryker needs too (TypeScript 7 can go beside it as @typescript/native)` };
+    }
+    return cannotLoad(cwd);
+}
+
+/** The project's own typescript, or why this module cannot use it: see {@link checkTypeScript}; when it cannot be loaded at all, the checker cannot run either. */
+function loadTypeScript(cwd: string): { ts: TS } | { problem: string } {
     try {
-        return createRequire(path.join(cwd, 'package.json'))('typescript') as TS;
+        return checkTypeScript(createRequire(path.join(cwd, 'package.json'))('typescript'), cwd);
     } catch{
-        return undefined;
+        return cannotLoad(cwd);
     }
 }
 
@@ -273,7 +310,8 @@ function renderDerivedTsconfig(sourcePath: string, derivedPath: string, project:
  * Logs one line per call: `console.info` on success, `console.warn` with the
  * reason on every fallback. Returns `config` itself, writing nothing, when
  * `checkers` does not include `typescript`, typescript cannot be loaded from
- * `cwd`, the tsconfig is missing, has errors or uses project references,
+ * `cwd` or exports no compiler API to read the tsconfig with (a shim, or TypeScript
+ * 7 or later, which gets its own reason), the tsconfig is missing, has errors or uses project references,
  * includes no test files, would be left with no files at all, leaving the tests
  * out adds type errors, or the derived file cannot be written or belongs to
  * somebody else (it has no generated header).
@@ -289,10 +327,11 @@ export async function withTestFilesExcludedFromTypeCheck<T extends PartialStryke
         console.info(`${LOG_PREFIX}not applied: the config's checkers do not include 'typescript'`);
         return config;
     }
-    const ts = loadTypeScript(cwd);
-    if(!ts) {
-        return leaveUnchanged(config, `typescript cannot be loaded from ${cwd}; install it there`);
+    const loaded = loadTypeScript(cwd);
+    if('problem' in loaded) {
+        return leaveUnchanged(config, loaded.problem);
     }
+    const { ts } = loaded;
     const sourcePath = path.resolve(cwd, config.tsconfigFile ?? 'tsconfig.json');
     const shownSource = path.relative(cwd, sourcePath);
     const read = readProject(ts, sourcePath, shownSource);

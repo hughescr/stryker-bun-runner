@@ -59,9 +59,9 @@ Path: `path.join(tmpdir(), 'stryker-bun-runner', 'dryrun-registry.json')` — si
 
 ## `bun run lint` status
 
-The `eslint n/no-unsupported-features/node-builtins` plugin error is **pre-existing** on the base branch — not caused by any edits. `bun run typecheck` and `bun test` are the reliable quality gates.
+`bun run lint` (Oxlint, ESLint on `package.json` only, then the ast-grep scan) is clean and fails on any finding, warnings included, so it is a quality gate alongside `bun run typecheck` and `bun test`.
 
-Per-file lint (`bunx eslint --no-cache <files>`) does work and reveals real issues. Known pre-existing warnings in test files: `unicorn/import-style` for `node:path` named imports, `import-x/order` for `node:*` before `bun:test`, `@typescript-eslint/no-confusing-void-expression` on `await expect(...).rejects/resolves` lines.
+Per-file lint: `node node_modules/oxlint/bin/oxlint --format unix <files>` (under Node, not Bun) and `node_modules/.bin/ast-grep scan <files>`.
 
 ## Bunfig sanitizer (Fix 5)
 

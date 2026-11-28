@@ -204,6 +204,7 @@ describe('saveDryRunOutput', () => {
     it('replaces earlier content, however long, and sets an existing file to mode 0600', async () => {
         const file = path.join(root, 'out.log');
         writeFileSync(file, 'old content that is much longer than anything the new log would hold, '.repeat(200), { mode: 0o644 });
+        // ast-grep-ignore: file-permissions -- deliberately readable by others: the input under test
         chmodSync(file, 0o644);
 
         await save(file, output({ stdout: 'fresh' }));

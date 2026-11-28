@@ -21,7 +21,7 @@
  * reason stryker.conf.mjs excludes its sources from mutation.
  */
 
-/* eslint-disable no-console, n/no-process-exit, unicorn/no-process-exit -- a command-line script: usage goes to stderr with a non-zero exit */
+/* eslint-disable no-console, n-js/no-process-exit, unicorn/no-process-exit -- a command-line script: usage goes to stderr with a non-zero exit */
 
 import { mkdir } from 'node:fs/promises';
 import { isBuiltin } from 'node:module';
@@ -101,7 +101,7 @@ export async function buildImportScanBundle(outdir: string): Promise<string> {
     return bundlePath;
 }
 
-// eslint-disable-next-line n/no-unsupported-features/node-builtins -- Bun-only script
+// eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- Bun-only script
 if(import.meta.main) {
     const outdir = process.argv[2];
     if(!outdir) {

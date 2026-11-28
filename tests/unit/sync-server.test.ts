@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, mock } from 'bun:test';
 import { formatDrainRequest } from '../../src/coverage/preload-logic';
 import { parseDrainRequest, SyncServer, type DrainRequest } from '../../src/utils/sync-server';
+import { nextMacrotask } from '../helpers/fake-clock.js';
 
 /** Enough microtask turns for a queued drain request to be served and answered. */
 async function flushMicrotasks(): Promise<void> {
@@ -99,25 +100,31 @@ const createMockWss = (): MockWss => {
 };
 
 // Mock HTTP Server
+type MockRequestHandler = (req: { url?: string }, res: { writeHead: (code: number) => void, end: (msg: string) => void }) => void;
+
 interface MockHttpServer {
-    on:                ReturnType<typeof mock>
-    listen:            ReturnType<typeof mock>
-    address:           ReturnType<typeof mock>
-    close:             ReturnType<typeof mock>
-    triggerError:      (err: Error) => void
-    getRequestHandler: () => ((req: { url?: string }, res: { writeHead: (code: number) => void, end: (msg: string) => void }) => void) | null
+    on:                 ReturnType<typeof mock>
+    listen:             ReturnType<typeof mock>
+    address:            ReturnType<typeof mock>
+    close:              ReturnType<typeof mock>
+    triggerError:       (err: Error) => void
+    getRequestHandler:  () => MockRequestHandler | null
+    /** Called by the factory below with the request handler SyncServer passes to createHttpServer. */
+    _setRequestHandler: (handler: unknown) => void
 }
 
 const createMockHttpServer = (): MockHttpServer => {
     const handlers = new Map<string, (arg: unknown) => void>();
-    let requestHandler: ((req: { url?: string }, res: { writeHead: (code: number) => void, end: (msg: string) => void }) => void) | null = null;
+    let requestHandler: MockRequestHandler | null = null;
 
-    const mockServer: MockHttpServer = {
+    return {
         on: mock((event: string, handler: (arg: unknown) => void) => {
             handlers.set(event, handler);
         }),
-        listen: mock((_port: number, _host: string, callback: () => void) => {
-            setImmediate(callback);
+        listen: mock(async (_port: number, _host: string, callback: () => void) => {
+            // A turn later, as the real listen() calls back
+            await nextMacrotask();
+            callback();
         }),
         // The port the OS assigned for listen(0, ...).
         address: mock(() => ({ address: '127.0.0.1', family: 'IPv4', port: 41_234 })),
@@ -136,16 +143,10 @@ const createMockHttpServer = (): MockHttpServer => {
         getRequestHandler() {
             return requestHandler;
         },
+        _setRequestHandler(handler: unknown) {
+            requestHandler = handler as MockRequestHandler;
+        },
     };
-
-    // Store the setter function on the mockServer object for factory to call
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock object extension
-    (mockServer as any)._setRequestHandler = (handler: unknown) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- type cast for mock
-        requestHandler = handler as any;
-    };
-
-    return mockServer;
 };
 
 describe('SyncServer', () => {
@@ -159,10 +160,7 @@ describe('SyncServer', () => {
         mockWss = createMockWss();
         mockHttpServerFactory = mock((handler: unknown) => {
             // Capture the request handler that's passed to createHttpServer
-            const mockServerWithSetter = mockHttpServer as MockHttpServer & {
-                _setRequestHandler: (handler: unknown) => void
-            };
-            mockServerWithSetter._setRequestHandler(handler);
+            mockHttpServer._setRequestHandler(handler);
             return mockHttpServer;
         });
         mockWssClass = mock(() => mockWss);
@@ -341,7 +339,9 @@ describe('SyncServer', () => {
 
         it('resolves when listen completes', async () => {
             const server = createServer();
-            await server.start();
+            await expect(server.start()).resolves.toBeUndefined();
+
+            expect(mockHttpServer.listen).toHaveBeenCalledTimes(1);
         });
 
         it('rejects when server emits error', async () => {
@@ -1393,7 +1393,13 @@ describe('SyncServer', () => {
             });
             mockWss.triggerConnection(client);
 
-            await server.close();
+            await expect(server.close()).resolves.toBeUndefined();
+
+            // The throwing client did not stop the rest of the close
+            expect(client.close).toHaveBeenCalledTimes(1);
+            expect(server.clientCount).toBe(0);
+            expect(mockWss.close).toHaveBeenCalledTimes(1);
+            expect(mockHttpServer.close).toHaveBeenCalledTimes(1);
         });
 
         it('clears client count', async () => {
@@ -1430,12 +1436,19 @@ describe('SyncServer', () => {
             await server.start();
 
             await server.close();
-            await server.close();
+            await expect(server.close()).resolves.toBeUndefined();
+
+            // The second close finds nothing left to close
+            expect(mockWss.close).toHaveBeenCalledTimes(1);
+            expect(mockHttpServer.close).toHaveBeenCalledTimes(1);
         });
 
         it('is safe to call before start', async () => {
             const server = createServer();
-            await server.close();
+            await expect(server.close()).resolves.toBeUndefined();
+
+            expect(mockWss.close).not.toHaveBeenCalled();
+            expect(mockHttpServer.close).not.toHaveBeenCalled();
         });
     });
 

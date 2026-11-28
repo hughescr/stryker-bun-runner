@@ -43,7 +43,7 @@ import {
 } from '../../src/coverage/preload-logic';
 import type { CoverageFileData, LateHitEntry } from '../../src/coverage/types';
 import { rememberEnv } from '../helpers/env.js';
-import { trackTimers } from '../helpers/fake-clock.js';
+import { nextMacrotask, trackTimers } from '../helpers/fake-clock.js';
 
 /** The coverage file is opened for appending, created if absent, and never through a symlink at its path (O_NOFOLLOW). */
 // eslint-disable-next-line no-bitwise -- open(2) flags are a bitmask
@@ -78,13 +78,11 @@ function unixSocketPair(): [number, number] {
     }
 }
 
-/** Yields `count` macrotask turns (setImmediate: no clock wait, and real under fake timers). */
+/** Yields `count` macrotask turns (no clock wait, and real under fake timers). */
 async function macrotaskTurns(count: number): Promise<void> {
     for(let turn = 0; turn < count; turn++) {
         // eslint-disable-next-line no-await-in-loop -- one turn after another is the point
-        await new Promise<void>((resolve) => {
-            setImmediate(resolve);
-        });
+        await nextMacrotask();
     }
 }
 
@@ -809,7 +807,7 @@ describe('preload-logic', () => {
             restoreRealFs();
             const dir = await fs.promises.mkdtemp(path.join(tmpdir(), 'stryker-coverage-mode-'));
             // A permissive umask must not widen it
-            // eslint-disable-next-line sonarjs/file-permissions -- deliberately permissive umask, restored in finally
+            // ast-grep-ignore: file-permissions -- deliberately permissive umask, restored in finally
             const previous = process.umask(0);
             try {
                 const file = path.join(dir, 'coverage.json');
@@ -1286,12 +1284,12 @@ describe('preload-logic', () => {
             });
 
             afterEach(() => {
-                /* eslint-disable n/no-sync -- fixture teardown */
                 for(const fd of openFds) {
+                    // eslint-disable-next-line n/no-sync -- fixture teardown
                     fs.closeSync(fd);
                 }
+                // eslint-disable-next-line n/no-sync -- fixture teardown
                 fs.rmSync(dir, { recursive: true, force: true });
-                /* eslint-enable n/no-sync -- end of fixture teardown */
             });
 
             /** The lifeline's end and the parent's end of one connection, both closed in afterEach unless a test closed the parent's. */
@@ -1303,30 +1301,31 @@ describe('preload-logic', () => {
 
             function lifeline(readFd: number, parentFd: number): Lifeline {
                 openFds.push(readFd, parentFd);
-                /* eslint-disable n/no-sync -- the parent's end of the descriptor under test */
                 return {
                     readFd,
                     closeParentEnd: () => {
                         openFds.splice(openFds.indexOf(parentFd), 1);
+                        // eslint-disable-next-line n/no-sync -- the parent's end of the descriptor under test
                         fs.closeSync(parentFd);
                     },
                     parentWrites: (text) => {
+                        // eslint-disable-next-line n/no-sync -- the parent's end of the descriptor under test
                         fs.writeSync(parentFd, text);
                     },
                 };
-                /* eslint-enable n/no-sync -- end of the parent's end */
             }
 
             /** A FIFO opened at both ends. */
             function fifoLifeline(): Lifeline {
                 const fifo = path.join(dir, 'lifeline');
-                /* eslint-disable n/no-sync -- fixture setup; descriptor numbers are the input under test */
+                // Sync calls: fixture setup, and the descriptor numbers are the input under test.
+                // eslint-disable-next-line n/no-sync -- fixture setup (see above)
                 expect(Bun.spawnSync(['mkfifo', fifo]).exitCode).toBe(0);
                 // Non-blocking, or opening the read end would wait for a writer.
-                // eslint-disable-next-line no-bitwise -- open(2) flags are a bitmask
+                // eslint-disable-next-line no-bitwise, n/no-sync -- open(2) flags are a bitmask; fixture setup (see above)
                 const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+                // eslint-disable-next-line n/no-sync -- fixture setup (see above)
                 return lifeline(readFd, fs.openSync(fifo, fs.constants.O_WRONLY));
-                /* eslint-enable n/no-sync -- end of descriptor setup */
             }
 
             /** A connected AF_UNIX stream socketpair: what the runner's spawn gives the child. */
@@ -1432,10 +1431,10 @@ describe('preload-logic', () => {
 
             it.each([
                 ['not open', 'EBADF', (): number => {
-                    /* eslint-disable n/no-sync -- a descriptor number is the input under test */
+                    // eslint-disable-next-line n/no-sync -- a descriptor number is the input under test
                     const fd = fs.openSync('/dev/null', 'r');
+                    // eslint-disable-next-line n/no-sync -- a descriptor number is the input under test
                     fs.closeSync(fd);
-                    /* eslint-enable n/no-sync -- end of descriptor setup */
                     return fd;
                 }],
                 ['a directory', 'EISDIR', (): number => {
@@ -1858,8 +1857,7 @@ describe('preload-logic', () => {
             const outcome = awaitRunnerReady({ syncPort: '6501', syncToken: 'f00d', keepOpen: true, openSocket: () => socket, fail });
             socket.dispatchEvent(Object.assign(new Event('close'), { code: 1006, reason: '' }));
 
-            expect(outcome).rejects.toThrow('exited');
-            await outcome.catch(() => undefined);
+            await expect(outcome).rejects.toThrow('exited');
             expect(messages).toEqual([formatSyncNotReadyMessage('6501', 'closed (code 1006)')]);
             // The message names the server, not the run's token.
             expect(messages[0]).toContain('(ws://127.0.0.1:6501/sync) ');
@@ -1878,8 +1876,7 @@ describe('preload-logic', () => {
                 fail,
             });
 
-            expect(outcome).rejects.toThrow('exited');
-            await outcome.catch(() => undefined);
+            await expect(outcome).rejects.toThrow('exited');
             expect(messages).toEqual([formatSyncNotReadyMessage('6501', 'could not be opened (bad url)')]);
         });
 

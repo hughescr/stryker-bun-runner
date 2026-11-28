@@ -1,11 +1,11 @@
 ---
 name: Catch block lint patterns
-description: How to write catch blocks that satisfy all lint rules (sonarjs/no-ignored-exceptions, unicorn, stylistic)
+description: How to write catch blocks that satisfy all lint rules (unicorn, stylistic)
 type: feedback
 ---
 
 Bare `catch {}` (no binding) triggers `@stylistic/keyword-spacing` (unexpected space after catch).
-Using `catch (_err) {}` triggers `unicorn/prefer-optional-catch-binding` and `sonarjs/no-ignored-exceptions`.
+Using `catch (_err) {}` triggers `unicorn/prefer-optional-catch-binding`.
 
 **Why:** These lint rules combine to make it impossible to silently ignore exceptions without logging.
 

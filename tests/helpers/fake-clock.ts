@@ -15,8 +15,23 @@ import { jest } from 'bun:test';
  */
 export function nextMacrotask(): Promise<void> {
     return new Promise((resolve) => {
+        // ast-grep-ignore: no-test-set-immediate -- the point of this helper: a macrotask turn, not a microtask flush
         setImmediate(resolve);
     });
+}
+
+/**
+ * setTimeout for a mock that stands in for code under test (a child that runs
+ * for a while, a URL printed after a delay). Throws unless
+ * `jest.useFakeTimers()` is installed, so the mock's delay is always fake time
+ * the test moves on itself, never a wait on the real clock.
+ */
+export function fakeTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout> {
+    if(!jest.isFakeTimers()) {
+        throw new Error('fakeTimeout needs jest.useFakeTimers()');
+    }
+    // ast-grep-ignore: no-test-set-timeout -- only ever a fake timer (checked above)
+    return setTimeout(callback, ms);
 }
 
 /** Upper bound on fake-clock jumps, so a promise that can never settle fails fast. */

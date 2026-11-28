@@ -280,7 +280,7 @@ and puts the paired delta, wins and p in the delta cell. (Older RESULTS.md files
 | --- | --- |
 | `lock.sh` | machine-wide shared/exclusive lock wrapper |
 | `run.ts` | the benchmark (strict TypeScript, linted and type-checked with the rest of the repo) |
-| `tsconfig.json` | lets ESLint's project service resolve `run.ts` (type-checking runs via `scripts/tsconfig.json`) |
+| `tsconfig.json` | the program Oxlint's type-aware rules check `run.ts` in (type-checking runs via `scripts/tsconfig.json`) |
 | `fixture/` | the vendored library being mutation-tested |
 | `baseline-statuses.json`, `baseline.json`, `BASELINE.md` | the baseline (see above) |
 | `RESULTS.md` | log of recorded runs |

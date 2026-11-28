@@ -19,7 +19,7 @@
  * Prints PASS or FAIL with timings, and exits 0 or 1.
  */
 
-/* eslint-disable no-console, n/no-process-exit, unicorn/no-process-exit -- a command-line script: its output is the point, and its exit code is the verdict */
+/* eslint-disable no-console, n-js/no-process-exit, unicorn/no-process-exit -- a command-line script: its output is the point, and its exit code is the verdict */
 
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type AddressInfo, type Socket } from 'node:net';

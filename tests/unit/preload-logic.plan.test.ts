@@ -523,6 +523,7 @@ describe('startLoadSensors (this process, a real header)', () => {
 
         const sensors = startLoadSensors([file, path.join(dir, 'never.mjs')], namespace, () => 'k@@test-1');
         sensors.markEagerEnd();
+        // ast-grep-ignore: no-test-dynamic-await-import -- the import under test: the load sensors must see it happen
         await import(file);
         const report = sensors.finish();
 

@@ -2,10 +2,10 @@
  * Unit tests for the startup bun availability/version check
  */
 
-import type { ChildProcess } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach, mock, jest } from 'bun:test';
 import { MIN_BUN_VERSION, checkBunVersion, compareVersions, parseBunVersion } from '../../src/utils/bun-version.js';
 import { runUntilSettled } from '../helpers/fake-clock.js';
+import { asChildProcess, type ChildHandler, type MockChildProcess } from '../helpers/mock-child-process.js';
 import { mockSpawn, resetAllMocks } from '../test-preload.js';
 
 describe('parseBunVersion', () => {
@@ -60,25 +60,23 @@ describe('checkBunVersion', () => {
 
     beforeEach(() => {
         child = { kill: mock() };
-        /* eslint-disable @typescript-eslint/no-explicit-any -- test mock of ChildProcess */
-        const fake = {
+        const fake: MockChildProcess = {
             stdout: {
                 on: mock((_event: string, handler: (data: Buffer) => void) => {
                     child.stdoutHandler = handler;
                 }),
-            } as any,
-            on: mock((event: string, handler: (...args: any[]) => void) => {
+            },
+            on: mock((event: string, handler: ChildHandler) => {
                 if(event === 'close') {
                     child.closeHandler = handler;
                 } else if(event === 'error') {
                     child.errorHandler = handler;
                 }
                 return fake;
-            }) as any,
+            }),
             kill: child.kill,
         };
-        /* eslint-enable @typescript-eslint/no-explicit-any -- re-enable after mock setup */
-        mockSpawn.mockImplementation(() => fake as unknown as ChildProcess);
+        mockSpawn.mockImplementation(() => asChildProcess(fake));
     });
 
     afterEach(() => {

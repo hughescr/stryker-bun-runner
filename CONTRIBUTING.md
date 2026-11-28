@@ -13,6 +13,25 @@ bun run lint
 bun run typecheck
 ```
 
+`bun run lint` runs three linters, and fails on any finding, warnings included:
+
+- Oxlint, under Node (Bun truncates its large piped output), with
+  [`@hughescr/oxlint-config-default`](https://www.npmjs.com/package/@hughescr/oxlint-config-default) and this
+  project's `oxlint.config.ts`. Its type-aware rules run on `tsrs`, against the nearest `tsconfig.json`. A rule
+  of an ESLint plugin that Oxlint runs as a JS plugin has an alias (`n-js/…`, `jest-js/…`, `unicorn-js/…`,
+  `import-x-js/…`, `eslint-core/…`), and a disable comment must name the alias. It also enforces the module
+  boundaries of `src/` in `boundaries.config.mjs`: the files that run inside the `bun test` children and the
+  import scan helper import no other local code, and the rest of `src/` imports only downward through its
+  layers. Every file under `src/` belongs to a module there, so a new top-level file needs an entry.
+- ESLint, on `package.json` only (`eslint.package-json.config.mjs`).
+- ast-grep (`bun run check:ast-grep`), with the shared package's rules and this project's own in `.ast-grep/`
+  (`sgconfig.yml`). To exempt one line, put `// ast-grep-ignore: <rule> -- <why>` on the line above it, or at
+  the end of the line itself.
+
+`bun run lint:fix` applies Oxlint's and ESLint's automatic fixes. Some of them are not safe (an
+`await` added where the function is not `async`), so read the diff and run the type check and the
+tests after it.
+
 ## Mutation testing
 
 This project's own mutation score is held at 100%. Run it with:

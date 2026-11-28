@@ -23,6 +23,7 @@ export function projectPath(file: string, projectDir: string): string {
 }
 
 /** A name a list could not show plainly: a comma or a quote, a control character, or whitespace other than single spaces between words. */
+// ast-grep-ignore: no-control-regex -- finding control characters is the point
 const NEEDS_QUOTES_RE = /[,"']|[^\S ]| {2}|^ | $|[\u0000-\u001F\u007F-\u009F]/;
 
 /** `text` in double quotes, with quotes, backslashes and control characters escaped. */

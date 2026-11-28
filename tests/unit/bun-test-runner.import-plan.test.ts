@@ -132,6 +132,11 @@ const scanResult = (answer: ImportScanResult['answer'], mandatory: string[], nam
 /** The helpers an instrumented file's header declares (their bodies do not matter here), before its mutant switches. */
 const HELPERS = 'function stryCov_9fa48() {}\nfunction stryMutAct_9fa48(id) {}\n';
 
+/** Check that the runner started the kind of launch the test scripted next: an inspected run or a discovery run. */
+function expectLaunchKind(options: SpawnOptions, launch: Launch): void {
+    expect(options.inspect === true ? 'inspected' : 'discovery').toBe(launch.kind);
+}
+
 describe('BunTestRunner: the dry run\'s import plan', () => {
     let logger: Logger;
     let launches: Launch[];
@@ -218,7 +223,7 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
             if(launch === undefined) {
                 throw new Error('no launch scripted');
             }
-            expect(options.inspect === true ? 'inspected' : 'discovery').toBe(launch.kind);
+            expectLaunchKind(options, launch);
             leaveRecord(launch);
             stage(launch);
             clock += launch.ms ?? 0;

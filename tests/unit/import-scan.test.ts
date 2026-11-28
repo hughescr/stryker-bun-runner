@@ -36,15 +36,15 @@ describe('tokenize', () => {
         expect(tokenize(String.raw`"a" 'b' "c\u0041\"" 'd\'' "\x41"`).map(token => token.value)).toEqual(['a', 'b', 'cA"', undefined, undefined]);
     });
 
-    /* eslint-disable no-template-curly-in-string -- JavaScript source with template literals, as the tokenizer reads it */
     it('reads template literals in chunks around their substitutions, with the code inside tokenized', () => {
+        // eslint-disable-next-line no-template-curly-in-string -- JavaScript source with template literals, as the tokenizer reads it
         expect(tokenize('`a${ require("x") }b${c}d` + `e`').map(token => [token.kind, token.text])).toEqual([
             ['template', '`a'], ['punct', '${'], ['name', 'require'], ['punct', '('], ['string', '"x"'], ['punct', ')'], ['punct', '}'],
             ['template', '}b'], ['punct', '${'], ['name', 'c'], ['punct', '}'], ['template', '}d`'], ['punct', '+'], ['template', '`e`'],
         ]);
+        // eslint-disable-next-line no-template-curly-in-string -- JavaScript source with template literals, as the tokenizer reads it
         expect(texts('`a\\`b` `${ {} }`')).toEqual(['`a\\`b`', '`', '${', '{', '}', '}', '}`']);
     });
-    /* eslint-enable no-template-curly-in-string -- end of the template literal sources */
 
     it('starts a regular expression where an expression starts, and divides after a value', () => {
         expect(kinds('x = /a[/]b/g')).toEqual(['name', 'punct', 'regex']);
@@ -706,6 +706,7 @@ describe('scanImports, in this process', () => {
             try {
                 expect(scanOf(dir, eager, ['pkg/a.test.js'])).toMatchObject({ answer: 'dynamic', reasons: [expect.stringMatching(/^the tsconfig\.json pkg\/tsconfig\.json cannot be read \(.*EACCES/) as unknown as string] });
             } finally {
+                // ast-grep-ignore: file-permissions -- puts back an ordinary file mode in a private temp directory
                 await chmod(path.join(dir, 'pkg/tsconfig.json'), 0o644);
             }
         });

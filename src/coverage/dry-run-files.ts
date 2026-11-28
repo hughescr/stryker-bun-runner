@@ -77,6 +77,7 @@ export async function readRecordFile(file: string): Promise<FileText> {
 /** Remove `file` if it is there; never rejects (a leftover in the private directory is removed with it). */
 export async function removeQuietly(file: string): Promise<void> {
     // Stryker disable next-line BooleanLiteral,ObjectLiteral: equivalent: without force, rm rejects for a missing file, and the catch takes that rejection to the same undefined (force spares only the error's construction)
+    // ast-grep-ignore: no-silent-catch-undefined -- never rejects, as documented above
     await fsPromises.rm(file, { force: true }).catch(() => undefined);
 }
 

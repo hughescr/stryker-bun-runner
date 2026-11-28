@@ -79,7 +79,7 @@ async function getPsRss(pid: number): Promise<number | null> {
     return new Promise((resolve) => {
         let child;
         try {
-            // eslint-disable-next-line sonarjs/no-os-command-from-path -- 'ps' is a standard system utility resolved the same way as the main bunPath invocation; this probe only runs when maxChildRss is explicitly configured
+            // ast-grep-ignore: no-os-command-from-path -- 'ps' is a standard system utility resolved the same way as the main bunPath invocation; this probe only runs when maxChildRss is explicitly configured
             child = spawn('ps', ['-o', 'rss=', '-p', String(pid)], { stdio: ['ignore', 'pipe', 'ignore'] });
         } catch{
             resolve(null);

@@ -45,6 +45,7 @@ describe('CODE_FILE_RE', () => {
     it('agrees with the installed Stryker instrumenter on every JavaScript and TypeScript extension it parses', async () => {
         const core = createRequire(import.meta.url).resolve('@stryker-mutator/core');
         const parserFile = path.join(path.dirname(await Bun.resolve('@stryker-mutator/instrumenter', path.dirname(core))), 'parsers', 'create-parser.js');
+        // ast-grep-ignore: no-test-dynamic-await-import -- a file of core's own copy of the instrumenter, a nested dependency found only by path
         const { getFormat } = await import(parserFile) as { getFormat: (fileName: string) => string | undefined };
         const scriptFormats = new Set(['js', 'ts', 'tsx']);
         // Its other formats (html for .vue/.html/.htm, svelte) are not code here: bun does not execute them as JavaScript or TypeScript modules.

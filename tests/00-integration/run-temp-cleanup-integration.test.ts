@@ -93,7 +93,7 @@ interface WorkerReport {
 }
 
 /** Reads a stream line by line, each line on demand. */
-// eslint-disable-next-line n/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
+// eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
 function lineReader(stream: ReadableStream<Uint8Array>): () => Promise<string> {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
@@ -182,7 +182,7 @@ describe('the run directory is removed when the run ends', () => {
     /** Run a main process to its normal end and return what its workers reported. */
     async function run(steps: string): Promise<WorkerReport[]> {
         const { proc } = startRun(steps);
-        // eslint-disable-next-line n/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
+        // eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
         const out = await new Response(proc.stdout).text();
         expect(await proc.exited).toBe(0);
         return out.trim().split('\n').filter(line => line !== '').map(line => JSON.parse(line) as WorkerReport);

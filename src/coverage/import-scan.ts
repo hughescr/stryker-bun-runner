@@ -3816,7 +3816,7 @@ function main(inputFile: string | undefined): void {
     }
 }
 
-// eslint-disable-next-line n/no-unsupported-features/node-builtins -- Bun-only script
+// eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- Bun-only script
 if(import.meta.main) {
     main(process.argv[2]);
 }

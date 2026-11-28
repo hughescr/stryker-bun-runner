@@ -1,0 +1,73 @@
+id: no-control-regex
+language: typescript
+severity: error
+message: A regular expression that matches a control character (U+0000 to U+001F) is usually a mistake. If the control character is what is meant (ANSI escapes, say), say so in an ast-grep-ignore comment.
+note: |
+  Port of sonarjs/no-control-regex (S6324). It reports a regular expression
+  literal, or the string literal given to RegExp, that holds a control character written raw or as an
+  escape (\x00-\x1F, \u0000-\u001F, \u{0}-\u{1F}, \cX). One variant per language, as in the shared
+  rules: this one, -javascript and -tsx.
+rule:
+  any:
+    - kind: regex_pattern
+      regex: '\\x[01][0-9a-fA-F]|\\u00[01][0-9a-fA-F]|\\u\{0*1?[0-9a-fA-F]\}|\\c[A-Za-z]|[\x00-\x08\x0B\x0C\x0E-\x1F]'
+    - kind: string
+      regex: '\\x[01][0-9a-fA-F]|\\u00[01][0-9a-fA-F]|\\u\{0*1?[0-9a-fA-F]\}|\\c[A-Za-z]'
+      inside:
+        kind: arguments
+        inside:
+          any:
+            - kind: new_expression
+              has:
+                field: constructor
+                regex: '^RegExp$'
+            - kind: call_expression
+              has:
+                field: function
+                regex: '^RegExp$'
+---
+id: no-control-regex-javascript
+language: javascript
+severity: error
+message: A regular expression that matches a control character (U+0000 to U+001F) is usually a mistake. If the control character is what is meant (ANSI escapes, say), say so in an ast-grep-ignore comment.
+rule:
+  any:
+    - kind: regex_pattern
+      regex: '\\x[01][0-9a-fA-F]|\\u00[01][0-9a-fA-F]|\\u\{0*1?[0-9a-fA-F]\}|\\c[A-Za-z]|[\x00-\x08\x0B\x0C\x0E-\x1F]'
+    - kind: string
+      regex: '\\x[01][0-9a-fA-F]|\\u00[01][0-9a-fA-F]|\\u\{0*1?[0-9a-fA-F]\}|\\c[A-Za-z]'
+      inside:
+        kind: arguments
+        inside:
+          any:
+            - kind: new_expression
+              has:
+                field: constructor
+                regex: '^RegExp$'
+            - kind: call_expression
+              has:
+                field: function
+                regex: '^RegExp$'
+---
+id: no-control-regex-tsx
+language: tsx
+severity: error
+message: A regular expression that matches a control character (U+0000 to U+001F) is usually a mistake. If the control character is what is meant (ANSI escapes, say), say so in an ast-grep-ignore comment.
+rule:
+  any:
+    - kind: regex_pattern
+      regex: '\\x[01][0-9a-fA-F]|\\u00[01][0-9a-fA-F]|\\u\{0*1?[0-9a-fA-F]\}|\\c[A-Za-z]|[\x00-\x08\x0B\x0C\x0E-\x1F]'
+    - kind: string
+      regex: '\\x[01][0-9a-fA-F]|\\u00[01][0-9a-fA-F]|\\u\{0*1?[0-9a-fA-F]\}|\\c[A-Za-z]'
+      inside:
+        kind: arguments
+        inside:
+          any:
+            - kind: new_expression
+              has:
+                field: constructor
+                regex: '^RegExp$'
+            - kind: call_expression
+              has:
+                field: function
+                regex: '^RegExp$'

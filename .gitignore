@@ -40,7 +40,6 @@ yarn-error.log*
 /reports/
 /.serena/
 .claude/settings.local.json
-.eslintcache
 .claude/scheduled_tasks.lock
 .claude/worktrees/
 

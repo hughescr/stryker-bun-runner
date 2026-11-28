@@ -16,7 +16,8 @@ const INSPECTOR_URL_PATH_RE = /\b(wss?:\/\/[^\s/]+)\/[^\s,)"']+/gi;
 const INSPECTOR_BROWSER_URL_RE = /\b(https?:\/\/debug\.bun\.sh\/#)[^\s,)"']+/gi;
 
 // ESC [ parameters (digits and `:;<=>?`, so the colon form of a colour too) intermediates final-byte, and ESC ] … BEL or ESC \ (OSC, hyperlinks).
-const ANSI_RE = /\u001B\[[0-9:;<=>?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g; // eslint-disable-line sonarjs/no-control-regex, regexp/no-obscure-range -- ESC and BEL, the intermediate and final byte ranges are the ANSI grammar being matched
+// eslint-disable-next-line regexp/no-obscure-range -- the intermediate and final byte ranges are the ANSI grammar being matched
+const ANSI_RE = /\u001B\[[0-9:;<=>?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)/g; // ast-grep-ignore: no-control-regex -- ESC and BEL are the ANSI grammar being matched
 
 /**
  * `text` without ANSI escape sequences, for the DIAGNOSTIC paths only (the unhandled-error blocks, the saved
@@ -53,5 +54,6 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
 
 /** `text` with each control character (a newline, an escape, a NUL) written out as `\xNN`, so it cannot break a line or start a sequence. */
 export function escapeControlCharacters(text: string): string {
+    // ast-grep-ignore: no-control-regex -- finding control characters is the point
     return text.replaceAll(/[\u0000-\u001F\u007F-\u009F]/g, char => String.raw`\x${char.codePointAt(0)!.toString(16).padStart(2, '0')}`);
 }

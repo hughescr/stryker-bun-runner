@@ -422,7 +422,7 @@ function propsChanged({ entry, names, values }: PropsState): boolean {
         return true;
     }
     // An indexed loop: for-of over entries() would allocate a pair per property, around every test.
-    // eslint-disable-next-line unicorn/no-for-loop -- see above
+    // eslint-disable-next-line unicorn-js/no-for-loop -- see above
     for(let i = 0; i < names.length; i++) {
         if(!sameValue(values[i], readProperty(entry, names[i]))) {
             return true;
@@ -598,7 +598,7 @@ export function findLeaks(since: Snapshot): Leak[] {
         envLeaks(since, leaks);
     }
     // An indexed loop, as in propsChanged: nothing allocated around a clean test.
-    // eslint-disable-next-line unicorn/no-for-loop -- see above
+    // eslint-disable-next-line unicorn-js/no-for-loop -- see above
     for(let index = 0; index < PROCESS_EVENTS.length; index++) {
         const event = PROCESS_EVENTS[index];
         const was = since.listeners[index];

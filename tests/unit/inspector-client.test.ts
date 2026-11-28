@@ -14,6 +14,8 @@ class MockWebSocketServer {
     private handlers = new Map<string, ((data: string) => void)[]>();
     public readyState:   number = WebSocket.CONNECTING;
     public sentMessages: string[] = [];
+    /** How many times close() was called. */
+    public closeCalls = 0;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock handler accepts any data type
     addEventListener(event: string, handler: (data: any) => void): void {
@@ -28,6 +30,7 @@ class MockWebSocketServer {
     }
 
     close(): void {
+        this.closeCalls++;
         this.readyState = WebSocket.CLOSED;
         this.emit('close', {});
     }
@@ -122,7 +125,8 @@ describe('InspectorClient', () => {
             const connectPromise = client.connect();
             mockWs.simulateOpen();
 
-            await connectPromise;
+            await expect(connectPromise).resolves.toBeUndefined();
+            expect(client.hasClosed).toBe(false);
         });
 
         // Regression test for the inspector bind/dial address mismatch: bun binds
@@ -421,7 +425,11 @@ describe('InspectorClient', () => {
             await connectPromise;
 
             await client.close();
-            await client.close(); // Second close should not throw
+            // The second close does nothing
+            await expect(client.close()).resolves.toBeUndefined();
+
+            expect(mockWs.closeCalls).toBe(1);
+            expect(client.hasClosed).toBe(true);
         });
 
         it('should handle close on unconnected client', async () => {
@@ -430,7 +438,10 @@ describe('InspectorClient', () => {
 
                 WebSocketClass: MockWebSocketConstructor,
             });
-            await client.close(); // Should not throw
+            await expect(client.close()).resolves.toBeUndefined();
+
+            expect(mockWs.closeCalls).toBe(0);
+            expect(client.hasClosed).toBe(false);
         });
     });
 
@@ -1674,11 +1685,13 @@ describe('InspectorClient', () => {
             await connectPromise;
 
             // Manually set to a closed state before calling close
-            // eslint-disable-next-line require-atomic-updates -- mockWs is a test mock; no concurrent access
+            // eslint-disable-next-line eslint-core/require-atomic-updates -- mockWs is a test mock; no concurrent access
             mockWs.readyState = WebSocket.CLOSED;
-            await client.close();
+            await expect(client.close()).resolves.toBeUndefined();
 
-            // Should not throw, just handle gracefully
+            // The socket is not closed a second time
+            expect(mockWs.closeCalls).toBe(0);
+            expect(client.hasClosed).toBe(true);
         });
 
         it('should return early when ws is null', async () => {
@@ -1689,9 +1702,10 @@ describe('InspectorClient', () => {
             });
 
             // Close without ever connecting
-            await client.close();
+            await expect(client.close()).resolves.toBeUndefined();
 
-            // Should not throw
+            expect(mockWs.closeCalls).toBe(0);
+            expect(client.hasClosed).toBe(false);
         });
 
         it('should set isClosing flag to prevent duplicate close handling', async () => {
@@ -1709,9 +1723,10 @@ describe('InspectorClient', () => {
             const close1 = client.close();
             const close2 = client.close();
 
-            await Promise.all([close1, close2]);
+            await expect(Promise.all([close1, close2])).resolves.toEqual([undefined, undefined]);
 
-            // Should not throw and handle idempotently
+            // Only the first close reaches the socket
+            expect(mockWs.closeCalls).toBe(1);
         });
     });
 
@@ -1865,8 +1880,10 @@ describe('InspectorClient', () => {
 
     describe('handleClose edge cases', () => {
         it('should return early when isClosing is true', async () => {
+            const onUnexpectedClose = mock((_ctx: UnexpectedCloseContext) => {});
             const client = new InspectorClient({
-                url: 'ws://localhost:6499',
+                url:      'ws://localhost:6499',
+                handlers: { onUnexpectedClose },
 
                 WebSocketClass: MockWebSocketConstructor,
             });
@@ -1881,9 +1898,11 @@ describe('InspectorClient', () => {
             // The close event handler should return early since isClosing = true
             mockWs.close();
 
-            await closePromise;
+            await expect(closePromise).resolves.toBeUndefined();
 
-            // Should not throw
+            // Neither close event counts as unexpected
+            expect(onUnexpectedClose).not.toHaveBeenCalled();
+            expect(client.wasClosedUnexpectedly).toBe(false);
         });
 
         it('calls onUnexpectedClose exactly once with the expected context when the socket closes with no prior close()/expectClose()', async () => {
@@ -2169,7 +2188,7 @@ describe('InspectorClient', () => {
                 await connectPromise;
 
                 // Manually set WebSocket to CLOSED before calling close
-                // eslint-disable-next-line require-atomic-updates -- mockWs is a test mock; no concurrent access
+                // eslint-disable-next-line eslint-core/require-atomic-updates -- mockWs is a test mock; no concurrent access
                 mockWs.readyState = WebSocket.CLOSED;
 
                 // Track if close was called
@@ -2198,7 +2217,7 @@ describe('InspectorClient', () => {
                 await connectPromise;
 
                 // Manually set WebSocket to CLOSING
-                // eslint-disable-next-line require-atomic-updates -- mockWs is a test mock; no concurrent access
+                // eslint-disable-next-line eslint-core/require-atomic-updates -- mockWs is a test mock; no concurrent access
                 mockWs.readyState = WebSocket.CLOSING;
 
                 // Track if close was called

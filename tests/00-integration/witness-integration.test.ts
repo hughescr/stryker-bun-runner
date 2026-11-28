@@ -121,6 +121,11 @@ beforeAll(async () => {
     preload = await generatePreloadScript({ tempDir: path.join(root, 'run'), coverageFile: path.join(root, 'unused.json') });
 }, 60_000);
 
+afterEach(() => {
+    // The fixtures are written through node:fs/promises, whose shared mocks record every call.
+    resetFsMocks();
+});
+
 afterAll(async () => {
     await rm(root, { recursive: true, force: true });
     if(browserslistQuiet === undefined) {
@@ -128,11 +133,6 @@ afterAll(async () => {
     } else {
         process.env[BROWSERSLIST_QUIET] = browserslistQuiet;
     }
-    resetFsMocks();
-});
-
-afterEach(() => {
-    // The fixtures are written through node:fs/promises, whose shared mocks record every call.
     resetFsMocks();
 });
 

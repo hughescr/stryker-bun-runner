@@ -19,7 +19,7 @@ import {
 
 /**
  * Stryker's instrumenter (a dependency of @stryker-mutator/core), loaded at run time: a
- * static import makes eslint's import-x resolver walk the instrumenter's own dynamic
+ * static import makes the lint's import-x resolver walk the instrumenter's own dynamic
  * imports, which it cannot resolve.
  */
 const INSTRUMENTER_MODULE = '@stryker-mutator/instrumenter';
@@ -41,6 +41,7 @@ describe('mutantIdsInInstrumentedSource', () => {
             'self.onmessage = (event: MessageEvent) => { if(event.data === "go") { postMessage("done"); } };',
         ].join('\n');
 
+        // ast-grep-ignore: no-test-dynamic-await-import -- loaded at run time on purpose (see INSTRUMENTER_MODULE)
         const { Instrumenter } = await import(INSTRUMENTER_MODULE) as { Instrumenter: typeof InstrumenterClass };
 
         const result = await new Instrumenter(logger).instrument([{ name: 'src/lib.ts', content: source, mutate: true }], { plugins: null, excludedMutations: [], ignorers: [] });

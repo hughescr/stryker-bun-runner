@@ -769,7 +769,9 @@ describe('cleanupSanitizedBunfig', () => {
     it('does not throw when file does not exist (ENOENT)', async () => {
         mockUnlink.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
 
-        await cleanupSanitizedBunfig('/tmp/nonexistent.toml');
+        await expect(cleanupSanitizedBunfig('/tmp/nonexistent.toml')).resolves.toBeUndefined();
+
+        expect(mockUnlink).toHaveBeenCalledWith('/tmp/nonexistent.toml');
     });
 
     it('rethrows non-ENOENT errors', async () => {
@@ -842,6 +844,7 @@ describe('generateSanitizedBunfig file safety (real filesystem)', () => {
     });
 
     it('refuses a tmpDir other users can access, writing nothing into it', async () => {
+        // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
         await chmod(privateDir, 0o755);
 
         const err = await generateSanitizedBunfig(projectCwd, privateDir).catch((e: unknown) => e);

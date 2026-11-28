@@ -56,6 +56,9 @@ const config = {
     // through real helper processes. src/utils/code-files.ts (which file extensions are code) is
     // excluded for the same reason: import-scan.ts imports it, so it runs live in that process too.
     // It is covered by tests/unit/code-files.test.ts. Declaration files (src/types) hold no code to mutate.
+    // boundaries.config.mjs fences these live files off from the rest of src/ (a lint error for any
+    // local import that would make another file live), and tests/unit/boundaries-config.test.ts fails
+    // if a file of a live module there is missing from the exclusions here.
     mutate:           ['src/**/*.ts', '!src/templates/**/*.ts', '!src/coverage/preload-logic.ts', '!src/coverage/load-sensors.ts', '!src/coverage/import-scan.ts', '!src/utils/code-files.ts', '!src/**/*.d.ts'],
     // Only copy into the sandbox what the tests and checker need: sources, tests, their configs, and
     // package.json (tests/unit/bun-version.test.ts reads it to check MIN_BUN_VERSION against engines.bun).

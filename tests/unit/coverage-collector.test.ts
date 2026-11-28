@@ -583,24 +583,27 @@ describe('cleanupCoverageFile', () => {
         expect(mockUnlink).toHaveBeenCalledWith('/tmp/coverage.json');
     });
 
-    it('should not throw error if file does not exist', () => {
+    it('should not throw error if file does not exist', async () => {
         mockUnlink.mockRejectedValue(new Error('ENOENT: no such file or directory'));
 
         // Should not throw
-        expect(cleanupCoverageFile('/nonexistent/coverage.json')).resolves.toBeUndefined();
+        await expect(cleanupCoverageFile('/nonexistent/coverage.json')).resolves.toBeUndefined();
+        expect(mockUnlink).toHaveBeenCalledWith('/nonexistent/coverage.json');
     });
 
-    it('should not throw error on permission errors', () => {
+    it('should not throw error on permission errors', async () => {
         mockUnlink.mockRejectedValue(new Error('EACCES: permission denied'));
 
         // Should not throw
-        expect(cleanupCoverageFile('/tmp/coverage.json')).resolves.toBeUndefined();
+        await expect(cleanupCoverageFile('/tmp/coverage.json')).resolves.toBeUndefined();
+        expect(mockUnlink).toHaveBeenCalledWith('/tmp/coverage.json');
     });
 
-    it('should silently ignore any deletion errors', () => {
+    it('should silently ignore any deletion errors', async () => {
         mockUnlink.mockRejectedValue(new Error('Some random error'));
 
         // Should not throw
-        expect(cleanupCoverageFile('/tmp/coverage.json')).resolves.toBeUndefined();
+        await expect(cleanupCoverageFile('/tmp/coverage.json')).resolves.toBeUndefined();
+        expect(mockUnlink).toHaveBeenCalledWith('/tmp/coverage.json');
     });
 });

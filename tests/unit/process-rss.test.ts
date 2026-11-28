@@ -2,16 +2,10 @@
  * Unit tests for the cross-platform child-process RSS probe
  */
 
-import type { ChildProcess } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
 import { getProcessRssBytes, parsePsRssOutput, parseVmRss } from '../../src/utils/process-rss.js';
+import { asChildProcess, type ChildHandler, type MockChildProcess } from '../helpers/mock-child-process.js';
 import { mockReadFile, mockSpawn, resetAllMocks } from '../test-preload.js';
-
-interface MockChildProcess extends Partial<ChildProcess> {
-    stdoutHandler?: (data: Buffer) => void
-    closeHandler?:  (code: number | null) => void
-    errorHandler?:  (error: Error) => void
-}
 
 /**
  * `process.platform` is a plain data property on Node/Bun (writable and
@@ -119,7 +113,6 @@ describe('getProcessRssBytes', () => {
         beforeEach(() => {
             setPlatform('darwin');
 
-            /* eslint-disable @typescript-eslint/no-explicit-any -- mock child process with any-typed properties */
             mockChildProcess = {
                 stdout: {
                     on: mock((event: string, handler: (data: Buffer) => void) => {
@@ -127,19 +120,18 @@ describe('getProcessRssBytes', () => {
                             mockChildProcess.stdoutHandler = handler;
                         }
                     }),
-                } as any,
-                on: mock((event: string, handler: (...args: any[]) => void) => {
+                },
+                on: mock((event: string, handler: ChildHandler) => {
                     if(event === 'close') {
                         mockChildProcess.closeHandler = handler;
                     } else if(event === 'error') {
                         mockChildProcess.errorHandler = handler;
                     }
-                    return mockChildProcess as ChildProcess;
-                }) as any,
+                    return asChildProcess(mockChildProcess);
+                }),
             };
-            /* eslint-enable @typescript-eslint/no-explicit-any -- re-enable after mock setup */
 
-            mockSpawn.mockImplementation(() => mockChildProcess as ChildProcess);
+            mockSpawn.mockImplementation(() => asChildProcess(mockChildProcess));
         });
 
         it('spawns ps -o rss= -p <pid> and parses stdout as bytes', async () => {

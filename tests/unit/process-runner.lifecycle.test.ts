@@ -14,6 +14,7 @@ import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn } from '
 import { runBunTests, killAllLiveChildren, removeSignalCleanup, SPAWN_DEPTH_ENV, STDIO_CLOSE_GRACE_MS } from '../../src/process-runner.js';
 import * as processRss from '../../src/utils/process-rss.js';
 import { trackTimers } from '../helpers/fake-clock.js';
+import { asChildProcess, type ChildHandler, type MockChildProcess } from '../helpers/mock-child-process.js';
 import { mockSpawn, resetChildProcessMocks, mockKillProcessGroup, resetProcessGroupMocks } from '../test-preload.js';
 
 const PID = 12_345;
@@ -30,25 +31,23 @@ interface FakeChild {
 
 /** A ChildProcess stand-in that records the handlers the runner registers, keyed by event name. */
 function makeFakeChild(): FakeChild {
-    const handlers = new Map<string, (...args: never[]) => void>();
+    const handlers = new Map<string, ChildHandler>();
     const kill = mock(() => true);
-    /* eslint-disable @typescript-eslint/no-explicit-any -- mock child process */
-    const child: any = {
+    const child: MockChildProcess = {
         stdout: { on: mock() },
         stderr: { on: mock() },
-        on:     mock((event: string, handler: (...args: never[]) => void) => {
+        on:     mock((event: string, handler: ChildHandler) => {
             handlers.set(event, handler);
             return child;
         }),
         kill,
         pid: PID,
     };
-    /* eslint-enable @typescript-eslint/no-explicit-any -- re-enable after mock setup */
     const call = (event: string, ...args: unknown[]): void => {
-        (handlers.get(event) as ((...a: unknown[]) => void) | undefined)?.(...args);
+        handlers.get(event)?.(...args);
     };
     return {
-        child:   child as ChildProcess,
+        child:   asChildProcess(child),
         exit:    code => call('exit', code),
         close:   code => call('close', code),
         error:   error => call('error', error),

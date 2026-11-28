@@ -36,8 +36,9 @@
  * there: such a test must wait on an event, not a delay.
  *
  * The node:timers modules hand out the unwrapped natives; tests may not import
- * them (enforced by ESLint in eslint.config.mjs), so these globals are the only
- * way a test can reach a timer.
+ * them (enforced by Oxlint's no-restricted-imports in oxlint.config.ts), so these
+ * globals are the only way a test can reach a timer. Atomics.wait, which this
+ * guard cannot see either, is banned in tests by .ast-grep/no-test-blocking-wait.yml.
  */
 
 import path from 'node:path';
@@ -110,7 +111,7 @@ function record(api: string, delayMs: number, site: string): void {
 const nativeSetTimeout = globalThis.setTimeout;
 const nativeSetInterval = globalThis.setInterval;
 const nativeSleep = Bun.sleep;
-// eslint-disable-next-line no-restricted-properties -- the guard itself: captures the native to wrap it
+// ast-grep-ignore: no-test-blocking-wait -- the guard itself: captures the native to wrap it
 const nativeSleepSync = Bun.sleepSync;
 
 type TimerHandler = (...args: unknown[]) => void;
@@ -143,7 +144,7 @@ Bun.sleep = async (ms: number | Date): Promise<void> => {
     }
 };
 
-// eslint-disable-next-line no-restricted-properties -- the guard itself: replaces the native with the recording wrapper
+// ast-grep-ignore: no-test-blocking-wait -- the guard itself: replaces the native with the recording wrapper
 Bun.sleepSync = (ms: number): void => {
     // Blocks the thread whatever the timer mode: always a real wait.
     if(delayOf(ms) > 0) {

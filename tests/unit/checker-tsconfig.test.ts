@@ -181,6 +181,21 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
         );
     });
 
+    it('uses a typescript that has the compiler API but no version', async () => {
+        const real = JSON.stringify(path.join(REPO_ROOT, 'node_modules', 'typescript'));
+        dir = await makeProject({
+            ...BASE_FILES,
+            'node_modules/typescript/package.json': '{ "name": "typescript", "main": "index.js" }',
+            'node_modules/typescript/index.js':     `const ts = { ...require(${real}) };\ndelete ts.version;\nmodule.exports = ts;\n`,
+        }, false);
+
+        const result = await withTestFilesExcludedFromTypeCheck(CHECKED, { cwd: dir });
+
+        expect(result).toEqual({ checkers: ['typescript'], tsconfigFile: 'tsconfig.stryker-checker.json' });
+        expect(await derivedFiles('tsconfig.stryker-checker.json')).toEqual(['src/a.ts', 'src/b.ts', 'src/entry.ts', 'tests/fixtures/standalone.ts', 'other/outside.test.ts']);
+        expect(warnings()).toEqual([]);
+    });
+
     it('logs one info line naming the derived file and how many files it excluded and kept', async () => {
         dir = await makeProject(BASE_FILES);
         await withTestFilesExcludedFromTypeCheck(CHECKED, { cwd: dir });
@@ -591,6 +606,65 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
                 CHECKED,
                 false
             );
+        });
+
+        /** The reason logged when `typescript` in the project is TypeScript `version`. */
+        const typescript7 = (version: string): string => `typescript ${version} in <cwd> is TypeScript 7 or later, which has no compiler API to read the tsconfig with, so the config is left as it is; install typescript 6 or earlier, which Stryker needs too (TypeScript 7 can go beside it as @typescript/native)`;
+
+        it('when typescript is TypeScript 7, whose package exports only its version', async () => {
+            // TypeScript 7.0.2's package entry point, as published: version.cjs.
+            await expectUnchanged(
+                { ...BASE_FILES, 'node_modules/typescript/package.json': '{ "name": "typescript", "version": "7.0.2", "main": "version.cjs" }', 'node_modules/typescript/version.cjs': 'exports.version = "7.0.2";\nexports.versionMajorMinor = "7.0";\n' },
+                typescript7('7.0.2'),
+                CHECKED,
+                false
+            );
+        });
+
+        it('when typescript is a later TypeScript 7 or beyond, prerelease included', async () => {
+            await expectUnchanged(
+                { ...BASE_FILES, 'node_modules/typescript/package.json': '{ "name": "typescript", "main": "index.js" }', 'node_modules/typescript/index.js': 'exports.version = "8.0.0-dev.20270101";\n' },
+                typescript7('8.0.0-dev.20270101'),
+                CHECKED,
+                false
+            );
+        });
+
+        it('when typescript is the TypeScript 7 this repo installs as @typescript/native', async () => {
+            dir = await makeProject(BASE_FILES, false);
+            await mkdir(path.join(dir, 'node_modules'));
+            await symlink(path.join(REPO_ROOT, 'node_modules', '@typescript', 'native'), path.join(dir, 'node_modules', 'typescript'));
+            const before = await readdir(dir);
+            const { version } = createRequire(path.join(REPO_ROOT, 'package.json'))('@typescript/native/package.json') as { version: string };
+
+            expect(await withTestFilesExcludedFromTypeCheck(CHECKED, { cwd: dir })).toBe(CHECKED);
+            expect(await readdir(dir)).toEqual(before);
+            expect(warnings()).toEqual([`${PREFIX}not applied: ${typescript7(version).replaceAll('<cwd>', dir)}`]);
+            expect(infos()).toEqual([]);
+        });
+
+        /** A project whose `typescript` package's entry point is `source`. */
+        const typescriptShim = (source: string): Record<string, string> => ({ ...BASE_FILES, 'node_modules/typescript/package.json': '{ "name": "typescript", "main": "index.js" }', 'node_modules/typescript/index.js': source });
+
+        it('when typescript exports null', async () => {
+            await expectUnchanged(typescriptShim('module.exports = null;\n'), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
+        });
+
+        it('when typescript exports an object without the compiler API and without a version', async () => {
+            await expectUnchanged(typescriptShim('exports.name = "shim";\n'), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
+        });
+
+        it('when typescript exports an object without the compiler API whose version is below 7', async () => {
+            await expectUnchanged(typescriptShim('exports.version = "6.0.3";\n'), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
+        });
+
+        it('when typescript exports no compiler API and a version that does not start with its major number', async () => {
+            await expectUnchanged(typescriptShim('exports.version = "v7.0.2";\n'), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
+        });
+
+        it('when typescript exports all of the compiler API this helper calls but one, even with a version below 7', async () => {
+            const real = JSON.stringify(path.join(REPO_ROOT, 'node_modules', 'typescript'));
+            await expectUnchanged(typescriptShim(`const ts = { ...require(${real}) };\ndelete ts.resolveModuleName;\nmodule.exports = ts;\n`), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
         });
 
         it('when the tsconfig does not exist', async () => {

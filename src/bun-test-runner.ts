@@ -1692,6 +1692,7 @@ export class BunTestRunner implements TestRunner {
         const testFilesPending = this.getOrDiscoverTestFiles();
         // If something below throws first, nobody awaits this promise, and its own rejection must not go unhandled.
         // Stryker disable next-line ArrowFunction: equivalent mutant — any handler that returns silences the rejection just as this one does
+        // ast-grep-ignore: no-silent-catch-undefined -- only keeps the rejection from going unhandled; the promise is awaited below
         testFilesPending.catch(() => undefined);
         // Stryker disable next-line ConditionalExpression,EqualityOperator,BlockStatement: cache hit — cwd match verified by tests; mutations caught by 're-resolves eager modules when cwd changes'
         if(this.cachedEagerModules === undefined || this.cachedEagerModulesCwd !== eagerCwd) {
@@ -2442,7 +2443,7 @@ export class BunTestRunner implements TestRunner {
         for(const name of ['tsconfig.json', 'jsconfig.json']) {
             const file = path.join(cwd, name);
             // eslint-disable-next-line no-await-in-loop -- the second is looked for only without the first
-            const stat = await fsPromises.stat(file).catch(() => undefined);
+            const stat = await fsPromises.stat(file).catch(() => undefined); // ast-grep-ignore: no-silent-catch-undefined -- a probe: no file is an answer
             if(stat?.isFile()) {
                 return file;
             }
@@ -3636,6 +3637,7 @@ export class BunTestRunner implements TestRunner {
         if(campaignInput !== undefined && failure instanceof WriteFailure) {
             // Every file the registry write makes is in the run directory, beside the registry.
             const registryPath = path.join(path.dirname(failure.file), REGISTRY_FILE);
+            // ast-grep-ignore: no-silent-catch-undefined -- a probe: no earlier registry is an answer
             const earlier = await fsPromises.lstat(registryPath).catch(() => undefined);
             if(earlier !== undefined) {
                 return staleRegistryMessage(failure.file, failure.message, registryPath);

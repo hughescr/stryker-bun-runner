@@ -5,9 +5,9 @@
  * behind to fire at a process that is already gone.
  */
 
-import type { ChildProcess } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach, mock, jest } from 'bun:test';
 import { checkBunVersion, compareVersions, parseBunVersion } from '../../src/utils/bun-version.js';
+import { asChildProcess, type ChildHandler, type MockChildProcess } from '../helpers/mock-child-process.js';
 import { mockSpawn, resetAllMocks } from '../test-preload.js';
 
 describe('parseBunVersion — component width', () => {
@@ -39,24 +39,22 @@ describe('checkBunVersion — probe lifecycle', () => {
     let probe: Probe;
 
     beforeEach(() => {
-        const handlers = new Map<string, (...args: never[]) => void>();
+        const handlers = new Map<string, ChildHandler>();
         const kill = mock();
-        /* eslint-disable @typescript-eslint/no-explicit-any -- test mock of ChildProcess */
-        const fake: any = {
+        const fake: MockChildProcess = {
             stdout: {
-                on: mock((_event: string, handler: (...args: never[]) => void) => {
+                on: mock((_event: string, handler: ChildHandler) => {
                     handlers.set('data', handler);
                 }),
             },
-            on: mock((event: string, handler: (...args: never[]) => void) => {
+            on: mock((event: string, handler: ChildHandler) => {
                 handlers.set(event, handler);
                 return fake;
             }),
             kill,
         };
-        /* eslint-enable @typescript-eslint/no-explicit-any -- re-enable after mock setup */
         const call = (event: string, ...args: unknown[]): void => {
-            (handlers.get(event) as ((...a: unknown[]) => void) | undefined)?.(...args);
+            handlers.get(event)?.(...args);
         };
         probe = {
             stdout: data => call('data', data),
@@ -64,7 +62,7 @@ describe('checkBunVersion — probe lifecycle', () => {
             error:  error => call('error', error),
             kill,
         };
-        mockSpawn.mockImplementation(() => fake as ChildProcess);
+        mockSpawn.mockImplementation(() => asChildProcess(fake));
     });
 
     afterEach(() => {

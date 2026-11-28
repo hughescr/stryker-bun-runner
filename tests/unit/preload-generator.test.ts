@@ -59,6 +59,7 @@ describe('generatePreloadScript', () => {
 
         it('should refuse a temp directory that other users can access, writing nothing', async () => {
             await mkdir(tempDir);
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             await chmod(tempDir, 0o777);
 
             const err = await generatePreloadScript({ tempDir, coverageFile }).catch((e: unknown) => e);
@@ -474,19 +475,25 @@ describe('cleanupPreloadScript', () => {
     it('should not throw error if file does not exist', async () => {
         mockUnlink.mockRejectedValue(new Error('ENOENT: no such file or directory'));
 
-        await cleanupPreloadScript('/nonexistent/preload.ts');
+        await expect(cleanupPreloadScript('/nonexistent/preload.ts')).resolves.toBeUndefined();
+
+        expect(mockUnlink.mock.calls).toEqual([['/nonexistent/preload.ts'], [dryRunPlanFileFor('/nonexistent/preload.ts')]]);
     });
 
     it('should not throw error on permission errors', async () => {
         mockUnlink.mockRejectedValue(new Error('EACCES: permission denied'));
 
-        await cleanupPreloadScript('/tmp/preload.ts');
+        await expect(cleanupPreloadScript('/tmp/preload.ts')).resolves.toBeUndefined();
+
+        expect(mockUnlink.mock.calls).toEqual([['/tmp/preload.ts'], [dryRunPlanFileFor('/tmp/preload.ts')]]);
     });
 
     it('should silently ignore any deletion errors', async () => {
         mockUnlink.mockRejectedValue(new Error('Some random error'));
 
-        await cleanupPreloadScript('/tmp/preload.ts');
+        await expect(cleanupPreloadScript('/tmp/preload.ts')).resolves.toBeUndefined();
+
+        expect(mockUnlink.mock.calls).toEqual([['/tmp/preload.ts'], [dryRunPlanFileFor('/tmp/preload.ts')]]);
     });
 
     it('should handle multiple cleanup calls', async () => {
@@ -516,7 +523,7 @@ describe('cleanupPreloadScript', () => {
 describe('resolveEagerModulesFromGlobs', () => {
     let fixtureDir: string;
     // Spy on the glob the module under test calls; set only by tests that control its output order
-    let globSpy: Mock<typeof tinyglobby.glob> | undefined;
+    let globSpy: Mock<(typeof tinyglobby)['glob']> | undefined;
 
     // Helper: create a file (and its parent dirs) inside fixtureDir
     const mkfile = async (rel: string): Promise<string> => {

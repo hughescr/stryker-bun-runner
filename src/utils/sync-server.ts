@@ -373,6 +373,7 @@ export class SyncServer {
             this.serveNextDrainRequest(drain);
         };
         // A rejected handler sends nothing: the preload's bounded wait is the fallback.
+        // ast-grep-ignore: no-silent-catch-undefined -- a rejected handler sends nothing (see above)
         void handler(next.request).then(answer).catch(() => undefined).finally(done);
     }
 

@@ -610,6 +610,7 @@ export async function runImportScan(input: ImportScanInput, launch: ImportScanLa
         return 'problem' in parsed ? fail(`the scan helper's answer cannot be used: ${parsed.problem}`) : report(parsed.result, null, exit.answeredAt);
     } finally {
         // Leftovers in the private directory are harmless and are removed with it; a failed removal (or a file that was never written) must not reject.
+        // ast-grep-ignore: no-silent-catch-undefined -- must not reject (see above)
         await Promise.all([inputFile, configFile].map(file => rm(file).catch(() => undefined)));
     }
 }

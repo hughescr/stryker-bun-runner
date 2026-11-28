@@ -35,14 +35,16 @@
     "dist"
   ],
   "scripts": {
+    "bench": "sh bench/lock.sh --exclusive -- bun bench/run.ts",
     "build": "rm -rf dist && bun build src/index.ts --outdir dist --target node --format esm --packages external && bun scripts/build-preload.ts dist/templates && dts-bundle-generator --config dts-bundle-generator.config.json",
-    "lint": "eslint --cache --format unix .",
+    "check:ast-grep": "ast-grep scan --report-style short --globs '!bench/fixture/**' --error=unused-suppression",
+    "checks": "sh bench/lock.sh --shared -- sh -c 'bun test && bun run lint && bun run typecheck'",
+    "lint": "node node_modules/oxlint/bin/oxlint --deny-warnings --format unix && bun node_modules/eslint/bin/eslint.js -c eslint.package-json.config.mjs package.json && bun run check:ast-grep",
+    "lint:fix": "node node_modules/oxlint/bin/oxlint --fix && bun node_modules/eslint/bin/eslint.js -c eslint.package-json.config.mjs --fix package.json",
     "mutate": "stryker run",
     "prepublishOnly": "bun run build",
     "test": "bun test",
     "typecheck": "node node_modules/typescript/bin/tsc --noEmit && node node_modules/typescript/bin/tsc --noEmit -p scripts",
-    "bench": "sh bench/lock.sh --exclusive -- bun bench/run.ts",
-    "checks": "sh bench/lock.sh --shared -- sh -c 'bun test && bun run lint && bun run typecheck'",
     "postversion": "git commit -m \"Bump package version to $npm_package_version\" package.json; git flow release start $npm_package_version; git flow release finish -m $npm_package_version $npm_package_version; git checkout develop; git merge main"
   },
   "dependencies": {
@@ -53,7 +55,8 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@hughescr/eslint-config-default": "6.0.1",
+    "@ast-grep/cli": "0.51.3",
+    "@hughescr/oxlint-config-default": "0.11.0",
     "@stryker-mutator/core": "10.1.1",
     "@stryker-mutator/typescript-checker": "10.1.1",
     "@types/bun": "1.4.5",
@@ -62,8 +65,8 @@
     "@typescript/native": "npm:typescript@7.0.2",
     "dts-bundle-generator": "10.0.0",
     "eslint": "10.16.0",
-    "eslint-formatter-overview": "2.0.0",
-    "eslint-formatter-unix": "9.0.1",
+    "oxlint": "1.94.0",
+    "tsrs": "0.25.0-ts7.1.0-beta",
     "typescript": "<7.0.0"
   },
   "peerDependencies": {
@@ -76,5 +79,8 @@
   },
   "patchedDependencies": {
     "@stryker-mutator/typescript-checker@10.1.1": "patches/@stryker-mutator%2Ftypescript-checker@10.1.1.patch"
-  }
+  },
+  "trustedDependencies": [
+    "@ast-grep/cli"
+  ]
 }

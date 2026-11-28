@@ -77,7 +77,7 @@ guardAgainstOrphaning({
     log:        orphanDebugLog(process.env[ORPHAN_DEBUG_ENV], (text: string) => process.stderr.write(text)),
     onOrphaned: () => {
         console.warn('[Stryker] Parent process is no longer running — terminating to avoid an orphaned bun test process');
-        // eslint-disable-next-line n/no-process-exit, unicorn/no-process-exit -- deliberate self-termination once orphaned; nothing else can stop this process from running forever
+        // eslint-disable-next-line n-js/no-process-exit, unicorn/no-process-exit -- deliberate self-termination once orphaned; nothing else can stop this process from running forever
         process.exit(1);
     },
 });
@@ -142,7 +142,7 @@ if(planFile !== undefined && !activeMutant) {
     } catch (error) {
         // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- from placeholder import
         preloadFs.writeSync(2, `${formatDryRunPlanMessage(planFile, error instanceof Error ? error.message : String(error))}\n`);
-        // eslint-disable-next-line n/no-process-exit, unicorn/no-process-exit -- no test may run without the plan
+        // eslint-disable-next-line n-js/no-process-exit, unicorn/no-process-exit -- no test may run without the plan
         process.exit(1);
     }
 }

@@ -177,7 +177,9 @@ describe('cleanupSanitizedBunfig and the mutant-run copy', () => {
             ? Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
             : Promise.resolve()));
 
-        await cleanupSanitizedBunfig('/tmp/s.toml');
+        await expect(cleanupSanitizedBunfig('/tmp/s.toml')).resolves.toBeUndefined();
+
+        expect(mockUnlink.mock.calls).toEqual([['/tmp/s.toml'], ['/tmp/s.mutant-runs.toml']]);
     });
 
     it('still removes the copy when the sanitized bunfig itself is already gone', async () => {

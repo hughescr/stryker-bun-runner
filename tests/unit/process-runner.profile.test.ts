@@ -14,6 +14,7 @@ import { PRELOAD_TIMINGS_ENV } from '../../src/coverage/preload-logic.js';
 import { runBunTests, killAllLiveChildren, removeSignalCleanup, PROFILE_ENV, SPAWN_DEPTH_ENV } from '../../src/process-runner.js';
 import { SPAWN_MARKS, WorkerProfiler, type RunRecord } from '../../src/run-profile.js';
 import { rememberEnv } from '../helpers/env.js';
+import { asChildProcess, type ChildHandler, type MockChildProcess } from '../helpers/mock-child-process.js';
 import { mockSpawn, resetChildProcessMocks, resetProcessGroupMocks } from '../test-preload.js';
 
 interface FakeChild {
@@ -24,21 +25,19 @@ interface FakeChild {
 
 /** A ChildProcess stand-in that records the handlers the runner registers on it and its stderr. */
 function makeFakeChild(): FakeChild {
-    const handlers = { child: new Map<string, (...args: unknown[]) => void>(), stderr: new Map<string, (...args: unknown[]) => void>() };
-    /* eslint-disable @typescript-eslint/no-explicit-any -- mock child process */
-    const child: any = {
+    const handlers = { child: new Map<string, ChildHandler>(), stderr: new Map<string, ChildHandler>() };
+    const child: MockChildProcess = {
         stdout: { on: mock() },
-        stderr: { on: mock((event: string, handler: (...args: unknown[]) => void) => handlers.stderr.set(event, handler)) },
-        on:     mock((event: string, handler: (...args: unknown[]) => void) => {
+        stderr: { on: mock((event: string, handler: ChildHandler) => handlers.stderr.set(event, handler)) },
+        on:     mock((event: string, handler: ChildHandler) => {
             handlers.child.set(event, handler);
             return child;
         }),
         kill: mock(() => true),
         pid:  12_345,
     };
-    /* eslint-enable @typescript-eslint/no-explicit-any -- re-enable after mock setup */
     return {
-        child: child as ChildProcess,
+        child: asChildProcess(child),
         emit:  (target, event, ...args) => handlers[target].get(event)?.(...args),
     };
 }

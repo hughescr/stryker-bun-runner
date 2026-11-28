@@ -330,8 +330,9 @@ export async function resolveRunTempDir(key: RunTempDirKey = {}, lstatFn: LstatF
 
     await verifyAncestors(baseDir, `${prefix}-<n>`, uid, lstatFn);
 
-    /* eslint-disable no-await-in-loop -- slots are probed in order: the lowest usable one must win, for every worker alike */
+    // Slots are probed in order: the lowest usable one must win, for every worker alike.
     for(const slot of slots) {
+        // eslint-disable-next-line no-await-in-loop -- in order (see above)
         const st = await lstatIfExists(slot, lstatFn);
         if(st !== undefined && dirProblem(st, uid) === undefined) {
             return slot;
@@ -340,13 +341,13 @@ export async function resolveRunTempDir(key: RunTempDirKey = {}, lstatFn: LstatF
 
     const problems: string[] = [];
     for(const slot of slots) {
+        // eslint-disable-next-line no-await-in-loop -- in order (see above)
         const problem = await createPrivateDir(slot, uid, lstatFn);
         if(problem === undefined) {
             return slot;
         }
         problems.push(`${path.basename(slot)}: ${problem}`);
     }
-    /* eslint-enable no-await-in-loop -- end of the ordered slot probing */
 
     throw new UnsafeTempDirError(
         `${prefix}-<n>`,
@@ -429,7 +430,7 @@ export function processExists(pid: number): boolean {
     }
 }
 
-/* eslint-disable n/no-sync -- the cleanup below runs in an 'exit' listener, where only synchronous work completes */
+// The cleanup below runs in an 'exit' listener, where only synchronous work completes: its fs calls are synchronous.
 
 /** Whether no directory from `top` up to `/` could be changed by a user other than `uid` (see ancestorProblem). */
 function ancestorsSafe(top: string, uid: number, lstatFn: LstatSyncFn): boolean {
@@ -450,6 +451,7 @@ function ancestorsSafe(top: string, uid: number, lstatFn: LstatSyncFn): boolean 
  */
 function listSafeBaseDir(baseDir: string | undefined, uid: number, lstatFn: LstatSyncFn, readdirFn: (dir: string) => string[] = listDir): { base: string, names: string[] } | undefined {
     try {
+        // eslint-disable-next-line n/no-sync -- runs in an 'exit' listener (see above)
         const base = realpathSync(baseDir ?? tmpdir());
         return ancestorsSafe(base, uid, lstatFn) ? { base, names: readdirFn(base) } : undefined;
     } catch{
@@ -464,11 +466,13 @@ function runDirOwner(name: string, uid: number, space: string): number | undefin
 }
 
 function listDir(dir: string): string[] {
+    // eslint-disable-next-line n/no-sync -- runs in an 'exit' listener (see above)
     return readdirSync(dir);
 }
 
 /** Remove `dir` and its contents. Throws if it is gone (it was just checked), so it is not reported removed. */
 function removeTree(dir: string): void {
+    // eslint-disable-next-line n/no-sync -- runs in an 'exit' listener (see above)
     rmSync(dir, { recursive: true });
 }
 
@@ -602,8 +606,6 @@ export function removeFinishedRunTempDirs(options: FinishedRunCleanup = {}): str
         }
     }).map(candidate => candidate.dir);
 }
-
-/* eslint-enable n/no-sync -- end of the synchronous cleanup */
 
 /** The processes (event emitters) an exit cleanup is registered on. */
 const exitCleanupRegistered = new WeakSet<object>();

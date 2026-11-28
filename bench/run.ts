@@ -10,7 +10,7 @@
  * See bench/README.md.
  */
 
-/* eslint-disable no-console, n/no-process-exit, unicorn/no-process-exit -- a command-line script: its output is the point, and its exit code is the verdict */
+/* eslint-disable no-console, n-js/no-process-exit, unicorn/no-process-exit -- a command-line script: its output is the point, and its exit code is the verdict */
 /* eslint-disable n/no-sync -- the contamination sampler reads /proc synchronously so one sample is an atomic, millisecond-scale snapshot */
 
 import { spawn } from 'node:child_process';
@@ -975,6 +975,7 @@ function contaminationFields(run: RunResult): string {
 
 // -- Stryker log and report parsing -------------------------------------------
 
+// ast-grep-ignore: no-control-regex -- ESC is the ANSI grammar being matched
 const ANSI = /\u001B\[[0-9;]*[A-Z]/gi;
 
 interface DryRunInfo {
@@ -1618,6 +1619,7 @@ interface RefBuild {
 }
 
 async function isDirectory(file: string): Promise<boolean> {
+    // ast-grep-ignore: no-silent-catch-undefined -- a probe: a missing path is not a directory
     const info = await stat(file).catch(() => undefined);
     return info?.isDirectory() ?? false;
 }

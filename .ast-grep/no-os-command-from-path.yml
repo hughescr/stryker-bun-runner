@@ -1,0 +1,89 @@
+id: no-os-command-from-path
+language: typescript
+severity: error
+message: Runs a command found through PATH, which whoever controls PATH can replace. Give the command's absolute path, or say in an ast-grep-ignore comment why the PATH lookup is acceptable.
+note: |
+  Port of sonarjs/no-os-command-from-path (S4036). It reports a call of
+  spawn, spawnSync, exec, execSync, execFile or execFileSync (bare, or on child_process, childProcess or
+  cp) whose first argument is a string literal with no path separator in its first word. A command held
+  in a variable is not judged, as SonarJS judged it only when it could resolve the value. One variant
+  per language, as in the shared rules: this one, -javascript and -tsx.
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        any:
+          - kind: identifier
+            regex: '^(spawn|spawnSync|exec|execSync|execFile|execFileSync)$'
+          - kind: member_expression
+            all:
+              - has:
+                  field: object
+                  kind: identifier
+                  regex: '^(child_process|childProcess|cp)$'
+              - has:
+                  field: property
+                  regex: '^(spawn|spawnSync|exec|execSync|execFile|execFileSync)$'
+    - has:
+        field: arguments
+        has:
+          nthChild: 1
+          kind: string
+          regex: '^.[^/\\\s''"]+(\s|[''"]$)'
+---
+id: no-os-command-from-path-javascript
+language: javascript
+severity: error
+message: Runs a command found through PATH, which whoever controls PATH can replace. Give the command's absolute path, or say in an ast-grep-ignore comment why the PATH lookup is acceptable.
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        any:
+          - kind: identifier
+            regex: '^(spawn|spawnSync|exec|execSync|execFile|execFileSync)$'
+          - kind: member_expression
+            all:
+              - has:
+                  field: object
+                  kind: identifier
+                  regex: '^(child_process|childProcess|cp)$'
+              - has:
+                  field: property
+                  regex: '^(spawn|spawnSync|exec|execSync|execFile|execFileSync)$'
+    - has:
+        field: arguments
+        has:
+          nthChild: 1
+          kind: string
+          regex: '^.[^/\\\s''"]+(\s|[''"]$)'
+---
+id: no-os-command-from-path-tsx
+language: tsx
+severity: error
+message: Runs a command found through PATH, which whoever controls PATH can replace. Give the command's absolute path, or say in an ast-grep-ignore comment why the PATH lookup is acceptable.
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        any:
+          - kind: identifier
+            regex: '^(spawn|spawnSync|exec|execSync|execFile|execFileSync)$'
+          - kind: member_expression
+            all:
+              - has:
+                  field: object
+                  kind: identifier
+                  regex: '^(child_process|childProcess|cp)$'
+              - has:
+                  field: property
+                  regex: '^(spawn|spawnSync|exec|execSync|execFile|execFileSync)$'
+    - has:
+        field: arguments
+        has:
+          nthChild: 1
+          kind: string
+          regex: '^.[^/\\\s''"]+(\s|[''"]$)'

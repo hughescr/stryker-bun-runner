@@ -54,6 +54,7 @@ const SILENT_LOGGER = {
  */
 export async function instrument(sources: Readonly<Record<string, string>>): Promise<Instrumented> {
     const core = await Bun.resolve('@stryker-mutator/core', import.meta.dir);
+    // ast-grep-ignore: no-test-dynamic-await-import -- core's own copy of the instrumenter, a nested dependency found only by path
     const { Instrumenter } = await import(await Bun.resolve('@stryker-mutator/instrumenter', path.dirname(core))) as InstrumenterModule;
     const files = Object.entries(sources).map(([name, content]) => ({ name, mutate: true, content }));
     const result = await new Instrumenter(SILENT_LOGGER).instrument(files, { plugins: null, excludedMutations: [], ignorers: [], noHeader: false });

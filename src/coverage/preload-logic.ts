@@ -208,7 +208,7 @@ export async function awaitRunnerReady(deps: RunnerReadyDeps): Promise<RunnerRea
     const fail = deps.fail ?? ((message: string): never => {
         // eslint-disable-next-line no-console -- the child's stderr is how this reaches the dry run's error
         console.error(message);
-        // eslint-disable-next-line n/no-process-exit, unicorn/no-process-exit -- running the tests now would silently lose their results and coverage
+        // eslint-disable-next-line n-js/no-process-exit, unicorn/no-process-exit -- running the tests now would silently lose their results and coverage
         process.exit(1);
     });
     let socket: RunnerReadySocket;
@@ -551,19 +551,23 @@ export function testKeysOnly(mutantCoverage: PartialMutantCoverage | undefined):
 // eslint-disable-next-line no-bitwise -- open(2) flags are a bitmask
 const COVERAGE_APPEND_FLAGS = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW;
 
-/* eslint-disable n/no-sync -- sync required in afterAll hook to ensure write completes before process exit */
-/** Append `data` as one line: a string is taken as already serialised (see {@link serializeCoverageData}). */
+/**
+ * Append `data` as one line: a string is taken as already serialised (see {@link serializeCoverageData}).
+ * Synchronous: it runs in an afterAll hook, and the write must complete before the process exits.
+ */
 export function writeCoverageToFile(coverageFile: string, data: CoverageFileData | string): void {
     const line = typeof data === 'string' ? data : JSON.stringify(data);
     // mode applies only when the open creates the file: owner-only, like everything else in the runner's private temp dir.
+    // eslint-disable-next-line n/no-sync -- must complete before the process exits (see above)
     const fd = preloadFs.openSync(coverageFile, COVERAGE_APPEND_FLAGS, 0o600);
     try {
+        // eslint-disable-next-line n/no-sync -- must complete before the process exits (see above)
         preloadFs.appendFileSync(fd, `${line}\n`, 'utf8');
     } finally {
+        // eslint-disable-next-line n/no-sync -- must complete before the process exits (see above)
         preloadFs.closeSync(fd);
     }
 }
-/* eslint-enable n/no-sync -- end of writeCoverageToFile */
 
 // ============================================================================
 // The dry-run plan
@@ -956,7 +960,6 @@ function malformedEarlierField(field: (name: string) => unknown, discovery: bool
     return undefined;
 }
 
-/* eslint-disable n/no-sync -- the preload's final hook, through the captured primitive */
 /** What {@link readEarlierRecord} found: undefined for no file, the file's parsed JSON, or why it could not be read or parsed. */
 export type EarlierRecord = undefined | { readonly value: unknown } | { readonly problem: string };
 
@@ -970,6 +973,7 @@ export type EarlierRecord = undefined | { readonly value: unknown } | { readonly
 export function readEarlierRecord(file: string): EarlierRecord {
     let text: string;
     try {
+        // eslint-disable-next-line n/no-sync -- the preload's final hook, through the captured primitive
         text = preloadFs.readFileSync(file, 'utf8');
     } catch (error) {
         return (error as { code?: unknown } | null)?.code === 'ENOENT' ? undefined : { problem: describeImportError(error) };
@@ -980,13 +984,11 @@ export function readEarlierRecord(file: string): EarlierRecord {
         return { problem: `it is not JSON (${describeImportError(error)})` };
     }
 }
-/* eslint-enable n/no-sync -- end of readEarlierRecord */
 
 /** Create the temporary file exclusively, owner-only, and never through a symlink at its path. */
 // eslint-disable-next-line no-bitwise -- open(2) flags are a bitmask
 const PRIVATE_CREATE_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 
-/* eslint-disable n/no-sync -- the preload's final hook writes before the process may exit, and only through the captured primitives */
 /**
  * Write `data` to `file` atomically and privately: into a fresh owner-only
  * temporary file beside it, `<file>.tmp` (created exclusively, never through a
@@ -995,25 +997,32 @@ const PRIVATE_CREATE_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.
  * file, never a part of one. Throws on failure, leaving no temporary file
  * behind. Only one process writes a given `file` (a launch's record), and the
  * runner removes `<file>.tmp` too when the launch is done, in case the child
- * was killed between the two steps.
+ * was killed between the two steps. Synchronous: the preload's final hook
+ * writes before the process may exit, and only through the captured primitives.
  */
 export function writePrivateFileAtomically(file: string, data: string): void {
     const temporary = `${file}.tmp`;
     try {
+        // eslint-disable-next-line n/no-sync -- the preload's final hook (see above)
         preloadFs.unlinkSync(temporary);
     } catch{
         // Usually absent; anything else makes the exclusive create below fail and say why.
     }
+    // eslint-disable-next-line n/no-sync -- the preload's final hook (see above)
     const fd = preloadFs.openSync(temporary, PRIVATE_CREATE_FLAGS, 0o600);
     try {
         try {
+            // eslint-disable-next-line n/no-sync -- the preload's final hook (see above)
             preloadFs.appendFileSync(fd, data, 'utf8');
         } finally {
+            // eslint-disable-next-line n/no-sync -- the preload's final hook (see above)
             preloadFs.closeSync(fd);
         }
+        // eslint-disable-next-line n/no-sync -- the preload's final hook (see above)
         preloadFs.renameSync(temporary, file);
     } catch (error) {
         try {
+            // eslint-disable-next-line n/no-sync -- the preload's final hook (see above)
             preloadFs.unlinkSync(temporary);
         } catch{
             // Nothing more to clean up.
@@ -1021,7 +1030,6 @@ export function writePrivateFileAtomically(file: string, data: string): void {
         throw error;
     }
 }
-/* eslint-enable n/no-sync -- end of writePrivateFileAtomically */
 
 // ============================================================================
 // The mutant-run witness

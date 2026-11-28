@@ -11,7 +11,7 @@
  * chosen paths re-owned. The real-chown variants additionally run as root.
  */
 
-/* eslint-disable no-bitwise, sonarjs/file-permissions -- these tests read mode bitmasks and deliberately plant directories with unsafe permissions */
+/* eslint-disable no-bitwise -- these tests read mode bitmasks */
 /* eslint-disable n/no-sync -- the exit cleanup under test is synchronous, and so are its fixtures */
 
 import { createHash } from 'node:crypto';
@@ -164,6 +164,7 @@ describe('private-temp-dir', () => {
         });
 
         it('creates it 0700 even under a permissive umask', async () => {
+            // ast-grep-ignore: file-permissions -- deliberately permissive umask, restored in finally
             const previous = process.umask(0);
             try {
                 const dir = path.join(root, 'run');
@@ -187,6 +188,7 @@ describe('private-temp-dir', () => {
         it('refuses an existing directory that group or others can access', async () => {
             const dir = path.join(root, 'run');
             await fsPromises.mkdir(dir);
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             await fsPromises.chmod(dir, 0o755);
 
             const err = await ensurePrivateDir(dir).catch((e: unknown) => e);
@@ -250,6 +252,7 @@ describe('private-temp-dir', () => {
         it('refuses a parent directory that other users can write to without the sticky bit', async () => {
             const parent = path.join(root, 'shared');
             await fsPromises.mkdir(parent);
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             await fsPromises.chmod(parent, 0o777);
             const dir = path.join(parent, 'run');
 
@@ -273,6 +276,7 @@ describe('private-temp-dir', () => {
         it('accepts a world-writable parent that has the sticky bit (like /tmp)', async () => {
             const parent = path.join(root, 'shared');
             await fsPromises.mkdir(parent);
+            // ast-grep-ignore: file-permissions -- a sticky world-writable parent: the input under test
             await fsPromises.chmod(parent, 0o1777);
             const dir = path.join(parent, 'run');
 
@@ -286,6 +290,7 @@ describe('private-temp-dir', () => {
             const mine = path.join(shared, 'mine');
             await fsPromises.mkdir(mine, { recursive: true });
             await fsPromises.chmod(mine, 0o700);
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             await fsPromises.chmod(shared, 0o777);
             const dir = path.join(mine, 'run');
 
@@ -422,6 +427,7 @@ describe('private-temp-dir', () => {
             const real = path.join(shared, 'real');
             await fsPromises.mkdir(real, { recursive: true });
             await fsPromises.chmod(real, 0o700);
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             await fsPromises.chmod(shared, 0o777);
             const link = path.join(root, 'link');
             await fsPromises.symlink(real, link);
@@ -432,6 +438,7 @@ describe('private-temp-dir', () => {
         it('refuses a base directory that other users can write to without the sticky bit, creating nothing', async () => {
             const base = path.join(root, 'base');
             await fsPromises.mkdir(base);
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             await fsPromises.chmod(base, 0o777);
 
             const err = await resolveRunTempDir({ ...key, baseDir: base }).catch((e: unknown) => e);
@@ -448,6 +455,7 @@ describe('private-temp-dir', () => {
             const me = path.join(scratch, 'me');
             await fsPromises.mkdir(me, { recursive: true });
             await fsPromises.chmod(me, 0o700);
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             await fsPromises.chmod(scratch, 0o777);
 
             const err = await resolveRunTempDir({ ...key, baseDir: me }).catch((e: unknown) => e);
@@ -498,6 +506,7 @@ describe('private-temp-dir', () => {
 
         it('skips slots that are not private, are symlinks, or are not directories', async () => {
             await fsPromises.mkdir(slot(0));
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             await fsPromises.chmod(slot(0), 0o755);
             const elsewhere = path.join(root, 'elsewhere');
             await fsPromises.mkdir(elsewhere, { mode: 0o700 });
@@ -558,6 +567,7 @@ describe('private-temp-dir', () => {
         });
 
         it('writes mode 0600 even under a permissive umask', async () => {
+            // ast-grep-ignore: file-permissions -- deliberately permissive umask, restored in finally
             const previous = process.umask(0);
             try {
                 const file = path.join(root, 'preload.ts');
@@ -933,6 +943,7 @@ describe('private-temp-dir', () => {
 
         it('removes nothing when another user could change a directory above the base (it could swap a run directory in after the checks)', () => {
             const stale = runDir(DEAD);
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             chmodSync(root, 0o777);
 
             expect(removeFinishedRunTempDirs({ baseDir: root, isAlive })).toEqual([]);
@@ -947,6 +958,7 @@ describe('private-temp-dir', () => {
             mkdirSync(stale, { mode: 0o700 });
             age(stale);
             // Safe base, unsafe parent: another user could rename the base away.
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
             chmodSync(root, 0o777);
             expect(removeFinishedRunTempDirs({ baseDir: base, isAlive })).toEqual([]);
             expect(existsSync(stale)).toBe(true);
@@ -1161,10 +1173,10 @@ describe('private-temp-dir', () => {
         });
     });
 
-    // A stand-in for `process`, which is an EventEmitter, not an EventTarget.
-    /* eslint-disable unicorn/prefer-event-target -- see above */
+    // `proc` stands in for `process`, which is an EventEmitter, not an EventTarget.
     describe('removeRunTempDirsOnExit', () => {
         it('registers one exit listener per process however often it is called, which removes the exiting process\'s run directories', () => {
+            // eslint-disable-next-line unicorn/prefer-event-target -- a `process` stand-in (see above)
             const proc = new EventEmitter();
             const tmpdirSpy = spyOn(os, 'tmpdir').mockReturnValue(root);
             const mine = `${runTempDirPrefix({ baseDir: root, cwd: '/sandbox/one', ppid: process.pid, uid })}-0`;
@@ -1186,6 +1198,7 @@ describe('private-temp-dir', () => {
         });
 
         it('never lets a cleanup failure escape the exit listener', () => {
+            // eslint-disable-next-line unicorn/prefer-event-target -- a `process` stand-in (see above)
             const proc = new EventEmitter();
             const getuidSpy = spyOn(process, 'getuid').mockImplementation(() => {
                 throw new Error('getuid failed');
@@ -1199,5 +1212,4 @@ describe('private-temp-dir', () => {
             }
         });
     });
-    /* eslint-enable unicorn/prefer-event-target -- end of the process stand-ins */
 });

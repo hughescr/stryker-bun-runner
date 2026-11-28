@@ -43,7 +43,7 @@ describe('process runner integration', () => {
             const proc = Bun.spawn([process.execPath, '--eval', script], { cwd: fixture, stdout: 'pipe', stderr: 'pipe' });
             // This subprocess is intentionally Bun-owned; Bun implements the web
             // Response API even though the package's Node compatibility floor predates it.
-            // eslint-disable-next-line n/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
+            // eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
             const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
 
             expect(exitCode, stderr).toBe(0);

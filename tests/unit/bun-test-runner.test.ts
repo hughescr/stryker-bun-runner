@@ -38,7 +38,7 @@ import {
     TWO_FILES_SUBTRACTS_WRONG_REPORT,
     TWO_FILES_THROWS_REPORT
 } from '../helpers/bun-output-fixtures.js';
-import { nextMacrotask as yieldToIo, runUntilSettled, trackTimers } from '../helpers/fake-clock.js';
+import { fakeTimeout, nextMacrotask as yieldToIo, runUntilSettled, trackTimers } from '../helpers/fake-clock.js';
 import { mockRename, mockWriteFile, resetAllMocks, resetFsMocks } from '../test-preload.js';
 
 // Captured at module load time, BEFORE any `spyOn(coverageMapper, 'mapCoverageToInspectorIds')`
@@ -603,11 +603,11 @@ describe('BunTestRunner', () => {
             const cwdSpy = spyOn(process, 'cwd').mockReturnValue('/project/.stryker-tmp/sandbox-ABC');
 
             try {
-                new BunTestRunner(mockLogger, {
+                expect(new BunTestRunner(mockLogger, {
                     bun: {
                         testFiles: ['/absolute/path/to/my.test.ts'],
                     },
-                } as unknown as StrykerOptions);
+                } as unknown as StrykerOptions)).toBeInstanceOf(BunTestRunner);
 
                 // Assert on substrings from each of the three concatenated string
                 // chunks so that mutating any individual chunk to "" is detected.
@@ -635,11 +635,11 @@ describe('BunTestRunner', () => {
             const cwdSpy = spyOn(process, 'cwd').mockReturnValue('/project/.stryker-tmp/sandbox-ABC');
 
             try {
-                new BunTestRunner(mockLogger, {
+                expect(new BunTestRunner(mockLogger, {
                     bun: {
                         testFiles: ['/absolute/path/to/my.test.ts', 'tests/relative.test.ts'],
                     },
-                } as unknown as StrykerOptions);
+                } as unknown as StrykerOptions)).toBeInstanceOf(BunTestRunner);
 
                 expect(mockLogger.warn).toHaveBeenCalledWith(
                     expect.stringContaining('absolute path'),
@@ -656,11 +656,11 @@ describe('BunTestRunner', () => {
             const cwdSpy = spyOn(process, 'cwd').mockReturnValue('/project/not-a-sandbox');
 
             try {
-                new BunTestRunner(mockLogger, {
+                expect(new BunTestRunner(mockLogger, {
                     bun: {
                         testFiles: ['/absolute/path/to/my.test.ts'],
                     },
-                } as unknown as StrykerOptions);
+                } as unknown as StrykerOptions)).toBeInstanceOf(BunTestRunner);
 
                 expect(mockLogger.warn).not.toHaveBeenCalledWith(
                     expect.stringContaining('absolute path'),
@@ -676,11 +676,11 @@ describe('BunTestRunner', () => {
             const cwdSpy = spyOn(process, 'cwd').mockReturnValue('/project/.stryker-tmp/sandbox-XYZ');
 
             try {
-                new BunTestRunner(mockLogger, {
+                expect(new BunTestRunner(mockLogger, {
                     bun: {
                         testFiles: ['tests/my.test.ts'],
                     },
-                } as unknown as StrykerOptions);
+                } as unknown as StrykerOptions)).toBeInstanceOf(BunTestRunner);
 
                 expect(mockLogger.warn).not.toHaveBeenCalledWith(
                     expect.stringContaining('absolute path'),
@@ -789,7 +789,9 @@ describe('BunTestRunner', () => {
                     bun: { bunArgs: ['--bail=2'] },
                 } as unknown as StrykerOptions);
 
-                await runner.init();
+                // init() goes on to the bun check; the runs drop the flag (process-runner's bail stripping)
+                await expect(runner.init()).resolves.toBeUndefined();
+                expect(checkBunVersionSpy).toHaveBeenCalledTimes(1);
             });
 
             describe('--config / -c as the source bunfig', () => {
@@ -1777,7 +1779,7 @@ tests/example.test.ts:
                 mockRunBunTests.mockImplementation((options: any) => {
                     options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                     return new Promise((resolve) => {
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             childResolved = true;
                             resolve({ exitCode: 0, stdout: '', stderr: '', timedOut: false });
                         }, 600);
@@ -1810,10 +1812,10 @@ tests/example.test.ts:
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
                 mockRunBunTests.mockImplementation((options: any) => {
                     return new Promise((resolve) => {
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                         }, 300);
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             resolve({ exitCode: 0, stdout: '', stderr: 'late', timedOut: false });
                         }, 700);
                     });
@@ -1845,10 +1847,10 @@ tests/example.test.ts:
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
                 mockRunBunTests.mockImplementation((options: any) => {
                     return new Promise((resolve) => {
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                         }, 120);
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             resolve({ exitCode: 0, stdout: '', stderr: 'late', timedOut: false });
                         }, 1000);
                     });
@@ -1961,10 +1963,10 @@ tests/example.test.ts:
                 mockRunBunTests.mockImplementation((options: any) => {
                     // As in a real run, the child only finishes AFTER it printed the URL.
                     return new Promise((resolve) => {
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                         }, 160);
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             resolve({ exitCode: 0, stdout: '✓ test [0.12ms]\n 1 pass', stderr: '', timedOut: false });
                         }, 600);
                     });
@@ -1997,10 +1999,10 @@ tests/example.test.ts:
                 mockRunBunTests.mockImplementation((options: any) => {
                     // As in a real run, the child only finishes AFTER it printed the URL.
                     return new Promise((resolve) => {
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                         }, 10);
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             resolve({ exitCode: 0, stdout: '✓ test [0.12ms]\n 1 pass', stderr: '', timedOut: false });
                         }, 600);
                     });
@@ -2032,10 +2034,10 @@ tests/example.test.ts:
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
                 mockRunBunTests.mockImplementation((options: any) => {
                     return new Promise((resolve) => {
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                         }, 99);
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             resolve({ exitCode: 0, stdout: '✓ test [0.12ms]\n 1 pass', stderr: '', timedOut: false });
                         }, 600);
                     });
@@ -3432,7 +3434,7 @@ tests/example.test.ts:
                     await Promise.resolve();
 
                     mockInspectorClient.getMsSinceLastFrame.mockReturnValue(4000);
-                    // eslint-disable-next-line require-atomic-updates -- single-threaded fake-timer test; no concurrent writer can race this assignment
+                    // eslint-disable-next-line eslint-core/require-atomic-updates -- single-threaded fake-timer test; no concurrent writer can race this assignment
                     fakeNow = start + 4250;
                     jest.advanceTimersByTime(250);
                     await Promise.resolve();
@@ -3478,7 +3480,7 @@ tests/example.test.ts:
                     await Promise.resolve();
                     await Promise.resolve();
 
-                    // eslint-disable-next-line require-atomic-updates -- single-threaded fake-timer test; no concurrent writer can race this assignment
+                    // eslint-disable-next-line eslint-core/require-atomic-updates -- single-threaded fake-timer test; no concurrent writer can race this assignment
                     fakeNow = start + 30_000;
                     jest.advanceTimersByTime(250);
                     await Promise.resolve();
@@ -3611,7 +3613,7 @@ tests/example.test.ts:
                     expect(await Promise.race([settled, Promise.resolve('pending')])).toBe('pending');
 
                     // Only once elapsed-since-call ALSO clears the silence bound does it settle.
-                    // eslint-disable-next-line require-atomic-updates -- single-threaded fake-timer test; no concurrent writer can race this assignment
+                    // eslint-disable-next-line eslint-core/require-atomic-updates -- single-threaded fake-timer test; no concurrent writer can race this assignment
                     fakeNow = start + 4000;
                     jest.advanceTimersByTime(3750);
                     await Promise.resolve();
@@ -4598,8 +4600,8 @@ tests/example.test.ts:
                     if(options.onInspectorReady) {
                         options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                     }
-                    await new Promise((resolve) => {
-                        setTimeout(resolve, delayMs);
+                    await new Promise<void>((resolve) => {
+                        fakeTimeout(resolve, delayMs);
                     });
                     return { exitCode: 0, stdout: ' 1 pass\n', stderr: '', timedOut: false };
                 });
@@ -4881,12 +4883,14 @@ tests/example.test.ts:
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
                 mockRunBunTests.mockImplementation((options: any) => new Promise((resolve) => {
                     options.onInspectorReady?.('ws://127.0.0.1:6499/inspector');
+                    // The child dies a moment (a macrotask turn) after the abort, as process-runner's kill makes it.
+                    const childExits = async (): Promise<void> => {
+                        await yieldToIo();
+                        order.push('child exited');
+                        resolve({ exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '', timedOut: true });
+                    };
                     (options.signal as AbortSignal).addEventListener('abort', () => {
-                        // The child dies a moment after the abort, as process-runner's kill makes it.
-                        setTimeout(() => {
-                            order.push('child exited');
-                            resolve({ exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '', timedOut: true });
-                        }, 0);
+                        void childExits();
                     });
                 }));
                 mockSyncServer.signalReady.mockImplementation(() => {
@@ -9783,11 +9787,11 @@ tests/example.test.ts:
             expect(mockCleanupCoverageFile).toHaveBeenCalled();
         });
 
-        it('should handle dispose without init', () => {
+        it('should handle dispose without init', async () => {
             const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
 
             // Should not throw
-            expect(runner.dispose()).resolves.toBeUndefined();
+            await expect(runner.dispose()).resolves.toBeUndefined();
         });
 
         it('should log exact dispose debug messages', async () => {
@@ -10158,7 +10162,7 @@ tests/example.test.ts:
 
         it('skips a run directory planted with group/other access and uses the next slot, never the planted one', async () => {
             await fsPromises.mkdir(runDir());
-            // eslint-disable-next-line sonarjs/file-permissions -- deliberately unsafe: the test plants a world-writable directory
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the test plants a world-writable directory
             await fsPromises.chmod(runDir(), 0o777);
 
             const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
@@ -10181,7 +10185,7 @@ tests/example.test.ts:
         });
 
         it('fails init loudly, generating nothing, when a directory above the run directory is writable by others without the sticky bit', async () => {
-            // eslint-disable-next-line sonarjs/file-permissions -- deliberately unsafe: a misconfigured TMPDIR
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: a misconfigured TMPDIR
             await fsPromises.chmod(root, 0o777);
 
             const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
@@ -10238,7 +10242,7 @@ tests/example.test.ts:
             const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
             await runner.init();
             await fsPromises.writeFile(registryFile(), JSON.stringify({ version: 2, writtenAt: 0, cachedTestNames: [], baseNameIndex: [], testNameIndex: [] }));
-            // eslint-disable-next-line sonarjs/file-permissions -- deliberately unsafe: the directory stops being private
+            // ast-grep-ignore: file-permissions -- deliberately unsafe: the directory stops being private
             await fsPromises.chmod(runDir(), 0o755);
             mockRunBunTests.mockImplementation(() => Promise.resolve({ exitCode: 0, stdout: ' 1 pass\n', stderr: '', timedOut: false }));
             const readFileSpy = spyOn(fsPromises, 'readFile');
@@ -10479,7 +10483,7 @@ tests/example.test.ts:
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
                     mockRunBunTests.mockImplementation((options: any) => {
                         // Call onInspectorReady after 110ms (slightly past the 100ms timeout boundary)
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             if(options.onInspectorReady) {
                                 options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                             }
@@ -11215,7 +11219,7 @@ error: Message 2
                     // Mock runBunTests to call onInspectorReady at 110ms (AFTER the 100ms timeout)
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
                     mockRunBunTests.mockImplementation((options: any) => {
-                        setTimeout(() => {
+                        fakeTimeout(() => {
                             if(options.onInspectorReady) {
                                 options.onInspectorReady('ws://127.0.0.1:6499/inspector');
                             }
@@ -11959,8 +11963,9 @@ error: Third failure message
                         expect(await line).toBe('Full output of the bun test process could not be saved: saving took longer than 5 seconds.');
                         expect(timers.delays).toEqual([5000]);
                         expect(timers.pending()).toBe(0);
-                        const signal = (saveDryRunOutputSpy.mock.calls[0]?.[2] as { signal: AbortSignal }).signal;
-                        expect(signal.aborted).toBe(true);
+                        expect(saveDryRunOutputSpy).toHaveBeenCalledTimes(1);
+                        const saveOptions = saveDryRunOutputSpy.mock.calls[0]?.[2] as { signal: AbortSignal } | undefined;
+                        expect(saveOptions?.signal.aborted).toBe(true);
                     } finally {
                         timers.restore();
                     }

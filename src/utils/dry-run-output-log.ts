@@ -188,14 +188,17 @@ export async function saveDryRunOutput(file: string, output: DryRunOutput, optio
         try {
             try {
                 await (options.write ?? ((target, data) => target.writeFile(data, 'utf8')))(handle, text);
+                // ast-grep-ignore: no-silent-catch-undefined -- best effort: the file was opened owner-only already
                 await handle.chmod(0o600).catch(() => undefined);
             } finally {
+                // ast-grep-ignore: no-silent-catch-undefined -- best effort: the write's own outcome is what counts
                 await handle.close().catch(() => undefined);
             }
             throwIfAbandoned(options.signal);
             await rename(temporary, file);
         } catch (error) {
             // Only this attempt's own temporary file is ever removed.
+            // ast-grep-ignore: no-silent-catch-undefined -- best effort: the error below is what is reported
             await rm(temporary).catch(() => undefined);
             throw error;
         }

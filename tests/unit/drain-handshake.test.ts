@@ -471,7 +471,7 @@ describe('DrainHandshake', () => {
 
         // File A: one passing test (the round trip proves it). File B: one test.skip, whose
         // found and end frames are held up until B's request has settled by silence. File C:
-        // describe.only('empty', …) and a test that .only leaves out: two found frames, a count of 0.
+        // an empty describe block marked .only and a test that .only leaves out: two found frames, a count of 0.
         async function fileAProvenFileBBySilence(): Promise<void> {
             harness.found(1);
             harness.start(1);

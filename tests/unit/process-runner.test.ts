@@ -3,31 +3,19 @@
  * Tests the Bun process spawning and management utilities
  */
 
-import type { ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, mock, jest, spyOn } from 'bun:test';
 import { COVERAGE_KEYS_ONLY_ENV, DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, WATCH_LIST_ENV } from '../../src/coverage/preload-logic.js';
 import { runBunTests, readSpawnDepth, killAllLiveChildren, ensureSignalCleanup, removeSignalCleanup, SPAWN_DEPTH_ENV, DEFAULT_MAX_SPAWN_DEPTH } from '../../src/process-runner.js';
 import * as processRss from '../../src/utils/process-rss.js';
 import { PROJECT_DIR_ENV } from '../../src/utils/project-dir.js';
+import { asChildProcess, type ChildHandler, type MockChildProcess } from '../helpers/mock-child-process.js';
 import { mockSpawn, resetChildProcessMocks, mockKillProcessGroup, resetProcessGroupMocks } from '../test-preload.js';
-
-/**
- * Extended mock interface for ChildProcess with handler storage
- * Used to capture event handlers during mocking for later invocation in tests
- */
-interface MockChildProcess extends Partial<ChildProcess> {
-    stdoutHandler?: (data: Buffer) => void
-    stderrHandler?: (data: Buffer) => void
-    exitHandler?:   (code: number | null) => void
-    closeHandler?:  (code: number | null, signal?: NodeJS.Signals | null) => void
-    errorHandler?:  (error: Error) => void
-}
 
 const CLEANUP_SIGNAL_NAMES: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 describe('runBunTests', () => {
-    let mockChildProcess: MockChildProcess;
+    let mockChildProcess: MockChildProcess & Required<Pick<MockChildProcess, 'kill'>>;
     let ambientSpawnDepth: string | undefined;
 
     beforeEach(() => {
@@ -41,7 +29,6 @@ describe('runBunTests', () => {
         delete process.env[SPAWN_DEPTH_ENV];
 
         // Create a mock child process
-        /* eslint-disable @typescript-eslint/no-explicit-any -- mock child process with any-typed properties */
         mockChildProcess = {
             stdout: {
                 on: mock((event: string, handler: (data: Buffer) => void) => {
@@ -50,7 +37,7 @@ describe('runBunTests', () => {
                         mockChildProcess.stdoutHandler = handler;
                     }
                 }),
-            } as any,
+            },
             stderr: {
                 on: mock((event: string, handler: (data: Buffer) => void) => {
                     // Store handler for later invocation
@@ -58,8 +45,8 @@ describe('runBunTests', () => {
                         mockChildProcess.stderrHandler = handler;
                     }
                 }),
-            } as any,
-            on: mock((event: string, handler: (...args: any[]) => void) => {
+            },
+            on: mock((event: string, handler: ChildHandler) => {
                 // Store handlers for later invocation
                 switch(event) {
                     case 'close':
@@ -78,15 +65,14 @@ describe('runBunTests', () => {
                         break;
                     }
                 }
-                return mockChildProcess as ChildProcess;
-            }) as any,
+                return asChildProcess(mockChildProcess);
+            }),
             kill: mock(() => true),
             pid:  12_345,
         };
-        /* eslint-enable @typescript-eslint/no-explicit-any -- re-enable after mock setup */
 
         // Configure preload mock spawn to return our mock child process
-        mockSpawn.mockImplementation(() => mockChildProcess as ChildProcess);
+        mockSpawn.mockImplementation(() => asChildProcess(mockChildProcess));
     });
 
     afterEach(() => {
@@ -170,7 +156,7 @@ describe('runBunTests', () => {
                 if(before === undefined) {
                     delete process.env[PROJECT_DIR_ENV];
                 } else {
-                    // eslint-disable-next-line require-atomic-updates -- puts back the value this one test replaced
+                    // eslint-disable-next-line eslint-core/require-atomic-updates -- puts back the value this one test replaced
                     process.env[PROJECT_DIR_ENV] = before;
                 }
             }
@@ -1379,25 +1365,21 @@ describe('runBunTests', () => {
                             mockChildProcessNullStdout.stderrHandler = handler;
                         }
                     }),
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock child process with any-typed properties
-                } as any,
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock requires any-typed handler
-                on: mock((event: string, handler: (...args: any[]) => void) => {
+                },
+                on: mock((event: string, handler: ChildHandler) => {
                     if(event === 'close') {
                         mockChildProcessNullStdout.closeHandler = handler;
                     } else if(event === 'error') {
                         mockChildProcessNullStdout.errorHandler = handler;
                     }
-                    return mockChildProcessNullStdout as ChildProcess;
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock child process with any-typed properties
-                }) as any,
+                    return asChildProcess(mockChildProcessNullStdout);
+                }),
 
                 kill: mock(() => true),
             };
 
             // Override preload mock to return our custom child process
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock implementation needs any type
-            mockSpawn.mockImplementation(() => mockChildProcessNullStdout as any);
+            mockSpawn.mockImplementation(() => asChildProcess(mockChildProcessNullStdout));
 
             const resultPromise = runBunTests({
                 bunPath: 'bun',
@@ -1428,26 +1410,22 @@ describe('runBunTests', () => {
                             mockChildProcessNullStderr.stdoutHandler = handler;
                         }
                     }),
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock child process with any-typed properties
-                } as any,
+                },
                 stderr: null, // Explicitly null
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock requires any-typed handler
-                on:     mock((event: string, handler: (...args: any[]) => void) => {
+                on:     mock((event: string, handler: ChildHandler) => {
                     if(event === 'close') {
                         mockChildProcessNullStderr.closeHandler = handler;
                     } else if(event === 'error') {
                         mockChildProcessNullStderr.errorHandler = handler;
                     }
-                    return mockChildProcessNullStderr as ChildProcess;
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock child process with any-typed properties
-                }) as any,
+                    return asChildProcess(mockChildProcessNullStderr);
+                }),
 
                 kill: mock(() => true),
             };
 
             // Override preload mock to return our custom child process
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock implementation needs any type
-            mockSpawn.mockImplementation(() => mockChildProcessNullStderr as any);
+            mockSpawn.mockImplementation(() => asChildProcess(mockChildProcessNullStderr));
 
             const resultPromise = runBunTests({
                 bunPath: 'bun',
@@ -1471,23 +1449,20 @@ describe('runBunTests', () => {
             const mockChildProcessBothNull: MockChildProcess = {
                 stdout: null, // Explicitly null
                 stderr: null, // Explicitly null
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock requires any-typed handler
-                on:     mock((event: string, handler: (...args: any[]) => void) => {
+                on:     mock((event: string, handler: ChildHandler) => {
                     if(event === 'close') {
                         mockChildProcessBothNull.closeHandler = handler;
                     } else if(event === 'error') {
                         mockChildProcessBothNull.errorHandler = handler;
                     }
-                    return mockChildProcessBothNull as ChildProcess;
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock child process with any-typed properties
-                }) as any,
+                    return asChildProcess(mockChildProcessBothNull);
+                }),
 
                 kill: mock(() => true),
             };
 
             // Override preload mock to return our custom child process
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock implementation needs any type
-            mockSpawn.mockImplementation(() => mockChildProcessBothNull as any);
+            mockSpawn.mockImplementation(() => asChildProcess(mockChildProcessBothNull));
 
             const resultPromise = runBunTests({
                 bunPath: 'bun',
@@ -1649,7 +1624,7 @@ describe('runBunTests', () => {
                 const result = await resultPromise;
 
                 mockKillProcessGroup.mockClear();
-                (mockChildProcess.kill as ReturnType<typeof mock>).mockClear();
+                mockChildProcess.kill.mockClear();
                 controller.abort();
 
                 // Normal exit — no abort involvement
@@ -1669,7 +1644,7 @@ describe('runBunTests', () => {
             await resultPromise;
 
             mockKillProcessGroup.mockClear();
-            (mockChildProcess.kill as ReturnType<typeof mock>).mockClear();
+            mockChildProcess.kill.mockClear();
             controller.abort();
 
             expect(mockKillProcessGroup).not.toHaveBeenCalled();
@@ -1976,7 +1951,7 @@ describe('runBunTests', () => {
                 // Regardless of how many ticks fired before the first kill took
                 // effect, the ceiling must only be reported/acted on once.
                 expect(onMemoryLimitExceeded).toHaveBeenCalledTimes(1);
-                const killMock = mockChildProcess.kill as ReturnType<typeof mock>;
+                const killMock = mockChildProcess.kill;
                 const sigtermCalls = killMock.mock.calls.filter((c: unknown[]) => c[0] === 'SIGTERM');
                 expect(sigtermCalls.length).toBe(1);
 
@@ -2101,8 +2076,7 @@ describe('runBunTests', () => {
         it('does not probe RSS when the child has no pid', async () => {
             jest.useFakeTimers();
             try {
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test override of mock child process shape
-                (mockChildProcess as any).pid = undefined;
+                mockChildProcess.pid = undefined;
 
                 const resultPromise = runBunTests({
                     bunPath:            'bun',
@@ -2587,8 +2561,8 @@ describe('runBunTests', () => {
 
         it('falls back to the direct child when the process has no pid', async () => {
             jest.useFakeTimers();
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- deliberately simulating a failed spawn with no pid
-            (mockChildProcess as any).pid = undefined;
+            // Deliberately simulating a failed spawn with no pid
+            mockChildProcess.pid = undefined;
 
             const resultPromise = runBunTests({ bunPath: 'bun', timeout: 100 });
             jest.advanceTimersByTime(150);

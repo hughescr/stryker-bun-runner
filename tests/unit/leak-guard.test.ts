@@ -23,8 +23,10 @@ const noop = (): void => undefined;
 
 describe('leak guard', () => {
     afterEach(() => {
-        // The tests below undo their fake timers themselves; this only matters if one fails first.
+        // The tests below undo their fake timers and shared mock state themselves; this only matters if one fails first.
         jest.useRealTimers();
+        resetChildProcessMocks();
+        resetProcessGroupMocks();
     });
 
     it('finds nothing when the state is as it was recorded', () => {

@@ -46,6 +46,7 @@ const SILENT_LOGGER = {
 /** Instrument `sources` (name -> content) with the instrumenter Stryker's core uses. */
 async function instrument(sources: Record<string, string>): Promise<Record<string, string>> {
     const core = Bun.resolveSync('@stryker-mutator/core', import.meta.dir);
+    // ast-grep-ignore: no-test-dynamic-await-import -- core's own copy of the instrumenter, a nested dependency found only by path
     const { Instrumenter } = await import(Bun.resolveSync('@stryker-mutator/instrumenter', path.dirname(core))) as InstrumenterModule;
     const files = Object.entries(sources).map(([name, content]) => ({ name, mutate: true, content }));
     const result = await new Instrumenter(SILENT_LOGGER).instrument(files, { plugins: null, excludedMutations: [], ignorers: [], noHeader: false });
@@ -562,12 +563,12 @@ async function writeFixture(name: string, spec: FixtureSpec): Promise<{ dir: str
     await write('package.json', JSON.stringify(spec.pkg ?? { type: 'module' }));
     const candidates = new Set(spec.candidates);
     await Promise.all(Object.entries({ ...spec.files, ...spec.tests }).map(([rel, text]) => write(rel, candidates.has(rel) ? header + text : text)));
-    /* eslint-disable no-await-in-loop -- at most one link per fixture, and its directory must exist before it */
     for(const [link, target] of Object.entries(spec.links ?? {})) {
+        // eslint-disable-next-line no-await-in-loop -- at most one link per fixture, and its directory must exist before it
         await mkdir(path.dirname(abs(link)), { recursive: true });
+        // eslint-disable-next-line no-await-in-loop -- at most one link per fixture
         await symlink(target, abs(link));
     }
-    /* eslint-enable no-await-in-loop -- end of the links */
     let tsconfig: string | null = null;
     if(spec.tsconfig !== undefined) {
         tsconfig = abs('tsconfig.json');
@@ -621,15 +622,15 @@ function restoreEnv(name: string, value: string | undefined): void {
     }
 }
 
-afterAll(async () => {
-    await rm(root, { recursive: true, force: true });
-    restoreEnv(BROWSERSLIST_QUIET, browserslistQuiet);
-});
-
 afterEach(() => {
     // runImportScan spawns and writes through the preload's shared mocks, which record every call.
     resetChildProcessMocks();
     resetFsMocks();
+});
+
+afterAll(async () => {
+    await rm(root, { recursive: true, force: true });
+    restoreEnv(BROWSERSLIST_QUIET, browserslistQuiet);
 });
 
 describe('the import scan helper on the fixture table (real bun, launched as the runner launches it)', () => {

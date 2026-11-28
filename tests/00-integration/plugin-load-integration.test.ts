@@ -30,7 +30,9 @@ describe('loading the built plugin in Node', () => {
             format:      'esm',
             packages:    'external',
         });
-        expect(built.success).toBe(true);
+        if(!built.success) {
+            throw new Error(`building src/index.ts failed: ${built.logs.map(log => log.message).join('\n')}`);
+        }
     });
 
     afterAll(async () => {
@@ -42,7 +44,7 @@ describe('loading the built plugin in Node', () => {
         const script = `const plugin = await import(${JSON.stringify(entry)});
 console.log(JSON.stringify({ plugins: plugin.strykerPlugins.length, loaded: process.moduleLoadList }));`;
         const proc = Bun.spawn(['node', '--input-type=module', '--eval', script], { cwd: repoRoot, stdout: 'pipe', stderr: 'pipe' });
-        // eslint-disable-next-line n/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
+        // eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
         const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
 
         expect({ code, stderr }).toEqual({ code: 0, stderr: '' });

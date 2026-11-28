@@ -173,6 +173,7 @@ describe('the project directory a worker resolves a relative output file against
         process.env[STRYKER_WORKER_ENV] = '1';
         try {
             // A query makes this a new instance of the module, which records the directory again as it loads.
+            // ast-grep-ignore: no-test-dynamic-await-import -- a fresh instance of the module, whose load is what is under test
             const fresh = await import(`${MODULE}?inherited-record`) as { getProjectDirectory: typeof getProjectDirectory, resolveAgainstProject: typeof resolveAgainstProject };
 
             expect(fresh.getProjectDirectory()).toBe(project);

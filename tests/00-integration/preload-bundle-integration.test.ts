@@ -44,12 +44,12 @@ describe('prebuilt single-file preload (real bun child)', () => {
         bundlePath = await buildPreloadBundle(bundleDir);
     });
 
-    afterAll(async () => {
-        await rm(root, { recursive: true, force: true });
+    afterEach(() => {
         resetFsMocks();
     });
 
-    afterEach(() => {
+    afterAll(async () => {
+        await rm(root, { recursive: true, force: true });
         resetFsMocks();
     });
 

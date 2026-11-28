@@ -90,8 +90,8 @@ function readLinuxState(pid: number): ProcessState | null {
 }
 
 function readPsState(pid: number): ProcessState | null {
-    // eslint-disable-next-line sonarjs/no-os-command-from-path, n/no-sync -- 'ps' is a standard system utility (test-only probe), and isProcessRunning is a synchronous predicate
-    const result = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    // eslint-disable-next-line n/no-sync -- isProcessRunning is a synchronous predicate
+    const result = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); // ast-grep-ignore: no-os-command-from-path -- 'ps' is a standard system utility (test-only probe)
     return result.status === 0 ? parsePsStat(result.stdout) : null;
 }
 

@@ -238,7 +238,7 @@ describe('two campaigns one after the other, from one process in one directory (
 
         await rewriteInstrumented(dir);
 
-        await runner({ inPlace: true }).init();
+        await expect(runner({ inPlace: true }).init()).resolves.toBeUndefined();
     }, 90_000);
 
     it('a new in-place dry run removes the earlier campaign\'s marker when it starts', async () => {

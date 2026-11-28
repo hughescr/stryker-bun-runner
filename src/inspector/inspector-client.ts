@@ -355,7 +355,6 @@ export class InspectorClient {
    * @throws {InspectorTimeoutError} if request times out
    */
     async send(method: string, params?: unknown, timeoutMs?: number): Promise<unknown> {
-        // eslint-disable-next-line @typescript-eslint/prefer-optional-chain -- optional chain doesn't work here because null?.readyState === undefined, not !== OPEN
         if(!this.ws || this.ws.readyState !== WebSocket.OPEN) {
             throw new InspectorConnectionError('WebSocket not connected');
         }

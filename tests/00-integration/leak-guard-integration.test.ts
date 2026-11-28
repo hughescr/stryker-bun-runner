@@ -158,7 +158,7 @@ describe('leak guard in a bun test run', () => {
         );
         // This subprocess is intentionally Bun-owned; Bun implements the web
         // Response API even though the package's Node compatibility floor predates it.
-        // eslint-disable-next-line n/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
+        // eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
         const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
         const xml = await Bun.file(report).text();
         outcome = { exitCode, results: parseJunit(xml), output: `${stdout}\n${stderr}\n${xml}` };

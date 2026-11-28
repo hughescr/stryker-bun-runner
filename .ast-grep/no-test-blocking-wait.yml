@@ -1,0 +1,40 @@
+id: no-test-blocking-wait
+language: typescript
+severity: error
+message: Blocks on the real clock. Use jest.useFakeTimers(), or wait on an event.
+note: |
+  Atomics.wait and Bun.sleepSync in tests, any use (not only calls). tests/real-clock-guard.ts records
+  real timers and Bun.sleepSync, but cannot see Atomics.wait. The guard itself captures and replaces
+  Bun.sleepSync behind ast-grep-ignore comments. One variant per language, as in the shared rules:
+  this one, -javascript and -tsx.
+files:
+  - 'tests/**'
+rule:
+  kind: member_expression
+  any:
+    - pattern: Atomics.wait
+    - pattern: Bun.sleepSync
+---
+id: no-test-blocking-wait-javascript
+language: javascript
+severity: error
+message: Blocks on the real clock. Use jest.useFakeTimers(), or wait on an event.
+files:
+  - 'tests/**'
+rule:
+  kind: member_expression
+  any:
+    - pattern: Atomics.wait
+    - pattern: Bun.sleepSync
+---
+id: no-test-blocking-wait-tsx
+language: tsx
+severity: error
+message: Blocks on the real clock. Use jest.useFakeTimers(), or wait on an event.
+files:
+  - 'tests/**'
+rule:
+  kind: member_expression
+  any:
+    - pattern: Atomics.wait
+    - pattern: Bun.sleepSync

@@ -17,6 +17,13 @@ jobs:
         with:
           bun-version: 1.4.3
 
+      # `bun run lint` runs Oxlint under Node, and its JS plugins need Node ^20.19 or >= 22.12,
+      # so pin it rather than inherit the runner image default.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Install dependencies
         run: bun install
 

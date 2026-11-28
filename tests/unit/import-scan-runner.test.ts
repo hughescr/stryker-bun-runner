@@ -219,12 +219,13 @@ async function failureOf(report: Promise<ImportScanReport>): Promise<string | nu
     return failure;
 }
 
-/* eslint-disable unicorn/prefer-event-target -- it stands in for a ChildProcess, which is an EventEmitter with EventEmitter streams */
-/** A child process the test drives by hand. */
+/** A child process the test drives by hand. It stands in for a ChildProcess, which is an EventEmitter with EventEmitter streams. */
+// eslint-disable-next-line unicorn/prefer-event-target -- a ChildProcess stand-in (see above)
 class FakeChild extends EventEmitter {
+    // eslint-disable-next-line unicorn/prefer-event-target -- a ChildProcess stream stand-in
     readonly stdout = Object.assign(new EventEmitter(), { destroy: mock(() => undefined), unref: mock(() => undefined) });
+    // eslint-disable-next-line unicorn/prefer-event-target -- a ChildProcess stream stand-in
     readonly stderr = Object.assign(new EventEmitter(), { destroy: mock(() => undefined), unref: mock(() => undefined) });
-    /* eslint-enable unicorn/prefer-event-target -- end of the stand-ins */
     readonly kill = mock((_signal?: NodeJS.Signals) => true);
     readonly unref = mock(() => undefined);
 
@@ -833,6 +834,7 @@ describe('runImportScan', () => {
 
     it('is dynamic, without starting bun, when the work directory is not private', async () => {
         await mkdir(workDir);
+        // ast-grep-ignore: file-permissions -- deliberately unsafe: the input under test
         await chmod(workDir, 0o777);
 
         const report = await runImportScan(input, { bunPath: 'bun', workDir, scriptPath: '/x.js' });
