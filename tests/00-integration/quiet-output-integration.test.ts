@@ -392,15 +392,16 @@ describe('mutant-run verdicts through a real BunTestRunner', () => {
         expect(await mutantRun('noise', [id('b1'), id('b2')])).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [id('b2')], nrOfTests: 1 });
     }, 60_000);
 
-    test('a test file fails to load: Killed with an empty killedBy', async () => {
-        expect(await mutantRun('load', undefined)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [], nrOfTests: 1 });
+    // With passing tests hidden, only bun's summary can show that no test ran; killedBy names the file's tests only then.
+    test('a test file fails to load and no other test runs: Killed by that file\'s tests', async () => {
+        expect(await mutantRun('load', [id('c1')])).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [id('c1')], nrOfTests: 1 });
     }, 60_000);
 
-    test('a test file fails to load, without bail: Killed with an empty killedBy', async () => {
+    test('a test file fails to load while other files\' tests pass, without bail: Killed with an empty killedBy', async () => {
         expect(await mutantRun('load', undefined, { disableBail: true })).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [], nrOfTests: 12 });
     }, 60_000);
 
-    test('a describe body throws: Killed with an empty killedBy', async () => {
+    test('a describe body throws while other files\' tests pass: Killed with an empty killedBy', async () => {
         expect(await mutantRun('describe', undefined)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [], nrOfTests: 11 });
     }, 60_000);
 

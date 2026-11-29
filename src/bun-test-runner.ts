@@ -131,6 +131,7 @@ import { DRAIN_ACK_ABSOLUTE_CEILING_MS, DRAIN_ACK_SILENCE_TIMEOUT_MS, DrainHands
 import { findDryRunDataLoss, type CoverageKeyCounts, type DryRunCompletenessFacts } from './dry-run-completeness.js';
 import { InspectorClient, type InspectorCloseInfo } from './inspector/index.js';
 import type { TestInfo } from './inspector/types.js';
+import { creditLoadFailures, indexTestIdsByFile, parseTestIdsByFile, TEST_ID_FILE_SEPARATOR } from './load-failure-killers.js';
 import type { StrykerBunOptions } from './options.js';
 import { parseBunTestOutput, type ParsedTestResults } from './parsers/console-parser.js';
 import { describeUnhandledErrors } from './parsers/unhandled-errors.js';
@@ -358,6 +359,15 @@ interface RegistryFileV2 {
      * alphabetical file order.
      */
     testFileDurations?:   [string, number][]
+    /**
+     * The ids of each test file's tests that ran in the dry run (project-relative file, the id
+     * prefix, → its ids; see indexTestIdsByFile), so every worker can credit a test file that
+     * failed to load in a mutant run with its tests (see creditFilesThatFailedToLoad). Optional
+     * and additive, like testFileDurations: without it (or with one parseTestIdsByFile rejects: a
+     * malformed entry, a file listed twice, an id cachedTestNames lacks or that does not start with
+     * its file) such a kill keeps an empty killedBy.
+     */
+    testIdsByFile?:       [string, string[]][]
     /**
      * Which test files' tests executed which mutants in the dry run, static mutants
      * included (see TestFileCoverage): a table of project-relative test files, and per
@@ -609,13 +619,6 @@ const MAX_DRY_RUN_FAILURE_TESTS_LISTED = 20;
  * Keeps dry-run log output bounded when many tests leak fire-and-forget work.
  */
 const MAX_COVERAGE_BLEED_WARNINGS = 25;
-
-/**
- * Separator between the project-file prefix and the test's own name inside a
- * test id — see buildProjectFileTestName, which is the only thing that builds
- * one. Kept here so resolveCoveringTestFiles splits on exactly what was joined.
- */
-const TEST_ID_FILE_SEPARATOR = ' > ';
 
 /**
  * Per test file, the sum of its tests' durations (ms). The file is the id's prefix
@@ -888,6 +891,13 @@ export class BunTestRunner implements TestRunner {
      * ascending order of it; undefined when neither had any, and the order is then left alone.
      */
     private testFileDurations?:           Map<string, number>;
+    /**
+     * The ids of each test file's tests that ran in the dry run (project-relative file → ids; see
+     * indexTestIdsByFile), from this worker's dry run or the shared registry; undefined when
+     * neither had a usable one. Credits a test file that failed to load in a mutant run with its
+     * tests (see creditFilesThatFailedToLoad).
+     */
+    private testIdsByFile?:               Map<string, string[]>;
     /**
      * Which test files' tests executed which mutants in the dry run, from this worker's dry
      * run or the shared registry; undefined when neither had any. Ranks a static mutant's
@@ -1891,6 +1901,7 @@ export class BunTestRunner implements TestRunner {
                 this.strykerTestFiles = { cwd: process.cwd(), files: selectedFiles };
             }
             this.testFileDurations = parseTestFileDurations(parsed.testFileDurations);
+            this.testIdsByFile = parseTestIdsByFile(parsed.testIdsByFile, this.cachedTestNames);
             this.setTestFileCoverage(TestFileCoverage.fromJson(parsed.mutantTestFiles));
             // Both optional and additive, like the fields above; correctStrykerTimeout checks the correction where it is used.
             // With coverageAnalysis 'off' neither is read: its dry run does no extra work to take off
@@ -3603,6 +3614,7 @@ export class BunTestRunner implements TestRunner {
         this.testNameIndex = testNameIndex;
         this.testFileDurations = sumDurationsByFile(tests);
         this.logger.debug('Recorded dry-run durations for %d test file(s) to order mutant runs cheapest-first', this.testFileDurations.size);
+        this.testIdsByFile = indexTestIdsByFile(tests);
         this.setTestFileCoverage(testFileCoverage);
         this.timeoutCorrectionMs = campaignInput?.timeoutCorrectionMs;
         if(campaignInput !== undefined) {
@@ -3611,7 +3623,7 @@ export class BunTestRunner implements TestRunner {
         // No witness, on this worker either, until the files it needs are written.
         this.campaign = undefined;
         try {
-            const indexes = { cachedTestNames: this.cachedTestNames, baseNameIndex: this.baseNameIndex, testNameIndex, testFileDurations: this.testFileDurations };
+            const indexes = { cachedTestNames: this.cachedTestNames, baseNameIndex: this.baseNameIndex, testNameIndex, testFileDurations: this.testFileDurations, testIdsByFile: this.testIdsByFile };
             await this.writeRegistry(indexes, testFileCoverage, campaignInput);
             return undefined;
         } catch (error) {
@@ -3658,6 +3670,7 @@ export class BunTestRunner implements TestRunner {
             readonly baseNameIndex:     ReadonlyMap<string, string[]>
             readonly testNameIndex:     ReadonlyMap<string, string>
             readonly testFileDurations: ReadonlyMap<string, number>
+            readonly testIdsByFile:     ReadonlyMap<string, string[]>
         },
         testFileCoverage: TestFileCoverage | undefined,
         campaignInput: CampaignInput | undefined
@@ -3679,6 +3692,7 @@ export class BunTestRunner implements TestRunner {
             // Omitted (JSON drops undefined) when Stryker selected no files.
             testFiles:           this.selectedTestFilesFor(process.cwd()),
             testFileDurations:   [...indexes.testFileDurations.entries()],
+            testIdsByFile:       [...indexes.testIdsByFile.entries()],
             // Omitted when the dry run collected no per-test coverage.
             mutantTestFiles:     testFileCoverage?.toJSON(),
             // Both omitted for a run with failing tests.
@@ -4173,12 +4187,12 @@ export class BunTestRunner implements TestRunner {
                 );
                 return this.executeMutantRun(ctx, undefined);
             }
-            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, options.activeMutant.id);
+            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, testFiles, options.activeMutant.id);
         }
 
         // Exit code 0 means every selected test passed, provided bun got as far as its summary.
         if(!parsed.summaryPrinted) {
-            return this.classifyEarlyCleanExit(result, parsed, localRegistry, localBaseIndex, options.activeMutant.id);
+            return this.classifyEarlyCleanExit(result, parsed, localRegistry, localBaseIndex, testFiles, options.activeMutant.id);
         }
         return {
             status:    MutantRunStatus.Survived,
@@ -4260,6 +4274,8 @@ export class BunTestRunner implements TestRunner {
         parsed:         Pick<ParsedTestResults, 'tests' | 'totalTests' | 'failed' | 'summaryErrors'>,
         localRegistry:  Set<string>,
         localBaseIndex: Map<string, string[]>,
+        /** The test files the run handed bun (undefined: none, bun found them itself); see creditFilesThatFailedToLoad. */
+        testFiles:      readonly string[] | undefined,
         mutantId:       string,
         /** Set for a run that exited 0 before bun's summary: see classifyEarlyCleanExit. */
         earlyExit = false
@@ -4287,7 +4303,7 @@ export class BunTestRunner implements TestRunner {
             }
         }
 
-        const killedBy = this.resolveKilledBy(rawFailedNames, localRegistry, localBaseIndex, mutantId);
+        const killedBy = this.killersOf(rawFailedNames, result, testFiles, localRegistry, localBaseIndex, mutantId);
 
         // Signal death with failing tests reported, but none attributable: still no evidence the
         // mutant (rather than the crash) caused it. Error, not an unattributable Killed.
@@ -4305,8 +4321,9 @@ export class BunTestRunner implements TestRunner {
             return this.buildEarlyExitErrorResult(result, mutantId, `the ${rawFailedNames.length} failing test(s) it reported could not be attributed to a known test`);
         }
 
-        // Genuinely unattributable kill (unparseable Bun output, or every failed
-        // name dropped as unresolvable by resolveKilledBy): emit an EMPTY killedBy.
+        // Genuinely unattributable kill (unparseable Bun output, every failed name
+        // dropped as unresolvable by resolveKilledBy, or an error outside any test that
+        // creditFilesThatFailedToLoad cannot pin on a file): emit an EMPTY killedBy.
         // Never 'unknown' or a raw name — any value outside the dry-run id space
         // is written verbatim into the incremental report, orphans against the
         // test registry, and permanently prevents reuse of this mutant's verdict.
@@ -4373,7 +4390,9 @@ export class BunTestRunner implements TestRunner {
    * Classify a non-zero, non-signal, non-timeout mutant run in which no
    * individual test reported a failure. Returns an Error result when there is
    * no evidence the mutant was detected, or null to let the caller score it
-   * Killed (with an empty killedBy, since no single test failed).
+   * Killed (no single test failed, so killedBy holds the selected tests of the
+   * test files that failed to load when they can be told for certain, and is
+   * otherwise empty: see creditFilesThatFailedToLoad).
    *
    * Killed needs evidence that the suite failed, and bun's summary is that
    * evidence: a non-zero ' N fail' (or 'Bailed out after N failures') or
@@ -4487,10 +4506,11 @@ export class BunTestRunner implements TestRunner {
         parsed:         Pick<ParsedTestResults, 'tests' | 'totalTests' | 'failed' | 'summaryErrors'>,
         localRegistry:  Set<string>,
         localBaseIndex: Map<string, string[]>,
+        testFiles:      readonly string[] | undefined,
         mutantId:       string
     ): MutantRunResult {
         if(parsed.tests.some(test => test.status === 'failed')) {
-            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, mutantId, true);
+            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, testFiles, mutantId, true);
         }
         return this.buildEarlyExitErrorResult(result, mutantId, 'no test reported a failure');
     }
@@ -5055,6 +5075,68 @@ export class BunTestRunner implements TestRunner {
 
         this.warnUnresolvedKilledBy(unresolved, mutantId);
         return [...killedBySet];
+    }
+
+    /**
+   * A Killed run's killedBy: its failing tests (see resolveKilledBy), or, when no
+   * test failed (a non-zero exit with a fail or error count: see
+   * classifyRunWithoutFailedTest), the tests of the test files bun reported
+   * failing to load, when they can be told (see creditFilesThatFailedToLoad).
+   */
+    private killersOf(
+        rawFailedNames: string[],
+        result:         { stdout: string, stderr: string },
+        testFiles:      readonly string[] | undefined,
+        localRegistry:  Set<string>,
+        localBaseIndex: Map<string, string[]>,
+        mutantId:       string
+    ): string[] {
+        return rawFailedNames.length === 0
+            ? this.creditFilesThatFailedToLoad(result, testFiles, localRegistry, mutantId)
+            : this.resolveKilledBy(rawFailedNames, localRegistry, localBaseIndex, mutantId);
+    }
+
+    /**
+   * killedBy for a run in which no test failed but bun reported a failure (see
+   * classifyRunWithoutFailedTest): the selected tests of each test file that bun
+   * printed an "Unhandled error between tests" block right below the header of,
+   * when bun's summary shows that no test ran at all (see creditLoadFailures for
+   * every condition). The file is the header's, not a stack frame's: a load
+   * failure's frames name the module that threw. The header must name exactly one
+   * of the files this spawn handed bun (`testFiles`), so a file outside the run (a
+   * file Stryker's testFiles option left out, say) is never credited, and a spawn
+   * that handed bun no list credits nothing.
+   *
+   * Selected means the mutant's covering tests when it has any (localRegistry),
+   * also on a full-suite fallback: that run loaded more files than Stryker planned
+   * for, and crediting only the planned tests keeps killedBy within the covering
+   * set. Without covering tests (a static mutant, coverageAnalysis 'off' or 'all',
+   * a run of Stryker's testFiles) every test of the file that ran in the dry run is
+   * selected.
+   *
+   * Every id comes from testIdsByFile, so each is a dry-run TestResult.id (see
+   * resolveKilledBy for why nothing else may be). When nothing is credited the
+   * caller warns as for any other unattributable kill.
+   */
+    private creditFilesThatFailedToLoad(
+        result:        { stdout: string, stderr: string },
+        testFiles:     readonly string[] | undefined,
+        localRegistry: ReadonlySet<string>,
+        mutantId:      string
+    ): string[] {
+        const credit = creditLoadFailures({
+            stdout:   result.stdout,
+            stderr:   result.stderr,
+            testFiles,
+            cwd:      process.cwd(),
+            byFile:   this.testIdsByFile,
+            covering: localRegistry,
+        });
+        if(credit.killedBy.length > 0) {
+            // Stryker disable next-line StringLiteral: diagnostic logging message
+            this.logger.debug('Mutant %s: no test ran, and %d test file(s) failed to load (%s); killedBy holds their %d selected test(s)', mutantId, credit.files.length, credit.files.join(', '), credit.killedBy.length);
+        }
+        return credit.killedBy;
     }
 
     /**

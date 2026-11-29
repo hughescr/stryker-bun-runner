@@ -445,7 +445,7 @@ type CountWord = 'pass' | 'skip' | 'todo' | 'fail' | 'error';
  * print (bun prints the skip, pending-test and error lines only when their
  * count is not 0).
  */
-interface BunSummary extends Record<CountWord, number> {
+export interface BunSummary extends Record<CountWord, number> {
     /** The `N` of the `Ran N tests` line, when there is one. */
     ran:     number | undefined
     /** The `N` of the `Bailed out after N failures` line, when there is one. */
@@ -492,7 +492,7 @@ interface BunSummary extends Record<CountWord, number> {
  * space of the pass and fail lines but between the space and the digit of the
  * others.
  */
-function readBunSummary(output: string): BunSummary {
+export function readBunSummary(output: string): BunSummary {
     const lines = stripAnsi(output).split('\n');
     // Stryker disable next-line ArithmeticOperator: equivalent: both searches from lastIndex run without stopAtBlank, and an index past the end reads undefined, which RAN_LINE and PASS_LINE test as "undefined" and never match
     const lastIndex = lines.length - 1;

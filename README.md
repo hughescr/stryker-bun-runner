@@ -1153,8 +1153,15 @@ More: [Mutant runs](docs/internals.md#mutant-runs), [the dry run in detail](docs
 
 ### How results are scored
 
-- **Killed** when a test fails, or when a test file fails to load because of the mutant (bun reports
-  a failure count but no failing test).
+- **Killed** when a test fails, or when bun reports an error outside any test (a test file that
+  fails to load, a describe body or a hook that throws) with a failure or error count but no
+  failing test. `killedBy` lists the failing tests. With no failing test it lists the selected
+  tests of each file that failed to load only when bun's summary shows that no test ran at all
+  (passing tests are hidden in mutant runs, so nothing else shows whose tests ran), and the error
+  was printed right below the header of one of the files the run handed bun; otherwise it is empty
+  and the mutant re-runs on every incremental run. Stryker reuses a Killed result while at least
+  one test in `killedBy` is unchanged; it does not track a test file's top-level code or its
+  imports, so an edit there alone does not make it re-run the mutant. `--force` re-runs everything.
 - **Survived** when every selected test passes and bun finishes the run (prints its summary).
 - **Timeout** when the hit limit is exceeded, the time limit is reached, or `bun.maxChildRss` is
   exceeded.
@@ -1425,7 +1432,7 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
 | `Mutant <id>: inconclusive timeout, scoring as Error rather than Timeout` | A full-suite fallback did not finish within the time Stryker sized for the covering tests. | Raise Stryker's `timeoutMS` or `timeoutFactor`. |
 | `Mutant <id>: --test-name-pattern matched 0 tests` | The mutant changed a test's name (often an interpolated `it.each` title); the runner retries with the full suite. | Usually nothing; spot-check that the mutant changes a title. |
 | `no exact-name registry available` or `missing from exact-name registry` | A worker could not match test ids to bun's exact names; tests whose titles contain ` > ` may have been skipped in that run. | Check for an earlier `Failed to write dryRun registry file` warning; re-run. |
-| `could not be resolved to dry-run test ids` or `no killing test identifiable — emitting empty killedBy` | A killed mutant whose killing test is unknown; it re-runs on every incremental run. | Usually a test whose output imitates bun's; harmless otherwise. |
+| `could not be resolved to dry-run test ids` or `no killing test identifiable — emitting empty killedBy` | A killed mutant whose killing test is unknown; it re-runs on every incremental run. Either a failing test's name matched no dry-run test, or bun reported an error outside any test and no failing test, and the runner could not tell for certain which file's tests it stopped: another test passed in the same run, or the error was not printed right below the header of one file the run handed bun. | Usually harmless: expected for a mutant that stops one file loading in a run where other files' tests pass, or that makes a describe body or hook throw. |
 | `bun test child exceeded maxChildRss` | A run went over `bun.maxChildRss`; scored Timeout. | Expected for runaway mutants; raise the limit if many hit it. |
 | `stryker-bun-runner: <file> was present in bun's module cache in this mutant run (mutant <id>, tests: <tests>) when the mutant first executed, and the dry run neither imported it before the tests nor saw it load.` ..., then Stryker stops with `Unexpected error occurred while running Stryker` and exit code 1 | A test loaded a mutated file that the dry run left out (a package loaded it, say), or replaced it with `mock.module()`. The runner stops the whole Stryker run, which saves no final report and no incremental file. | See [If a mutant run stops the campaign](#if-a-mutant-run-stops-the-campaign). |
 | `A mutant run could not use its watch list (<problem>), so it could not check for files the dry run missed; its result stands.` | The runner could not read the list of mutated files that the dry run left out, so this mutant run could not check whether a test loaded one of them. | Check the temporary directory; re-run if it recurs. |

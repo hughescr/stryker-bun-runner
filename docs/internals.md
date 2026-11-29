@@ -321,7 +321,8 @@ first execution (0.03 to 0.09 ms for 17 files, about 1.3 ms for 5,000).
 | What happened in the mutant run | Result |
 |---|---|
 | One or more tests failed and could be matched to dry-run tests | **Killed**, `killedBy` lists them |
-| A test file failed to load: bun printed `# Unhandled error between tests` and a non-zero fail or error count (` 1 fail`, ` 1 error`, `Bailed out after 1 failure`), but no failing test | **Killed**, empty `killedBy` |
+| No failing test, but a non-zero fail or error count (` 1 fail`, ` 1 error`, `Bailed out after 1 failure`): bun printed an error outside any test (`# Unhandled error between tests`), from a test file that failed to load, a describe body or a hook that threw, or a rejection nothing caught. Bun's summary shows that no test ran, and the block was printed right below the header of one file the run handed bun | **Killed**, `killedBy` lists that file's selected dry-run tests (see *Who killed a mutant that stopped a file loading* below) |
+| The same, but some test ran (passed) in the run, or no block can be pinned on one file of the run, or no selected dry-run test belongs to the file | **Killed**, empty `killedBy` (warned) |
 | Tests failed but none could be matched to a dry-run test | **Killed**, empty `killedBy` (warned) |
 | Every selected test passed: exit 0 and bun printed its summary | **Survived** |
 | Exit 0 with no summary (a test, hook or module called `process.exit(0)`), after a failing test that matches a dry-run test was reported (possible without bail) | **Killed**, `killedBy` lists the failing tests |
@@ -365,6 +366,70 @@ so the load failure came from the mutant. Stryker's jest and vitest runners scor
 that fails to load the same way. The residual risk is a test file that only loads after some
 other file has run: a targeted run passes bun only the covering tests' files, so such a file fails
 here and not in the dry run. That is a test-isolation defect, as it would be under jest.
+
+**Who killed a mutant that stopped a file loading.** No test fails when a file cannot load, so
+there is no failing test to name in `killedBy`. A wrong entry is worse than none: on an
+incremental run Stryker reuses a Killed result while at least one test in its `killedBy` is
+unchanged. So the runner names tests only when the output proves which file's tests the mutant
+stopped, and otherwise leaves `killedBy` empty.
+
+Bun prints such an error as an `# Unhandled error between tests` block, but the block is not
+specific to a file that failed to load: a `describe` body that throws beside a test that still
+passes, or a rejection an `afterAll` hook leaves behind after the file's tests passed, print the
+same block. Mutant runs hide passing tests (`onlyFailures`), so no line says which file's tests
+ran; only bun's summary counts do, and they are for the whole run. Measured on bun 1.4.5, the
+runner credits a block's file when all of these hold:
+
+- **No test ran.** Without bail: ` 0 pass`, a `Ran N tests` count equal to the skip, pending and
+  fail counts together, and no more fails than blocks (each file that fails to load counts one).
+  With bail bun prints no counts: `Ran N tests` must equal the `Bailed out after K failures`
+  count, so the run counted nothing but the failure that stopped it (a skipped test before it
+  counts too, and then nothing is credited).
+- **The block names one file of the run.** The last line before it that is not blank is a file
+  header (`tests/a.test.ts:`, also with GitHub Actions' `::group::` prefix), and since the block
+  before it nothing else looks like a header: bun prints a file's header the first time the file
+  prints anything, so a block a file prints before anything else comes right below its header,
+  while a file that logged first, or a test that printed another file's header, leaves the block
+  unattributed. The header, resolved against the child's working directory, must equal exactly
+  one of the files this spawn handed bun, its dry-run key (the path with any Stryker sandbox
+  prefix stripped) must name that same file, and no other of them may share the key. A file
+  outside the run (one Stryker's
+  `testFiles` option left out), a file below a directory entry of `bun.testFiles`, and every
+  file of a spawn that handed bun no list (an auto-discovered list over the argv budget) get no
+  credit. Nothing carries over from one block to the next.
+
+A credited file's selected tests go into `killedBy`, the file's that imported the mutated module
+through a barrel included:
+
+- with covering tests, those of them that belong to the file. A full-suite fallback (a pattern
+  too long for the command line, or the retry of one that matched nothing) runs more tests than
+  Stryker planned, and still credits only the covering tests, so `killedBy` never names a test
+  that was not meant to run;
+- without covering tests (a static mutant, `coverageAnalysis` `'all'` or `'off'`, a run of
+  Stryker's `testFiles`), every test of the file that ran in the dry run.
+
+In practice credit goes to a targeted run in which every covering file fails to load (one file,
+or several without bail; with bail, the first file bun ran, when it failed before any test ran),
+and to a static run with bail whose first file fails to load. A run in which some other file's
+tests pass gets none.
+
+The dry run records which of its test ids belong to which test file (skipped tests left out) and
+shares the list through the registry; each id in `killedBy` comes from that list, so it is always
+a dry-run test id. A file whose tests' ids do not all start with the file's own path is left out
+of the list, and a worker that reads the list from the registry rejects all of it when an entry is
+malformed, a file is listed twice, or an id is unknown or does not start with its file.
+
+What crediting the file's tests does and does not buy: Stryker reuses the Killed result while at
+least one credited test is unchanged, and re-runs the mutant once none is, as for any other kill. It does not track a test file's top-level code
+or its imports, so an edit there, outside any test body, does not by itself make Stryker re-run
+the mutant; `--force` re-runs everything. One case the checks above cannot tell apart, and that is
+accepted: an asynchronous error that one file starts and that is raised while the next file is
+loading is printed under the next file's header, and bun then registers none of that file's tests.
+That file's tests did not run, so when no other test ran either it is credited.
+
+When nothing can be credited `killedBy` stays empty and the runner warns
+`no killing test identifiable`; such a mutant runs again on every incremental run. A signal death
+or an early exit 0 with no failing test is Error whatever blocks bun printed (see the table above).
 
 **Why crashes are Error.** A signal death or a failed spawn is not evidence that a test caught the
 mutant, so it scores Killed only when a failing test was reported and matched to a known test.

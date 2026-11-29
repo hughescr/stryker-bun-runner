@@ -1622,7 +1622,7 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
 
             expect(result.status).toBe(DryRunStatus.Complete);
             const stored = registry()!;
-            expect(Object.keys(stored).toSorted((a, b) => a.localeCompare(b))).toEqual(['baseNameIndex', 'cachedTestNames', 'mutantTestFiles', 'testFileDurations', 'testNameIndex', 'version', 'writtenAt']);
+            expect(Object.keys(stored).toSorted((a, b) => a.localeCompare(b))).toEqual(['baseNameIndex', 'cachedTestNames', 'mutantTestFiles', 'testFileDurations', 'testIdsByFile', 'testNameIndex', 'version', 'writtenAt']);
             expect([...written.keys()].filter(file => file.includes('watch-list'))).toEqual([]);
             expect(removeSpy).not.toHaveBeenCalledWith(path.join(RUN_DIR, 'abort-marker.json'));
         });

@@ -137,34 +137,97 @@ function buildBlock(printed: readonly string[], headerFile: string | undefined):
     };
 }
 
+/** One block's place in the output: the lines printed between the block before it (or the start) and its marker, and its own lines. */
+interface BlockSpan {
+    /** The lines after the previous block's closing rule (or from the start of the output) up to this block's marker. */
+    before: readonly string[]
+    /** The block's lines, after its marker and rule, up to its closing rule (or to where bun was cut off). */
+    body:   readonly string[]
+}
+
 /**
- * The "# Unhandled error between tests" blocks in a child's stderr, in the
- * order bun printed them. Colour codes are stripped, and inspector URLs and
- * the given secrets redacted, first. A block is bun's marker line at column zero
- * with bun's full-width rule right below it, up to the next such rule; text that
- * merely looks like it (an indented marker, a bare marker, a short dashed line
- * inside an error message) is not framing. A block bun was cut off in ends at the
- * next block or the end of the output.
+ * Where the "# Unhandled error between tests" blocks of a child's stderr are, in print order. Colour codes are
+ * stripped, and inspector URLs and the given secrets redacted, first. A block is bun's marker line at column zero
+ * with bun's full-width rule right below it, up to the next such rule; text that merely looks like it (an indented
+ * marker, a bare marker, a short dashed line inside an error message) is not framing. A block bun was cut off in
+ * ends at the next block or the end of the output.
  */
-export function parseUnhandledErrorBlocks(stderr: string, secrets: readonly string[] = []): UnhandledErrorBlock[] {
+function blockSpans(stderr: string, secrets: readonly string[]): BlockSpan[] {
     const lines = cleanDiagnosticText(stderr, secrets).split(/\r?\n/).map(line => line.trimEnd());
     const starts = lines.flatMap((line, i) => (line === BLOCK_MARKER && lines[i + 1] === BLOCK_RULE ? [i] : []));
-    const blocks: UnhandledErrorBlock[] = [];
-    let headerFile: string | undefined;
-    // The lines before this index have been looked at for a file header: those between one block and the next
-    // (a header printed inside a block's own lines does not count).
+    const spans: BlockSpan[] = [];
+    // The lines before this index belong to an earlier block, or to the lines before one: a header printed inside a
+    // block's own lines is not printed between blocks.
     let scanned = 0;
     for(const [n, start] of starts.entries()) {
-        for(const line of lines.slice(scanned, start)) {
-            headerFile = FILE_HEADER_RE.exec(line)?.[1] ?? headerFile;
-        }
         // The block's lines follow its marker and rule, up to the closing rule, or to the next block's marker (or the end) when bun was cut off.
         const following = lines.slice(start + 2, starts[n + 1] ?? lines.length);
         const closingRule = following.indexOf(BLOCK_RULE);
-        blocks.push(buildBlock(closingRule === -1 ? following : following.slice(0, closingRule), headerFile));
+        spans.push({ before: lines.slice(scanned, start), body: closingRule === -1 ? following : following.slice(0, closingRule) });
         scanned = closingRule === -1 ? start + 2 + following.length : start + 2 + closingRule + 1;
     }
-    return blocks;
+    return spans;
+}
+
+/**
+ * The "# Unhandled error between tests" blocks in a child's stderr, in the
+ * order bun printed them (see {@link blockSpans} for what a block is). A block's
+ * `headerFile` is the last file header printed before it, between blocks: it
+ * carries over to later blocks until another header is printed.
+ */
+export function parseUnhandledErrorBlocks(stderr: string, secrets: readonly string[] = []): UnhandledErrorBlock[] {
+    let headerFile: string | undefined;
+    return blockSpans(stderr, secrets).map(({ before, body }) => {
+        for(const line of before) {
+            headerFile = FILE_HEADER_RE.exec(line)?.[1] ?? headerFile;
+        }
+        return buildBlock(body, headerFile);
+    });
+}
+
+/**
+ * What a line names when it is the header of a file of the run: that file, `null` when it could be the header of
+ * more than one, or undefined when it is the header of none.
+ */
+export type RunFileOfHeader = (line: string) => string | null | undefined;
+
+/**
+ * For each "# Unhandled error between tests" block, in the order {@link parseUnhandledErrorBlocks} returns them,
+ * the file of the run the header right above it names, when nothing between it and the block before (or the start
+ * of the output) could make that uncertain; undefined otherwise. Unlike `headerFile`, nothing carries over from one
+ * block to the next.
+ *
+ * Measured on bun 1.4.5: bun prints a file's header (`tests/b.test.js:`) the first time the file prints anything
+ * (with onlyFailures, a passing file that prints nothing gets none), so a block a file prints before anything else
+ * comes right below its header, with only blank lines between. A test's `console.*` output also makes bun print the
+ * header first, and then shares the stream, so output can put a line shaped like any header anywhere after it. So
+ * a block's file is the one its header names only when, in the lines since the block before it:
+ *
+ * - the last line that is not blank is a header that names exactly one file of the run (see `runFileOf`), and
+ * - every line shaped like a header (a header of a file of the run, or a line {@link FILE_HEADER_RE} matches) names
+ *   that same file.
+ *
+ * A block printed after other output of its file, after another file's header, or with no header of its own since
+ * the block before it (a second block of the same file, or the header of a file `runFileOf` does not recognise) gets
+ * undefined.
+ *
+ * @param runFileOf - The file of the run a line is the header of (see {@link RunFileOfHeader})
+ */
+export function blockHeaderFiles(stderr: string, runFileOf: RunFileOfHeader, secrets: readonly string[] = []): (string | undefined)[] {
+    return blockSpans(stderr, secrets).map(({ before }) => {
+        const printed = before.filter(line => line !== '');
+        const last = printed.at(-1);
+        const file = last === undefined ? undefined : runFileOf(last);
+        if(typeof file !== 'string') {
+            return undefined;
+        }
+        return printed.every((line) => {
+            const named = runFileOf(line);
+            return named === file || (named === undefined && !FILE_HEADER_RE.test(line));
+        })
+            ? file
+            : undefined;
+    });
 }
 
 const isSnippetLine = (line: string): boolean => SNIPPET_LINE_RE.test(line) || SNIPPET_CARET_RE.test(line);
