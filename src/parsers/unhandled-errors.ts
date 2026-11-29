@@ -22,7 +22,7 @@
  * then later blocks, each time with an explicit note.
  */
 
-import { cleanDiagnosticText, redactSecrets } from '../utils/redact-secrets.js';
+import { cleanDiagnosticText, redactSecrets, stripAnsiForDiagnostics } from '../utils/redact-secrets.js';
 import { TEST_FILE_SUFFIX_PATTERN, TEST_FILE_SUFFIX_RE } from '../utils/test-name-pattern.js';
 
 /** How many blocks a message shows at most; the rest are only counted. */
@@ -146,14 +146,15 @@ interface BlockSpan {
 }
 
 /**
- * Where the "# Unhandled error between tests" blocks of a child's stderr are, in print order. Colour codes are
- * stripped, and inspector URLs and the given secrets redacted, first. A block is bun's marker line at column zero
+ * Where the "# Unhandled error between tests" blocks of a child's output are, in print order. `text` is taken as
+ * it is, so the caller has already stripped what it must not match (colour codes, see
+ * {@link stripAnsiForDiagnostics}) and redacted what it must not show. A block is bun's marker line at column zero
  * with bun's full-width rule right below it, up to the next such rule; text that merely looks like it (an indented
  * marker, a bare marker, a short dashed line inside an error message) is not framing. A block bun was cut off in
  * ends at the next block or the end of the output.
  */
-function blockSpans(stderr: string, secrets: readonly string[]): BlockSpan[] {
-    const lines = cleanDiagnosticText(stderr, secrets).split(/\r?\n/).map(line => line.trimEnd());
+function blockSpans(text: string): BlockSpan[] {
+    const lines = text.split(/\r?\n/).map(line => line.trimEnd());
     const starts = lines.flatMap((line, i) => (line === BLOCK_MARKER && lines[i + 1] === BLOCK_RULE ? [i] : []));
     const spans: BlockSpan[] = [];
     // The lines before this index belong to an earlier block, or to the lines before one: a header printed inside a
@@ -171,13 +172,15 @@ function blockSpans(stderr: string, secrets: readonly string[]): BlockSpan[] {
 
 /**
  * The "# Unhandled error between tests" blocks in a child's stderr, in the
- * order bun printed them (see {@link blockSpans} for what a block is). A block's
- * `headerFile` is the last file header printed before it, between blocks: it
- * carries over to later blocks until another header is printed.
+ * order bun printed them (see {@link blockSpans} for what a block is). The text is
+ * cleaned first ({@link cleanDiagnosticText}: colour codes stripped, inspector URLs
+ * and the given secrets redacted). A block's `headerFile` is the last file header
+ * printed before it, between blocks: it carries over to later blocks until another
+ * header is printed.
  */
 export function parseUnhandledErrorBlocks(stderr: string, secrets: readonly string[] = []): UnhandledErrorBlock[] {
     let headerFile: string | undefined;
-    return blockSpans(stderr, secrets).map(({ before, body }) => {
+    return blockSpans(cleanDiagnosticText(stderr, secrets)).map(({ before, body }) => {
         for(const line of before) {
             headerFile = FILE_HEADER_RE.exec(line)?.[1] ?? headerFile;
         }
@@ -211,10 +214,12 @@ export type RunFileOfHeader = (line: string) => string | null | undefined;
  * the block before it (a second block of the same file, or the header of a file `runFileOf` does not recognise) gets
  * undefined.
  *
+ * Only colour codes are stripped from `stderr` (see {@link stripAnsiForDiagnostics}); nothing here shows its text, so nothing is redacted.
+ *
  * @param runFileOf - The file of the run a line is the header of (see {@link RunFileOfHeader})
  */
-export function blockHeaderFiles(stderr: string, runFileOf: RunFileOfHeader, secrets: readonly string[] = []): (string | undefined)[] {
-    return blockSpans(stderr, secrets).map(({ before }) => {
+export function blockHeaderFiles(stderr: string, runFileOf: RunFileOfHeader): (string | undefined)[] {
+    return blockSpans(stripAnsiForDiagnostics(stderr)).map(({ before }) => {
         const printed = before.filter(line => line !== '');
         const last = printed.at(-1);
         const file = last === undefined ? undefined : runFileOf(last);

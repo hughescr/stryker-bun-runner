@@ -73,8 +73,18 @@ describe('parseTestIdsByFile', () => {
         ['an id under a file it does not start with', [[ALPHA, [id(ALPHA, 'a1'), id(BETA, 'b1')]]]],
         ['a file listed twice', [[ALPHA, [id(ALPHA, 'a1')]], [ALPHA, [id(ALPHA, 'a2')]]]],
         ['an id the registry does not know', [[ALPHA, [id(ALPHA, 'gone')]]]],
+        ['an entry whose file is not a string', [[42, []]]],
     ])('rejects the whole field for %s', (_label, value) => {
         expect(parseTestIdsByFile(value, known)).toBeUndefined();
+    });
+
+    it.each([
+        ['an id that is not a string beside ids that are', [[ALPHA, [id(ALPHA, 'a1'), 7]]]],
+        ['only an id that is not a string', [[ALPHA, [7]]]],
+    ])('rejects the whole field for %s, even when a corrupt registry lists that id among its test names', (_label, value) => {
+        const corrupt = new Set<unknown>([...known, 7]) as ReadonlySet<string>;
+
+        expect(parseTestIdsByFile(value, corrupt)).toBeUndefined();
     });
 });
 
@@ -95,6 +105,17 @@ describe('runFileResolver', () => {
         expect(fileOf(`${BETA}:`)).toBeUndefined();
         expect(fileOf(':')).toBeUndefined();
         expect(fileOf('Expected:')).toBeUndefined();
+    });
+
+    it('names nothing for a spawned file\'s name followed by a character other than the colon', () => {
+        expect(runFileResolver([ALPHA], CWD)(`${ALPHA};`)).toBeUndefined();
+    });
+
+    it('names nothing for a header with an empty name, which would resolve to the working directory a directory entry stands for', () => {
+        const fileOf = runFileResolver(['.'], CWD);
+
+        expect(fileOf(':')).toBeUndefined();
+        expect(fileOf('::group:::')).toBeUndefined();
     });
 
     it('names no file below a directory entry: only listed files are known to be the run\'s', () => {
@@ -143,12 +164,17 @@ describe('blockHeaderFiles', () => {
         expect(headersOf(block('tests/b:bad.test.ts'))).toEqual([path.join(CWD, 'tests/b:bad.test.ts')]);
     });
 
+    it('names the file when output that is no header comes before its header', () => {
+        expect(headersOf(['some earlier output', '', `${ALPHA}:`, '', '# Unhandled error between tests', RULE, 'error: x', RULE])).toEqual([path.join(CWD, ALPHA)]);
+    });
+
     it.each([
         ['another spawned file\'s header and output before it (the header in effect for parseUnhandledErrorBlocks)', ['', `${ALPHA}:`, 'alpha logs', ...block('tests/b:bad.test.ts')]],
         ['output of the file between its header and the block', ['', `${ALPHA}:`, 'loading alpha', '', '# Unhandled error between tests', RULE, 'error: x', RULE]],
         ['a header bun prints for no file of the run right above it', ['', `${ALPHA}:`, '', 'tests/unknown-spec.ts:', '', '# Unhandled error between tests', RULE, 'error: x', RULE]],
         ['a header of another spawned file printed after bun\'s own', ['', `${BETA}:`, `${ALPHA}:`, '', '# Unhandled error between tests', RULE, 'error: x', RULE]],
         ['a header of another spawned file printed before bun\'s own', ['', `${ALPHA}:`, `${BETA}:`, '', '# Unhandled error between tests', RULE, 'error: x', RULE]],
+        ['the header of a spawned file with no test-file shape printed before bun\'s own', ['', 'tests/b:bad.test.ts:', `${ALPHA}:`, '', '# Unhandled error between tests', RULE, 'error: x', RULE]],
         ['a test-file-shaped header of a file outside the run printed before bun\'s own', ['', 'tests/other.test.ts:', `${BETA}:`, '', '# Unhandled error between tests', RULE, 'error: x', RULE]],
     ])('names nothing for %s', (_label, lines) => {
         expect(headersOf(lines)).toEqual([undefined]);
@@ -177,6 +203,7 @@ describe('noTestRan', () => {
         ['more fails than blocks', summary(' 0 pass', ' 2 fail', ' 1 error', 'Ran 2 tests across 2 files.'), 1],
         ['a count that does not add up to the Ran line', summary(' 0 pass', ' 1 fail', ' 1 error', 'Ran 2 tests across 2 files.'), 1],
         ['no Ran line', summary(' 0 pass', ' 1 fail', ' 1 error'), 1],
+        ['a pass count that the Ran line does not count', summary(' 1 pass', ' 1 fail', ' 1 error', 'Ran 1 test across 1 file.'), 1],
     ])('is false for %s', (_label, output, blocks) => {
         expect(noTestRan(output, blocks)).toBe(false);
     });
@@ -198,6 +225,7 @@ describe('creditLoadFailures', () => {
         ['no index', { byFile: undefined }],
         ['a file list without the file', { testFiles: [BETA] }],
         ['no covering test of the file', { covering: new Set([id(BETA, 'b1')]) }],
+        ['an index without the file', { byFile: new Map([[BETA, [id(BETA, 'b1')]]]) }],
     ])('credits nothing with %s', (_label, change) => {
         expect(creditLoadFailures({ ...run, ...change })).toEqual({ killedBy: [], files: [] });
     });

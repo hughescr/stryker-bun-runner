@@ -151,13 +151,11 @@ function dryRunKey(file: string, cwd: string): string {
  * stopped the run. Without bail, ` 0 pass` and an N equal to the skip, pending and fail counts
  * together, and no more fails than blocks (each file that fails to load counts one fail), since a
  * test that failed would have printed a `(fail)` line. Measured on bun 1.4.5, with onlyFailures
- * and with and without a --test-name-pattern (N leaves out tests the pattern filtered out).
+ * and with and without a --test-name-pattern (N leaves out tests the pattern filtered out). A
+ * summary with no Ran line has no N to equal either count, so no test is shown to have not run.
  */
 export function noTestRan(output: string, blockCount: number): boolean {
     const summary = readBunSummary(output);
-    if(summary.ran === undefined) {
-        return false;
-    }
     if(summary.bailed !== undefined) {
         return summary.ran === summary.bailed;
     }
@@ -198,11 +196,11 @@ const NO_CREDIT: LoadFailureCredit = { killedBy: [], files: [] };
  */
 export function creditLoadFailures(run: LoadFailureRun): LoadFailureCredit {
     const { byFile, testFiles, cwd, covering } = run;
-    if(byFile === undefined || testFiles === undefined || testFiles.length === 0) {
+    if(byFile === undefined || testFiles === undefined) {
         return NO_CREDIT;
     }
     const headers = blockHeaderFiles(run.stderr, runFileResolver(testFiles, cwd));
-    if(headers.length === 0 || !noTestRan(`${run.stdout}\n${run.stderr}`, headers.length)) {
+    if(!noTestRan(`${run.stdout}\n${run.stderr}`, headers.length)) {
         return NO_CREDIT;
     }
     const killedBy = new Set<string>();

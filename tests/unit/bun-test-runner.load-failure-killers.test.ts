@@ -463,6 +463,9 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
 
                 expect(await mutantRun(runner, undefined)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
                 expect(unattributedWarns()).toHaveLength(1);
+                expect((mockLogger.debug as ReturnType<typeof mock>).mock.calls.map(call => call[0])).not.toContain(
+                    'Mutant %s: no test ran, and %d test file(s) failed to load (%s); killedBy holds their %d selected test(s)'
+                );
             });
         });
 
