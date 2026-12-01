@@ -131,13 +131,13 @@ import { DRAIN_ACK_ABSOLUTE_CEILING_MS, DRAIN_ACK_SILENCE_TIMEOUT_MS, DrainHands
 import { findDryRunDataLoss, type CoverageKeyCounts, type DryRunCompletenessFacts } from './dry-run-completeness.js';
 import { InspectorClient, type InspectorCloseInfo } from './inspector/index.js';
 import type { TestInfo } from './inspector/types.js';
-import { creditLoadFailures, indexTestIdsByFile, parseTestIdsByFile, TEST_ID_FILE_SEPARATOR } from './load-failure-killers.js';
+import { beyondCapText, confirmationTimeout, controlNotRun, creditAfterDisposal, creditFromSoloRuns, creditLoadFailures, indexTestIdsByFile, isCacheableControl, judgeControlRun, judgeSoloRun, parseTestIdsByFile, soloNotRun, TEST_ID_FILE_SEPARATOR, withControl, type ControlVerdict, type LoadFailureCandidate, type LoadFailureCredit, type SoloConfirmation, type SoloResult, type SoloVerdict } from './load-failure-killers.js';
 import type { StrykerBunOptions } from './options.js';
-import { parseBunTestOutput, type ParsedTestResults } from './parsers/console-parser.js';
+import { headWithSummary, parseBunTestOutput, type ParsedTestResults } from './parsers/console-parser.js';
 import { describeUnhandledErrors } from './parsers/unhandled-errors.js';
 import { runBunTests, STDIO_CLOSE_GRACE_MS, type BunProcessResult } from './process-runner.js';
 import { createWorkerProfiler, mutantRunScope, profileInspectorHandlers, type RunProfile, type WorkerProfiler } from './run-profile.js';
-import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, readBunfigForScan, expandTestFileEntries, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery, saveDryRunOutput, errorText, redactSecrets, cleanDiagnosticText, escapeControlCharacters, resolveAgainstProject, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
+import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, readBunfigForScan, expandTestFileEntries, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, testNamePatternSelector, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery, saveDryRunOutput, errorText, redactSecrets, cleanDiagnosticText, escapeControlCharacters, resolveAgainstProject, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
 import { stripAnsi } from './utils/strip-ansi.js';
 
 /**
@@ -789,6 +789,19 @@ function emptyMutantRunCounts(): Record<MutantRunStatus, number> {
 }
 
 /**
+ * A Killed run's failure message when no failing test carried one: the first 1,000 characters of
+ * bun's stderr. For a kill with no failing test (`failedNames` empty: an error outside any test) or
+ * none identified (`killedBy` empty), followed by bun's summary lines when that cuts them off
+ * (headWithSummary), since they say how the run ended; an ordinary kill's failing test is in the
+ * head, which is left as bun printed it.
+ */
+function killedFallbackMessage(result: { exitCode: number | null, stderr: string }, failedNames: readonly string[], killedBy: readonly string[]): string {
+    const stderr = stripAnsi(result.stderr).trim();
+    const unattributed = failedNames.length === 0 || killedBy.length === 0;
+    return `Tests failed with exit code ${result.exitCode}: ${unattributed ? headWithSummary(stderr, 1000) : stderr.slice(0, 1000)}`;
+}
+
+/**
  * A fresh secret for one bun child's hit-limit sentinel (see
  * formatHitLimitSentinel in preload-logic.ts): 128 random bits as hex, so it is
  * unguessable and needs no escaping in {@link readReportedHitCount}'s pattern.
@@ -857,6 +870,42 @@ interface MutantRunContext {
     sourceCoverage?:   ReadonlyMap<string, number>
     /** The run's timing profile; set only when profiling is on (see src/run-profile.ts). */
     profile?:          RunProfile
+}
+
+/**
+ * What differs between the spawns of one mutant run: its own (and its zero-match retry), the run
+ * of one file alone, and that file's control run with no mutant (see BunTestRunner.runFileAlone).
+ */
+interface MutantSpawn {
+    /** The mutant the child runs with; undefined for a control run, which runs none. */
+    readonly activeMutant:          string | undefined
+    /** The child's time limit in ms, from one read of the clock (see runBunTests' timeout). */
+    readonly timeout:               number
+    readonly testNamePattern:       string | undefined
+    readonly testFiles:             string[] | undefined
+    readonly hitLimit:              number | undefined
+    readonly hitLimitToken:         string
+    readonly watchList:             string | undefined
+    readonly profile:               RunProfile | undefined
+    readonly onMemoryLimitExceeded: (rssBytes: number) => void
+}
+
+/** Runs one file of a mutant run alone, with the same mutant, and judges it (see BunTestRunner.runFileAlone). */
+type RunFileAlone = (candidate: LoadFailureCandidate) => Promise<SoloVerdict>;
+
+/** What crediting a load failure needs from the spawn whose output is judged (see creditFilesThatFailedToLoad). */
+interface LoadFailureSpawn {
+    /** Runs one of the spawn's files alone with the same mutant and pattern. */
+    readonly runAlone: RunFileAlone
+    /** The test ids the spawn's --test-name-pattern certainly selects; undefined when it had none. */
+    readonly selects:  ((id: string) => boolean) | undefined
+}
+
+/** A Killed run's killedBy, and, when it is empty, why. */
+interface Killers {
+    readonly killedBy: string[]
+    /** Why no killing test was identified; set when killedBy is empty. */
+    readonly refusal?: string
 }
 
 /**
@@ -1010,6 +1059,19 @@ export class BunTestRunner implements TestRunner {
    * "Orphan prevention" in docs/internals.md.
    */
     private currentAbortController?: AbortController;
+
+    /**
+     * Set when dispose() begins, and cleared by init(): from then on no run of a file alone (nor a
+     * control run) is started, since dispose() is removing the preload and bunfig they use.
+     */
+    private disposing = false;
+
+    /**
+     * The control runs' conclusive verdicts (see judgeControlRun and isCacheableControl), for the
+     * life of this runner, by controlRunKey: a control run has no mutant, so its outcome for a
+     * file and test-name pattern is the same for every mutant, and each costs one spawn per worker.
+     */
+    private readonly controlVerdicts = new Map<string, ControlVerdict>();
 
     /**
    * The drain handshake's silence bound (see src/drain-handshake.ts). Not an
@@ -1636,6 +1698,8 @@ export class BunTestRunner implements TestRunner {
     public async init(): Promise<void> {
         // Stryker disable next-line StringLiteral: logging message only
         this.logger.debug('BunTestRunner init starting...');
+        // A runner Stryker re-inits after dispose() (sandbox rotation, maxTestRunnerReuse) runs mutants again.
+        this.disposing = false;
 
         // Reject bunArgs that fight the runner's own flags (concurrency, test selection, ...)
         // before doing any work — a loud config error beats silently wrong mutant scores.
@@ -4083,12 +4147,8 @@ export class BunTestRunner implements TestRunner {
         testNamePattern:    string | undefined,
         coveringTestFiles?: string[]
     ): Promise<MutantRunResult> {
-        const { options, bunfigPath, localRegistry, localBaseIndex } = ctx;
+        const { options, localRegistry, localBaseIndex } = ctx;
         this.countFullSuiteFallback(testNamePattern, ctx.coveringTestCount);
-        // Tracked on `this` so dispose() can kill an orphaned child if this runner
-        // is disposed while a mutant run is still in flight — mirrors dryRun().
-        const abortController = new AbortController();
-        this.currentAbortController = abortController;
         // Per spawn, so neither a retry nor a later run can accept another child's report.
         const hitLimitToken = newHitLimitToken();
         const guards = this.mutantRunGuards(options);
@@ -4101,46 +4161,39 @@ export class BunTestRunner implements TestRunner {
         const ordered = this.orderForMutantRun(ctx.testFileScope ?? (testNamePattern === undefined ? this.effectiveTestFiles : (coveringTestFiles ?? this.effectiveTestFiles)), ctx);
         const testFiles = this.fitTestFiles(ordered, ctx.testFileScope === undefined ? this.explicitTestFilesSource(process.cwd()) : 'Stryker\'s testFiles option');
         ctx.profile?.setScope(mutantRunScope(ctx.testFileScope !== undefined, testNamePattern, ctx.coveringTestCount));
-        let result;
-        try {
-            result = await runBunTests({
-                bunPath:               this.bunPath,
-                // The 1 ms floor only matters once the deadline has passed (a retry after a slow first spawn).
-                timeout:               Math.max(1, ctx.deadline - Date.now()),
-                env:                   this.env,
-                bunArgs:               this.mutantBunArgs, // No --randomize/--seed: see stripRandomizeArgs
-                bunfigPath,
-                activeMutant:          options.activeMutant.id,
-                hitLimit:              guards.hitLimit, // Arms the instrumenter's infinite-loop protection in the preload
-                hitLimitToken, // The preload signs its hit-limit report with it; see readReportedHitCount
-                watchList:             guards.watchList, // The witness's files, signed with the same token; see enforceWitness
-                bail:                  !options.disableBail, // Bail on first failure unless Stryker's disableBail is set
-                sequentialMode:        true,            // Match dryRun's serialized execution for deterministic results
-                preloadScript:         this.preloadScriptPath, // Needed to set globalThis.__stryker__.activeMutant
-                testNamePattern, // undefined → no filter → full suite (current behaviour)
-                testFiles,
-                signal:                abortController.signal,
-                smol:                  this.smol,
-                maxChildRss:           this.maxChildRss,
-                rssCheckIntervalMs:    this.rssCheckIntervalMs,
-                maxSpawnDepth:         this.maxSpawnDepth,
-                onMemoryLimitExceeded: (rssBytes: number) => {
-                    this.mutantWarnings.warn(
-                        MUTANT_WARN_KIND.memoryLimit,
-                        options.activeMutant.id,
-                        'bun test child exceeded maxChildRss (%d bytes observed) during mutant run %s — killing and reporting as a timeout for this mutant',
-                        rssBytes,
-                        options.activeMutant.id
-                    );
+        const result = await this.spawnMutantChild(ctx, {
+            activeMutant:          options.activeMutant.id,
+            // The 1 ms floor only matters once the deadline has passed (a retry after a slow first spawn).
+            timeout:               Math.max(1, ctx.deadline - Date.now()),
+            testNamePattern, // undefined → no filter → full suite (current behaviour)
+            testFiles,
+            hitLimit:              guards.hitLimit, // Arms the instrumenter's infinite-loop protection in the preload
+            hitLimitToken, // The preload signs its hit-limit report with it; see readReportedHitCount
+            watchList:             guards.watchList, // The witness's files, signed with the same token; see enforceWitness
+            profile:               ctx.profile,
+            onMemoryLimitExceeded: (rssBytes: number) => {
+                this.mutantWarnings.warn(
+                    MUTANT_WARN_KIND.memoryLimit,
+                    options.activeMutant.id,
+                    'bun test child exceeded maxChildRss (%d bytes observed) during mutant run %s — killing and reporting as a timeout for this mutant',
+                    rssBytes,
+                    options.activeMutant.id
+                );
+            },
+        });
+        // A file that failed to load in a run where other tests may have run is run alone with the same pattern, and
+        // only the tests that pattern certainly selects can be credited (see creditFilesThatFailedToLoad).
+        // The pattern is compiled only for a run that gets that far, once.
+        let selector: ((id: string) => boolean) | undefined;
+        const loadFailures: LoadFailureSpawn = {
+            runAlone: candidate => this.runFileAlone(candidate, ctx, testNamePattern),
+            selects:  testNamePattern === undefined
+                ? undefined
+                : (id) => {
+                    selector ??= testNamePatternSelector(testNamePattern, this.testNameIndex);
+                    return selector(id);
                 },
-                profile: ctx.profile,
-            });
-        } finally {
-            // Stryker disable next-line ConditionalExpression,EqualityOperator,BlockStatement: clears the in-flight tracking so dispose() doesn't abort a stale/already-finished controller; covered by 'clears currentAbortController after mutantRun completes'
-            if(this.currentAbortController === abortController) {
-                this.currentAbortController = undefined;
-            }
-        }
+        };
 
         // Before any verdict of the child's own: a watched file loaded before the mutant ran stops the campaign.
         await this.enforceWitness(result.stderr, hitLimitToken, ctx, testNamePattern);
@@ -4187,17 +4240,171 @@ export class BunTestRunner implements TestRunner {
                 );
                 return this.executeMutantRun(ctx, undefined);
             }
-            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, testFiles, options.activeMutant.id);
+            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, testFiles, options.activeMutant.id, loadFailures);
         }
 
         // Exit code 0 means every selected test passed, provided bun got as far as its summary.
         if(!parsed.summaryPrinted) {
-            return this.classifyEarlyCleanExit(result, parsed, localRegistry, localBaseIndex, testFiles, options.activeMutant.id);
+            return this.classifyEarlyCleanExit(result, parsed, localRegistry, localBaseIndex, testFiles, options.activeMutant.id, loadFailures);
         }
         return {
             status:    MutantRunStatus.Survived,
             nrOfTests: parsed.totalTests,
         };
+    }
+
+    /**
+     * Spawn one `bun test` child of a mutant run, and wait for it. Every spawn of a mutant run comes
+     * through here, so each gets the same environment (its preload variables aside: see
+     * buildChildEnv), bun arguments, mutant-run bunfig, preload, sequential mode, bail setting and
+     * memory limit, and is killed at its `spawn.timeout` (runBunTests: SIGTERM, then SIGKILL). The
+     * child's abort controller is tracked on `this` while it runs, so dispose() kills a child still
+     * in flight, as for dryRun().
+     */
+    private async spawnMutantChild(ctx: MutantRunContext, spawn: MutantSpawn): Promise<BunProcessResult> {
+        const { options } = ctx;
+        const abortController = new AbortController();
+        this.currentAbortController = abortController;
+        try {
+            return await runBunTests({
+                bunPath:               this.bunPath,
+                timeout:               spawn.timeout,
+                env:                   this.env,
+                bunArgs:               this.mutantBunArgs, // No --randomize/--seed: see stripRandomizeArgs
+                bunfigPath:            ctx.bunfigPath,
+                activeMutant:          spawn.activeMutant,
+                hitLimit:              spawn.hitLimit,
+                hitLimitToken:         spawn.hitLimitToken,
+                watchList:             spawn.watchList,
+                bail:                  !options.disableBail, // Bail on first failure unless Stryker's disableBail is set
+                sequentialMode:        true,            // Match dryRun's serialized execution for deterministic results
+                preloadScript:         this.preloadScriptPath, // Needed to set globalThis.__stryker__.activeMutant
+                testNamePattern:       spawn.testNamePattern,
+                testFiles:             spawn.testFiles,
+                signal:                abortController.signal,
+                smol:                  this.smol,
+                maxChildRss:           this.maxChildRss,
+                rssCheckIntervalMs:    this.rssCheckIntervalMs,
+                maxSpawnDepth:         this.maxSpawnDepth,
+                onMemoryLimitExceeded: spawn.onMemoryLimitExceeded,
+                profile:               spawn.profile,
+            });
+        } finally {
+            // Stryker disable next-line ConditionalExpression,EqualityOperator,BlockStatement: clears the in-flight tracking so dispose() doesn't abort a stale/already-finished controller; covered by 'clears currentAbortController after mutantRun completes'
+            if(this.currentAbortController === abortController) {
+                this.currentAbortController = undefined;
+            }
+        }
+    }
+
+    /**
+     * Run one file of a mutant run alone, with the same mutant and the same test-name pattern as the
+     * spawn that printed its error block, and judge whether it failed to load (see judgeSoloRun);
+     * when it did, run it alone once more with no mutant (the control run: see runControl) and
+     * confirm it only when that run shows the file loading (see withControl). A control verdict
+     * already known for the file and pattern is used instead of a control run, and one that says
+     * the file fails to load alone without the mutant spares the run alone too.
+     *
+     * The spawn is the mutant run's own (spawnMutantChild), with the same hit limit, killed by
+     * dispose(); it has no witness, which the run itself already passed, so it can add attribution
+     * but never change the run's verdict. Its time limit leaves room for its whole termination
+     * before the mutant run's deadline (see confirmationTimeout), from one read of the clock, and
+     * nothing is spawned when that room is not there or once dispose() has begun. It reports to no
+     * profile.
+     */
+    private async runFileAlone(candidate: LoadFailureCandidate, ctx: MutantRunContext, testNamePattern: string | undefined): Promise<SoloVerdict> {
+        const mutantId = ctx.options.activeMutant.id;
+        const key = this.controlRunKey(candidate, ctx, testNamePattern);
+        const known = this.controlVerdicts.get(key);
+        if(known?.outcome === 'fails') {
+            const why = `its control run alone without the mutant, made for an earlier mutant, ${known.shown}, so a load failure alone would not be this mutant's`;
+            // Stryker disable next-line StringLiteral: diagnostic logging message
+            this.logger.debug('Mutant %s: not re-run alone, %s: %s', mutantId, candidate.file, why);
+            return soloNotRun(why);
+        }
+        const solo = await this.spawnAlone(candidate, ctx, testNamePattern, mutantId);
+        const control = solo.confirmed ? known ?? await this.runControl(candidate, ctx, testNamePattern, key) : undefined;
+        const verdict = control === undefined ? solo : withControl(solo, control);
+        // Stryker disable next-line StringLiteral: diagnostic logging message
+        this.logger.debug('Mutant %s: re-run alone, %s %s', mutantId, candidate.file, verdict.confirmed ? 'failed to load and no test ran, and it loads alone without the mutant' : verdict.shown);
+        return verdict;
+    }
+
+    /** The run of `candidate`'s file alone with the mutant, judged (see runFileAlone). */
+    private async spawnAlone(candidate: LoadFailureCandidate, ctx: MutantRunContext, testNamePattern: string | undefined, mutantId: string): Promise<SoloVerdict> {
+        if(this.disposing) {
+            return soloNotRun('the runner is being disposed');
+        }
+        const budget = confirmationTimeout(ctx.deadline, Date.now());
+        if(budget.notRun !== undefined) {
+            return soloNotRun(budget.notRun);
+        }
+        const hitLimitToken = newHitLimitToken();
+        const result = await this.spawnMutantChild(ctx, {
+            activeMutant:          mutantId,
+            timeout:               budget.timeout,
+            testNamePattern,
+            testFiles:             [candidate.path],
+            hitLimit:              this.mutantRunGuards(ctx.options).hitLimit,
+            hitLimitToken,
+            watchList:             undefined,
+            profile:               undefined,
+            onMemoryLimitExceeded: (rssBytes: number) => {
+                // Stryker disable next-line StringLiteral: diagnostic logging message
+                this.logger.debug('Mutant %s: the run of %s alone exceeded maxChildRss (%d bytes observed); killing it', mutantId, candidate.file, rssBytes);
+            },
+        });
+        const parsed = parseBunTestOutput(result.stdout, result.stderr, [candidate.path]);
+        return judgeSoloRun(candidate, {
+            ...result,
+            hitLimitReached: readReportedHitCount(result.stderr, hitLimitToken) !== undefined,
+            failedTests:     parsed.tests.filter(test => test.status === 'failed').length,
+        }, process.cwd());
+    }
+
+    /**
+     * The control run of `candidate`'s file: alone, with NO mutant active, and otherwise spawned
+     * as its run alone was (same pattern, bail setting, bunfig, preload, memory limit; no hit limit,
+     * which counts the mutant's hits, and no witness), within the same deadline rule, and never
+     * once dispose() has begun. Its verdict (see judgeControlRun) is kept under `key` when it does
+     * not depend on this mutant run (isCacheableControl), and dispose() has not begun meanwhile.
+     */
+    private async runControl(candidate: LoadFailureCandidate, ctx: MutantRunContext, testNamePattern: string | undefined, key: string): Promise<ControlVerdict> {
+        if(this.disposing) {
+            return controlNotRun('the runner is being disposed');
+        }
+        const budget = confirmationTimeout(ctx.deadline, Date.now());
+        if(budget.notRun !== undefined) {
+            return controlNotRun(budget.notRun);
+        }
+        const result = await this.spawnMutantChild(ctx, {
+            activeMutant:          undefined,
+            timeout:               budget.timeout,
+            testNamePattern,
+            testFiles:             [candidate.path],
+            hitLimit:              undefined,
+            hitLimitToken:         newHitLimitToken(),
+            watchList:             undefined,
+            profile:               undefined,
+            onMemoryLimitExceeded: (rssBytes: number) => {
+                // Stryker disable next-line StringLiteral: diagnostic logging message
+                this.logger.debug('The control run of %s alone without a mutant exceeded maxChildRss (%d bytes observed); killing it', candidate.file, rssBytes);
+            },
+        });
+        const verdict = judgeControlRun(candidate, result, process.cwd());
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- dispose() can begin while the control run is in flight; TypeScript keeps the narrowing from the check above across the await
+        if(isCacheableControl(verdict) && !this.disposing) {
+            this.controlVerdicts.set(key, verdict);
+        }
+        return verdict;
+    }
+
+    /**
+     * What a control run's outcome depends on besides the runner's fixed settings: the child's
+     * working directory, the file, the test-name pattern, and the bail setting.
+     */
+    private controlRunKey(candidate: LoadFailureCandidate, ctx: MutantRunContext, testNamePattern: string | undefined): string {
+        return JSON.stringify([process.cwd(), candidate.path, testNamePattern ?? null, ctx.options.disableBail === true]);
     }
 
     /**
@@ -4269,7 +4476,7 @@ export class BunTestRunner implements TestRunner {
    * Build the MutantRunResult for a killed mutant (non-zero exit code).
    * Handles runtime error detection and killedBy resolution.
    */
-    private buildMutantKilledResult(
+    private async buildMutantKilledResult(
         result:         { exitCode: number | null, signal?: NodeJS.Signals | null, stdout: string, stderr: string },
         parsed:         Pick<ParsedTestResults, 'tests' | 'totalTests' | 'failed' | 'summaryErrors'>,
         localRegistry:  Set<string>,
@@ -4277,9 +4484,11 @@ export class BunTestRunner implements TestRunner {
         /** The test files the run handed bun (undefined: none, bun found them itself); see creditFilesThatFailedToLoad. */
         testFiles:      readonly string[] | undefined,
         mutantId:       string,
+        /** Runs one of those files alone with the same mutant, and what the spawn's pattern selects; see creditFilesThatFailedToLoad. */
+        loadFailures:   LoadFailureSpawn,
         /** Set for a run that exited 0 before bun's summary: see classifyEarlyCleanExit. */
         earlyExit = false
-    ): MutantRunResult {
+    ): Promise<MutantRunResult> {
         const rawFailedNames = parsed.tests
             .filter(test => test.status === 'failed')
             .map(test => normalizeTestName(test.name));
@@ -4303,7 +4512,7 @@ export class BunTestRunner implements TestRunner {
             }
         }
 
-        const killedBy = this.killersOf(rawFailedNames, result, testFiles, localRegistry, localBaseIndex, mutantId);
+        const { killedBy, refusal } = await this.killersOf(rawFailedNames, result, testFiles, localRegistry, localBaseIndex, mutantId, loadFailures);
 
         // Signal death with failing tests reported, but none attributable: still no evidence the
         // mutant (rather than the crash) caused it. Error, not an unattributable Killed.
@@ -4335,17 +4544,18 @@ export class BunTestRunner implements TestRunner {
             this.mutantWarnings.warn(
                 MUTANT_WARN_KIND.noKillerIdentified,
                 mutantId,
-                'Mutant %s: no killing test identifiable — emitting empty killedBy; '
+                'Mutant %s: no killing test identifiable — emitting empty killedBy (%s); '
                 + 'this mutant will re-run on every incremental run\n'
-                + 'exit=%s\n--- STDOUT (first 600 chars) ---\n%s\n'
-                + '--- STDERR (first 600 chars) ---\n%s',
+                + 'exit=%s\n--- STDOUT (first 600 chars, then bun\'s summary) ---\n%s\n'
+                + '--- STDERR (first 600 chars, then bun\'s summary) ---\n%s',
                 mutantId,
+                refusal,
                 String(result.exitCode),
                 // Stryker restore StringLiteral
-                // Stryker disable next-line MethodExpression,ConditionalExpression,LogicalOperator,StringLiteral: equivalent mutant — slice(0,600) and '(empty)' are diagnostic only
-                result.stdout.slice(0, 600) || '(empty)',
-                // Stryker disable next-line MethodExpression,ConditionalExpression,LogicalOperator,StringLiteral: equivalent mutant — slice(0,600) and '(empty)' are diagnostic only
-                result.stderr.slice(0, 600) || '(empty)'
+                // Stryker disable next-line MethodExpression,ConditionalExpression,LogicalOperator,StringLiteral: equivalent mutant — the head and '(empty)' are diagnostic only
+                headWithSummary(result.stdout, 600) || '(empty)',
+                // Stryker disable next-line MethodExpression,ConditionalExpression,LogicalOperator,StringLiteral: equivalent mutant — the head and '(empty)' are diagnostic only
+                headWithSummary(result.stderr, 600) || '(empty)'
             );
         }
 
@@ -4356,7 +4566,7 @@ export class BunTestRunner implements TestRunner {
             failureMessage: parsed.tests
                 .map(test => test.failureMessage)
                 .filter((msg): msg is string => !!msg)
-                .join('\n\n') || `Tests failed with exit code ${result.exitCode}: ${stripAnsi(result.stderr).trim().slice(0, 1000)}`,
+                .join('\n\n') || killedFallbackMessage(result, rawFailedNames, killedBy),
             nrOfTests: parsed.totalTests || 1,
         };
     }
@@ -4501,16 +4711,17 @@ export class BunTestRunner implements TestRunner {
    * pending, retried and `.only`-filtered tests change the count on healthy
    * runs, so a count lower than the selected tests proves nothing.
    */
-    private classifyEarlyCleanExit(
+    private async classifyEarlyCleanExit(
         result:         { exitCode: number | null, signal?: NodeJS.Signals | null, stdout: string, stderr: string, outputIncomplete?: true },
         parsed:         Pick<ParsedTestResults, 'tests' | 'totalTests' | 'failed' | 'summaryErrors'>,
         localRegistry:  Set<string>,
         localBaseIndex: Map<string, string[]>,
         testFiles:      readonly string[] | undefined,
-        mutantId:       string
-    ): MutantRunResult {
+        mutantId:       string,
+        loadFailures:   LoadFailureSpawn
+    ): Promise<MutantRunResult> {
         if(parsed.tests.some(test => test.status === 'failed')) {
-            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, testFiles, mutantId, true);
+            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, testFiles, mutantId, loadFailures, true);
         }
         return this.buildEarlyExitErrorResult(result, mutantId, 'no test reported a failure');
     }
@@ -5082,18 +5293,24 @@ export class BunTestRunner implements TestRunner {
    * test failed (a non-zero exit with a fail or error count: see
    * classifyRunWithoutFailedTest), the tests of the test files bun reported
    * failing to load, when they can be told (see creditFilesThatFailedToLoad).
+   * When killedBy is empty, `refusal` says why.
    */
-    private killersOf(
+    private async killersOf(
         rawFailedNames: string[],
         result:         { stdout: string, stderr: string },
         testFiles:      readonly string[] | undefined,
         localRegistry:  Set<string>,
         localBaseIndex: Map<string, string[]>,
-        mutantId:       string
-    ): string[] {
-        return rawFailedNames.length === 0
-            ? this.creditFilesThatFailedToLoad(result, testFiles, localRegistry, mutantId)
-            : this.resolveKilledBy(rawFailedNames, localRegistry, localBaseIndex, mutantId);
+        mutantId:       string,
+        loadFailures:   LoadFailureSpawn
+    ): Promise<Killers> {
+        if(rawFailedNames.length === 0) {
+            return this.creditFilesThatFailedToLoad(result, testFiles, localRegistry, mutantId, loadFailures);
+        }
+        return {
+            killedBy: this.resolveKilledBy(rawFailedNames, localRegistry, localBaseIndex, mutantId),
+            refusal:  `none of the ${rawFailedNames.length} failing test name(s) matched a dry-run test id`,
+        };
     }
 
     /**
@@ -5107,36 +5324,88 @@ export class BunTestRunner implements TestRunner {
    * file Stryker's testFiles option left out, say) is never credited, and a spawn
    * that handed bun no list credits nothing.
    *
+   * When the summary is all that refused that credit (other tests may have run
+   * beside the blocks: another file's passing tests, or the whole suite without
+   * bail), each such file with selected tests, up to MAX_SOLO_CONFIRMATIONS, is
+   * run alone with the same mutant (runAlone, one child at a time, within the
+   * mutant run's deadline), and a file is credited only when its run alone shows
+   * the same evidence (its own block, and no test that ran: see judgeSoloRun) and
+   * its control run alone with no mutant shows it loading (see judgeControlRun).
+   * A run with no blocks, no file list or no index, or whose blocks' files have no
+   * selected test, spawns nothing more, nor does a credit given directly.
+   *
    * Selected means the mutant's covering tests when it has any (localRegistry),
    * also on a full-suite fallback: that run loaded more files than Stryker planned
    * for, and crediting only the planned tests keeps killedBy within the covering
    * set. Without covering tests (a static mutant, coverageAnalysis 'off' or 'all',
    * a run of Stryker's testFiles) every test of the file that ran in the dry run is
-   * selected.
+   * selected. Either way, when the spawn had a --test-name-pattern, only the tests
+   * that pattern certainly selects (loadFailures.selects): a covering test it left
+   * out did not run, so it caught nothing. This holds for the direct credit and for
+   * the credit after a run alone (which has the same pattern) alike.
    *
    * Every id comes from testIdsByFile, so each is a dry-run TestResult.id (see
    * resolveKilledBy for why nothing else may be). When nothing is credited the
-   * caller warns as for any other unattributable kill.
+   * caller warns as for any other unattributable kill, with the refusal.
    */
-    private creditFilesThatFailedToLoad(
+    private async creditFilesThatFailedToLoad(
         result:        { stdout: string, stderr: string },
         testFiles:     readonly string[] | undefined,
         localRegistry: ReadonlySet<string>,
-        mutantId:      string
-    ): string[] {
-        const credit = creditLoadFailures({
+        mutantId:      string,
+        loadFailures:  LoadFailureSpawn
+    ): Promise<Killers> {
+        const direct = creditLoadFailures({
             stdout:   result.stdout,
             stderr:   result.stderr,
             testFiles,
             cwd:      process.cwd(),
             byFile:   this.testIdsByFile,
             covering: localRegistry,
+            selects:  loadFailures.selects,
         });
-        if(credit.killedBy.length > 0) {
+        if(direct.refusal === undefined) {
             // Stryker disable next-line StringLiteral: diagnostic logging message
-            this.logger.debug('Mutant %s: no test ran, and %d test file(s) failed to load (%s); killedBy holds their %d selected test(s)', mutantId, credit.files.length, credit.files.join(', '), credit.killedBy.length);
+            this.logger.debug('Mutant %s: no test ran, and %d test file(s) failed to load (%s); killedBy holds their %d selected test(s)', mutantId, direct.files.length, direct.files.join(', '), direct.killedBy.length);
+            return direct;
         }
-        return credit.killedBy;
+        return direct.confirm === undefined ? direct : this.confirmAlone(direct.refusal, direct.confirm, loadFailures.runAlone, mutantId);
+    }
+
+    /**
+     * Run each candidate of `confirmation` alone, one child at a time, and credit the ones whose
+     * run alone confirms that they failed to load (see creditFromSoloRuns). A run alone that throws
+     * or rejects (its spawn, say) confirms nothing, and the mutant run's own result stands. Once
+     * dispose() has begun, no further candidate is run and nothing is credited from this path
+     * (see creditAfterDisposal).
+     */
+    private async confirmAlone(refusal: string, confirmation: SoloConfirmation, runAlone: RunFileAlone, mutantId: string): Promise<LoadFailureCredit> {
+        const results: SoloResult[] = [];
+        for(const candidate of confirmation.candidates) {
+            if(this.disposing) {
+                break;
+            }
+            let verdict: SoloVerdict;
+            try {
+                // One child at a time, as every spawn of a mutant run: they share its deadline and the machine's memory.
+                // eslint-disable-next-line no-await-in-loop -- one at a time (see above)
+                verdict = await runAlone(candidate);
+            } catch (error) {
+                verdict = soloNotRun(`starting it or waiting for it failed (${errorText(error)})`);
+            }
+            results.push({ candidate, verdict });
+        }
+        if(this.disposing) {
+            // Stryker disable next-line StringLiteral: diagnostic logging message
+            this.logger.debug('Mutant %s: the runner is being disposed, so no file re-run alone is credited', mutantId);
+            return creditAfterDisposal(refusal);
+        }
+        const credit = creditFromSoloRuns(refusal, confirmation, results);
+        if(credit.refusal === undefined) {
+            // Stryker disable next-line StringLiteral: diagnostic logging message
+            this.logger.debug('Mutant %s: other tests may have run, and %d test file(s) failed to load with no test run when re-run alone (%s); killedBy holds their %d selected test(s)%s', mutantId, credit.files.length, credit.files.join(', '), credit.killedBy.length, beyondCapText(confirmation));
+        }
+        return credit;
     }
 
     /**
@@ -5213,6 +5482,8 @@ export class BunTestRunner implements TestRunner {
     public async dispose(): Promise<void> {
         // Stryker disable next-line StringLiteral: logging message only
         this.logger.debug('Disposing BunTestRunner');
+        // Before anything else: a mutant run still confirming a load failure starts no further run alone.
+        this.disposing = true;
 
         // Summaries first: a cleanup failure below must not swallow them.
         this.logMutantRunSummary();

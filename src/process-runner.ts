@@ -17,7 +17,7 @@ import { buildTestFileArgs } from './utils/test-file-args.js';
  * child hasn't exited. Shared by the timeout, AbortSignal, and memory-ceiling
  * kill paths so all three follow one consistent escalation policy.
  */
-const KILL_GRACE_PERIOD_MS = 500;
+export const KILL_GRACE_PERIOD_MS = 500;
 
 /**
  * How long (ms) to wait, once the child itself has exited, for its stdout and
@@ -30,6 +30,14 @@ const KILL_GRACE_PERIOD_MS = 500;
  * let go of the pipes under load.
  */
 export const STDIO_CLOSE_GRACE_MS = 4 * KILL_GRACE_PERIOD_MS;
+
+/**
+ * The longest {@link runBunTests} can take to resolve after its `timeout` fires (or its signal
+ * aborts): SIGTERM at once, SIGKILL {@link KILL_GRACE_PERIOD_MS} later for a child that outlives
+ * it, and then up to {@link STDIO_CLOSE_GRACE_MS} after the child's exit for its output to close.
+ * Only the reaping of a SIGKILLed child (milliseconds) is left out.
+ */
+export const TERMINATION_WORST_CASE_MS = KILL_GRACE_PERIOD_MS + STDIO_CLOSE_GRACE_MS;
 
 /**
  * The child's descriptor for its parent lifeline: the fourth entry of the
@@ -55,8 +63,8 @@ export const DEFAULT_MAX_SPAWN_DEPTH = 1;
 
 /**
  * Environment variable naming the file the opt-in run profile appends to (see
- * src/run-profile.ts). A profiled run removes it from its child's environment,
- * so a runner the suite itself drives does not append to the same file.
+ * src/run-profile.ts). Every child's environment goes without it, profiled or
+ * not, so a runner the suite itself drives never appends to the same file.
  */
 export const PROFILE_ENV = 'STRYKER_BUN_PROFILE';
 
@@ -555,9 +563,9 @@ function buildChildEnv(options: BunTestRunOptions, spawnDepth: number): Record<s
     env[SPAWN_DEPTH_ENV] = String(spawnDepth + 1);
     // The directory Stryker was started in belongs to Stryker's processes: a run nested in this child records its own.
     delete env[PROJECT_DIR_ENV];
-    if(options.profile) {
-        delete env[PROFILE_ENV];
-    }
+    // The profile file belongs to this runner's worker: a run nested in any child (one that is
+    // not profiled itself, such as a load failure's run alone, included) must not append to it.
+    delete env[PROFILE_ENV];
     // A profiled dry run's preload reports its own timings on stderr (see formatPreloadTimings).
     if(options.profile && options.syncPort) {
         env[PRELOAD_TIMINGS_ENV] = '1';

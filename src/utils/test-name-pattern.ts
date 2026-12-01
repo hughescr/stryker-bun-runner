@@ -63,6 +63,55 @@ function escapeRegex(str: string): string {
 }
 
 /**
+ * The name {@link buildTestNamePattern} puts in the pattern for `id` (before escaping), and
+ * whether it is certainly bun's own matching name for that test.
+ *
+ * Exact-name fast path: when the registry has Bun's raw matching name for this FULL id, it is
+ * used verbatim and the lossy reconstruction is skipped entirely — it never mangles a legitimate
+ * " > " inside a title because it never round-trips through that delimiter. Otherwise the name
+ * is reconstructed from the id, which is certain only when the reconstruction rewrote nothing
+ * but the file prefix: a collapsed " > " may have been part of a title, and a stripped " [N]"
+ * may have been the title's own text.
+ */
+function patternNameOf(id: string, testNameIndex: ReadonlyMap<string, string> | undefined): { readonly name: string, readonly certain: boolean } {
+    const exact = testNameIndex?.get(id);
+    if(exact !== undefined && exact.length > 0 && !exact.includes('\0')) {
+        return { name: exact, certain: true };
+    }
+
+    // Strip the leading file-path prefix when the first component ends in a
+    // recognised test-file extension.  The separator is " > ".
+    const firstSepIdx = id.indexOf(' > ');
+    // Stryker disable next-line ConditionalExpression,UnaryOperator: equivalent mutants — when firstSepIdx===-1 or ===1, id.slice(0,N) won't match TEST_FILE_SUFFIX_RE for realistic test IDs (path prefix is >1 char), so behavior is unchanged
+    // A recognised test-file suffix on the first path segment marks it as a file prefix.
+    const stripped: string = (firstSepIdx !== -1 && TEST_FILE_SUFFIX_RE.test(id.slice(0, firstSepIdx)))
+        ? id.slice(firstSepIdx + 3)
+        : id;
+
+    // Strip trailing " [N]" dedup suffix so both "foo [0]" and "foo [1]"
+    // collapse to a single "foo" alternative, then collapse " > " hierarchy
+    // separators to single spaces to match Bun's internal test-name format.
+    const name = stripped.replace(dedupSuffixRe, '').replaceAll(' > ', ' ');
+    return { name, certain: name === stripped };
+}
+
+/**
+ * Which test ids `pattern`, a --test-name-pattern {@link buildTestNamePattern} built, certainly
+ * selects: those whose bun matching name is known (see {@link patternNameOf}, with the same
+ * `testNameIndex` the pattern was built with) and matched by the pattern, as bun matches it (a
+ * regular expression without flags, tested against the name). An id whose name was reconstructed
+ * with a rewrite may be a test whose real name the pattern does not match, so it is not selected.
+ * The pattern is compiled once, for every id the returned test is asked about.
+ */
+export function testNamePatternSelector(pattern: string, testNameIndex?: ReadonlyMap<string, string>): (id: string) => boolean {
+    const compiled = new RegExp(pattern);
+    return (id) => {
+        const { name, certain } = patternNameOf(id, testNameIndex);
+        return certain && compiled.test(name);
+    };
+}
+
+/**
  * Convert an array of Stryker test IDs (from options.testFilter) into a
  * Bun --test-name-pattern regex string.
  *
@@ -106,36 +155,8 @@ export function buildTestNamePattern(testFilter: readonly string[], testNameInde
 
     const alternatives = new Set<string>();
     for(const id of testFilter) {
-        // Exact-name fast path: when the registry has Bun's raw matching name
-        // for this FULL id, use it verbatim (escaped) and skip the lossy
-        // reconstruction below entirely — it never mangles a legitimate " > "
-        // inside a title because it never round-trips through that delimiter.
-        const exact = testNameIndex?.get(id);
-        if(exact !== undefined && exact.length > 0 && !exact.includes('\0')) {
-            alternatives.add(escapeRegex(exact));
-            continue;
-        }
-
-        // Strip the leading file-path prefix when the first component ends in a
-        // recognised test-file extension.  The separator is " > ".
-        const firstSepIdx = id.indexOf(' > ');
-        // Stryker disable next-line ConditionalExpression,UnaryOperator: equivalent mutants — when firstSepIdx===-1 or ===1, id.slice(0,N) won't match TEST_FILE_SUFFIX_RE for realistic test IDs (path prefix is >1 char), so behavior is unchanged
-        // A recognised test-file suffix on the first path segment marks it as a file prefix.
-        let name: string = (firstSepIdx !== -1 && TEST_FILE_SUFFIX_RE.test(id.slice(0, firstSepIdx)))
-            ? id.slice(firstSepIdx + 3)
-            : id;
-
-        // Strip trailing " [N]" dedup suffix so both "foo [0]" and "foo [1]"
-        // collapse to a single "foo" alternative.
-        name = name.replace(dedupSuffixRe, '');
-
-        // Collapse " > " hierarchy separators to single spaces to match Bun's
-        // internal test-name format.
-        name = name.replaceAll(' > ', ' ');
-
-        // Escape regex metacharacters so the string is matched literally.
-        name = escapeRegex(name);
-
+        // Escape regex metacharacters so the name is matched literally.
+        const name = escapeRegex(patternNameOf(id, testNameIndex).name);
         if(name.length > 0) {
             alternatives.add(name);
         }

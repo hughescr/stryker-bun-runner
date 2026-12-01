@@ -7,28 +7,40 @@
  * incremental run Stryker reuses a Killed result while at least one of its killing tests is
  * unchanged. So a test file is credited only when all of these hold, and otherwise nothing is:
  *
- * - No test ran in the whole run ({@link noTestRan}). Mutant runs hide passing tests
- *   (onlyFailures), so nothing in the output says which file a passing test belonged to; bun's
- *   summary counts are the only evidence, and they are for the whole run. An
- *   `# Unhandled error between tests` block is not by itself evidence that a file failed to load:
- *   a describe body that throws beside a test that passes, or a rejection left behind by an
- *   afterAll hook, prints the same block.
  * - The block was printed right below the header of exactly one file this run handed bun
  *   ({@link runFileResolver}, {@link blockHeaderFiles}), and nothing since the block before it
  *   makes that uncertain.
  * - That file is the only file of the run the dry run names by that key, and the dry run indexed
- *   its tests (see {@link indexTestIdsByFile}).
+ *   its tests (see {@link indexTestIdsByFile}), of which at least one is selected: covering, and
+ *   certainly selected by the run's --test-name-pattern when it had one.
+ * - No test ran ({@link noTestRan}): in the whole run, or else in a run of that file alone with
+ *   the same mutant ({@link judgeSoloRun}), which the runner makes only when the whole run's
+ *   summary is all that refused the credit, and then only when a control run of the file alone
+ *   with no mutant shows that it loads ({@link judgeControlRun}). Mutant runs hide passing tests
+ *   (onlyFailures), so nothing in the output says which file a passing test belonged to; bun's
+ *   summary counts are the only evidence, and they are for the whole run. An
+ *   `# Unhandled error between tests` block is not by itself evidence that a file failed to load:
+ *   a describe body that throws beside a test that passes, or a rejection left behind by an
+ *   afterAll hook, prints the same block, and an asynchronous error that an earlier file started
+ *   can be raised while the next file loads, which prints it under the next file's header. Run
+ *   alone, the file can show neither another file's passing tests nor another file's errors, so
+ *   its block and a summary that counts no test that ran are its own. A file can still fail to
+ *   load alone for a reason of its own (it depends on setup an earlier file of the suite does);
+ *   when it loads alone without the mutant, the mutant is what stopped it.
  *
- * One case these do not catch, and that is accepted: an asynchronous error started by one file
- * that is raised while the next file is loading is printed under the next file's header, and bun
- * then registers none of that file's tests. Its tests did not run, so it is credited when no other
- * test ran either.
+ * One case these do not catch, and that is accepted: in a run in which no test ran at all, an
+ * asynchronous error started by one file that failed to load, raised while the next file is
+ * loading, is printed under the next file's header, and bun then registers none of that file's
+ * tests. Its tests did not run, so it is credited.
+ *
+ * {@link creditLoadFailures} says which condition refused the credit when nothing is credited.
  */
 
 import path from 'node:path';
 import { TestStatus, type FailedTestResult, type SkippedTestResult, type SuccessTestResult } from '@stryker-mutator/api/test-runner';
-import { readBunSummary } from './parsers/console-parser.js';
+import { bunSummaryLines, readBunSummary } from './parsers/console-parser.js';
 import { blockHeaderFiles, type RunFileOfHeader } from './parsers/unhandled-errors.js';
+import { KILL_GRACE_PERIOD_MS, TERMINATION_WORST_CASE_MS } from './process-runner.js';
 import { normalizeTestFilePath } from './utils/test-name.js';
 
 /**
@@ -162,12 +174,66 @@ export function noTestRan(output: string, blockCount: number): boolean {
     return summary.pass === 0 && summary.ran === summary.skip + summary.todo + summary.fail && summary.fail <= blockCount;
 }
 
-/** What a run in which no test failed can be credited with, and to which files it is owed. */
-export interface LoadFailureCredit {
-    /** The credited dry-run ids, each once, in the order the blocks name their files. */
+/**
+ * How many files of one mutant run may be re-run alone to confirm that they failed to load (see
+ * {@link judgeSoloRun}). With bail, which is the default, bun stops at the first failure, so a run
+ * names one file; without bail, a mutant in a module many test files import can make all of them
+ * fail, and a broken shared preload makes every file fail. Each re-run is a whole `bun test` start
+ * and spends the mutant's own time budget, and one confirmed file already makes the kill reusable
+ * on an incremental run, so three is enough to keep killedBy useful without letting one mutant
+ * spawn a child per test file. Files past the cap get no credit from a re-run.
+ */
+export const MAX_SOLO_CONFIRMATIONS = 3;
+
+/** A file a block was printed under, in a run where bun's summary does not show that no other test ran. */
+export interface LoadFailureCandidate {
+    /** The file's absolute path (the run's file list entry resolved against the child's cwd): what a run of the file alone hands bun. */
+    path:     string
+    /** The file as the dry run names it. */
+    file:     string
+    /** The file's selected dry-run ids (see {@link creditLoadFailures}). */
+    selected: readonly string[]
+}
+
+/** The files to re-run alone when the direct credit was refused only for the tests that may have run beside the blocks. */
+export interface SoloConfirmation {
+    /** The files, in the order the blocks name them, at most {@link MAX_SOLO_CONFIRMATIONS}. */
+    readonly candidates: readonly LoadFailureCandidate[]
+    /** The files past {@link MAX_SOLO_CONFIRMATIONS}, which are not re-run, as the dry run names them. */
+    readonly beyondCap:  readonly string[]
+}
+
+/** A credit given: the files' selected tests. */
+export interface LoadFailureCredited {
+    /** The credited dry-run ids, each once (never none), in the order the blocks name their files. */
     killedBy: string[]
     /** The credited files, as the dry run names them. */
     files:    string[]
+    refusal?: undefined
+    confirm?: undefined
+}
+
+/** A credit refused, and why. */
+export interface LoadFailureRefused {
+    killedBy: []
+    files:    []
+    /** Which condition refused the credit. */
+    refusal:  string
+    /**
+     * Set when the only thing that refused the credit is that bun's summary does not show that no
+     * other test ran (see {@link judgeSoloRun}). Absent when the run was one file alone, which a
+     * re-run would repeat.
+     */
+    confirm?: SoloConfirmation
+}
+
+/** What a run in which no test failed can be credited with, and to which files it is owed. */
+export type LoadFailureCredit = LoadFailureCredited | LoadFailureRefused;
+
+/** A candidate and what its run alone showed. */
+export interface SoloResult {
+    readonly candidate: LoadFailureCandidate
+    readonly verdict:   SoloVerdict
 }
 
 /** What {@link creditLoadFailures} needs to know about the run. */
@@ -182,41 +248,297 @@ export interface LoadFailureRun {
     byFile:    ReadonlyMap<string, readonly string[]> | undefined
     /** The mutant's covering tests; empty when it has none, and every test of a file is then selected. */
     covering:  ReadonlySet<string>
+    /**
+     * Whether the --test-name-pattern the run was spawned with certainly selects a test id (see
+     * testNamePatternSelector); undefined when the run had no pattern. A covering test the pattern
+     * did not select did not run, whatever the run printed, so it is not selected either.
+     */
+    selects?:  (id: string) => boolean
 }
 
-const NO_CREDIT: LoadFailureCredit = { killedBy: [], files: [] };
+/** No credit, for `refusal`. */
+function refused(refusal: string): LoadFailureRefused {
+    return { killedBy: [], files: [], refusal };
+}
+
+/** The candidates' ids, each once, and their files, in the candidates' order. */
+function creditOf(candidates: readonly LoadFailureCandidate[]): LoadFailureCredited {
+    const killedBy = new Set(candidates.flatMap(candidate => candidate.selected));
+    return { killedBy: [...killedBy], files: candidates.map(candidate => candidate.file) };
+}
+
+/** Bun's summary lines in `output`, joined for a reason, or `none` when it printed none. */
+function summaryShown(output: string): string {
+    return bunSummaryLines(output).join(' / ') || 'none';
+}
 
 /**
  * The tests a run in which no test failed is credited with: the selected dry-run tests of each
  * file a block was printed under, when the run shows that no test ran (see the module comment).
  * Selected means the covering tests when the mutant has any, so a full-suite fallback still
- * credits only those, and otherwise every test of the file that ran in the dry run. A run that
- * handed bun no file list credits nothing, since which files it ran is not known. The work is
- * proportional to the run's output and its file list.
+ * credits only those, and otherwise every test of the file that ran in the dry run; and, when the
+ * run was narrowed by a --test-name-pattern, only those the pattern as spawned certainly selects
+ * (`run.selects`). A run that handed bun no file list credits nothing, since which files it ran
+ * is not known.
+ *
+ * When nothing is credited, `refusal` says which condition refused it. When that condition is
+ * only that bun's summary does not show that no other test ran, `confirm` lists the files a block
+ * was printed under that have selected tests, for the runner to re-run alone (see
+ * {@link judgeSoloRun} and {@link creditFromSoloRuns}); a run of one file alone gets none, since
+ * the re-run would be the same run. The work is proportional to the run's output and its file list.
  */
 export function creditLoadFailures(run: LoadFailureRun): LoadFailureCredit {
-    const { byFile, testFiles, cwd, covering } = run;
-    if(byFile === undefined || testFiles === undefined) {
-        return NO_CREDIT;
+    const { byFile, testFiles, cwd, covering, selects } = run;
+    if(testFiles === undefined) {
+        return refused('the run handed bun no file list, so which files it ran is not known');
+    }
+    if(byFile === undefined) {
+        return refused('there is no usable dry-run index of test ids by file');
     }
     const headers = blockHeaderFiles(run.stderr, runFileResolver(testFiles, cwd));
-    if(!noTestRan(`${run.stdout}\n${run.stderr}`, headers.length)) {
-        return NO_CREDIT;
-    }
-    const killedBy = new Set<string>();
-    const files = new Set<string>();
+    const candidates = new Map<string, LoadFailureCandidate>();
+    const named = new Set<string>();
     for(const header of headers) {
         if(header === undefined) {
             continue;
         }
         const file = dryRunKey(header, cwd);
-        const selected = (byFile.get(file) ?? []).filter(id => covering.size === 0 || covering.has(id));
+        named.add(file);
+        const selected = (byFile.get(file) ?? []).filter(id => (covering.size === 0 || covering.has(id)) && (selects === undefined || selects(id)));
         if(selected.length > 0) {
-            files.add(file);
-        }
-        for(const id of selected) {
-            killedBy.add(id);
+            // A key names one file of the run (runFileResolver), so a second block of the same file sets the same candidate.
+            candidates.set(file, { path: header, file, selected });
         }
     }
-    return { killedBy: [...killedBy], files: [...files] };
+    if(named.size === 0) {
+        return refused('no error block was printed right below the header of exactly one file of the run');
+    }
+    if(candidates.size === 0) {
+        return refused(`no selected test belongs to the file(s) the error blocks name (${[...named].join(', ')})`);
+    }
+    const output = `${run.stdout}\n${run.stderr}`;
+    if(noTestRan(output, headers.length)) {
+        return creditOf([...candidates.values()]);
+    }
+    const otherTests = `bun's summary does not show that no other test ran (summary: ${summaryShown(output)})`;
+    if(new Set(testFiles.map(entry => path.resolve(cwd, entry))).size === 1) {
+        return refused(`${otherTests}, and the run was that one file alone, so re-running it alone would repeat the run`);
+    }
+    const all = [...candidates.values()];
+    return {
+        ...refused(otherTests),
+        confirm: { candidates: all.slice(0, MAX_SOLO_CONFIRMATIONS), beyondCap: all.slice(MAX_SOLO_CONFIRMATIONS).map(candidate => candidate.file) },
+    };
+}
+
+/** What a run of one candidate file alone (see {@link judgeSoloRun}) printed and how it ended. */
+export interface SoloRun {
+    stdout:               string
+    stderr:               string
+    exitCode:             number | null
+    signal?:              NodeJS.Signals | null
+    /** The runner stopped it (its time limit, a dispose, or bun.maxChildRss). */
+    timedOut:             boolean
+    /** It was stopped for exceeding bun.maxChildRss. */
+    memoryLimitExceeded?: boolean
+    /** The child could not be started; bun test never ran. */
+    spawnError?:          string
+    /** The active mutant reached Stryker's hit limit (the preload's signed report). */
+    hitLimitReached:      boolean
+    /** How many failing tests bun reported (`(fail)` lines). */
+    failedTests:          number
+}
+
+/** Whether a run of a candidate file alone confirmed that the file failed to load, and if not, what it showed. */
+export type SoloVerdict = { readonly confirmed: true } | { readonly confirmed: false, readonly shown: string };
+
+/** A verdict for a solo run that was not run at all, saying why. */
+export function soloNotRun(why: string): SoloVerdict {
+    return { confirmed: false, shown: `was not run: ${why}` };
+}
+
+/**
+ * Whether `solo`, a run of `candidate`'s file alone with the same mutant, the same preload and the
+ * same test-name filter, shows the evidence the direct credit needs: a non-zero exit with no
+ * failing test, an error block right below that file's header, and bun's summary showing that no
+ * test ran ({@link noTestRan}). Run alone, no other file's tests or asynchronous errors can be
+ * counted or printed beside it, so the block is the file's own. Any other outcome confirms
+ * nothing, and `shown` says what the run showed instead.
+ */
+export function judgeSoloRun(candidate: LoadFailureCandidate, solo: SoloRun, cwd: string): SoloVerdict {
+    const output = `${solo.stdout}\n${solo.stderr}`;
+    const not = (shown: string): SoloVerdict => ({ confirmed: false, shown: `${shown} (summary: ${summaryShown(output)})` });
+    if(solo.spawnError !== undefined) {
+        return { confirmed: false, shown: `could not be started (${solo.spawnError})` };
+    }
+    if(solo.timedOut) {
+        return not(solo.memoryLimitExceeded === true ? 'exceeded bun.maxChildRss and was stopped' : 'was stopped by the runner (the mutant run\'s time limit, or a dispose)');
+    }
+    if(solo.hitLimitReached) {
+        return not('reached Stryker\'s hit limit');
+    }
+    if(solo.signal) {
+        return not(`was terminated by ${solo.signal}`);
+    }
+    if(solo.exitCode === 0) {
+        return not('exited 0');
+    }
+    if(solo.failedTests > 0) {
+        return not(`reported ${solo.failedTests} failing test(s)`);
+    }
+    const headers = blockHeaderFiles(solo.stderr, runFileResolver([candidate.path], cwd));
+    if(!headers.includes(candidate.path)) {
+        return not(headers.length === 0 ? 'printed no error block' : 'printed no error block right below the file\'s header');
+    }
+    if(!noTestRan(output, headers.length)) {
+        return not('counted tests that ran beside the error block');
+    }
+    return { confirmed: true };
+}
+
+/**
+ * The credit of a run whose direct credit was refused with `refusal` for the tests that may have
+ * run beside its blocks, once the candidates of `confirmation` were run alone (`results`): the
+ * selected tests of each candidate its solo run confirmed. When none was confirmed, `refusal`
+ * extended with each candidate and what its solo run showed, and the files past the cap.
+ */
+export function creditFromSoloRuns(refusal: string, confirmation: SoloConfirmation, results: readonly SoloResult[]): LoadFailureCredit {
+    const confirmed: LoadFailureCandidate[] = [];
+    const shown: string[] = [];
+    for(const { candidate, verdict } of results) {
+        if(verdict.confirmed) {
+            confirmed.push(candidate);
+        } else {
+            shown.push(`${candidate.file} ${verdict.shown}`);
+        }
+    }
+    if(confirmed.length > 0) {
+        return creditOf(confirmed);
+    }
+    return refused(`${refusal}, and re-run alone with the mutant, no file reproduced the load failure: ${shown.join('; ')}${beyondCapText(confirmation)}`);
+}
+
+/** The files past the cap, for a reason or a log line: empty when there are none. */
+export function beyondCapText(confirmation: SoloConfirmation): string {
+    const { beyondCap } = confirmation;
+    return beyondCap.length === 0 ? '' : `; ${beyondCap.length} more file(s) past the cap of ${MAX_SOLO_CONFIRMATIONS} were not re-run (${beyondCap.join(', ')})`;
+}
+
+/**
+ * The credit of a run whose confirmation was cut short because the runner began to be disposed:
+ * none, whatever runs alone had already finished, since the preload and bunfig every such run
+ * uses are being removed (see BunTestRunner.dispose).
+ */
+export function creditAfterDisposal(refusal: string): LoadFailureRefused {
+    return refused(`${refusal}, and the runner was disposed while files were being re-run alone, so nothing is credited from those runs`);
+}
+
+/**
+ * The longest a run alone (or its control run) can go on past its own timeout before it has been
+ * stopped and its result is in: runBunTests' whole termination path (SIGTERM, SIGKILL a grace
+ * period later, then the wait for its output to close). A run alone is given only what is left of
+ * the mutant run's deadline less this, so that even a child that ignores SIGTERM and leaves its
+ * pipes held open is gone, and its result read, by the deadline that protects Stryker's own
+ * per-mutant timeout.
+ */
+export const CONFIRMATION_TERMINATION_MS = TERMINATION_WORST_CASE_MS;
+
+/**
+ * The shortest time limit a run alone (or a control run) is worth spawning with: one SIGTERM grace
+ * period, about what bun takes to start and load one file with the preload. A run stopped at its
+ * limit confirms nothing, so a run given less would only spend the mutant's time.
+ */
+export const MIN_CONFIRMATION_RUN_MS = KILL_GRACE_PERIOD_MS;
+
+/**
+ * The time limit for a run alone (or a control run) started at `now` in a mutant run that must be
+ * over by `deadline` (both Date.now() values, the clock read once by the caller): what is left
+ * less {@link CONFIRMATION_TERMINATION_MS}, or, when that is under {@link MIN_CONFIRMATION_RUN_MS},
+ * why the run is not made.
+ */
+export function confirmationTimeout(deadline: number, now: number): { readonly timeout: number, readonly notRun?: undefined } | { readonly timeout?: undefined, readonly notRun: string } {
+    const left = deadline - now;
+    const timeout = left - CONFIRMATION_TERMINATION_MS;
+    if(timeout < MIN_CONFIRMATION_RUN_MS) {
+        return { notRun: `${Math.max(0, left)} ms of the mutant run's time limit were left, less than the ${MIN_CONFIRMATION_RUN_MS} ms a run alone needs plus the ${CONFIRMATION_TERMINATION_MS} ms stopping it can take` };
+    }
+    return { timeout };
+}
+
+/**
+ * What a control run showed: a run of a candidate file alone with no mutant active, otherwise
+ * spawned as its run alone was (see {@link judgeControlRun}).
+ */
+export type ControlVerdict = { readonly outcome: 'loads' } | { readonly outcome: 'fails' | 'inconclusive', readonly shown: string };
+
+/** A control verdict for a control run that was not made, saying why; never cached. */
+export function controlNotRun(why: string): ControlVerdict {
+    return { outcome: 'inconclusive', shown: `was not run: ${why}` };
+}
+
+/**
+ * Whether `control`, a run of `candidate`'s file alone with NO mutant active, shows that the file
+ * loads alone without the mutant. Its run alone with the mutant can show a load failure that has
+ * nothing to do with the mutant: a file that depends on setup an earlier file of the suite does
+ * fails to load alone with or without it. So a run alone credits its file only when its control
+ * run shows it loading.
+ *
+ * Loading is all the evidence needed, not passing: a failing test is not a load failure (the
+ * control run must not have to pass for a file whose tests fail without the mutant, flaky ones
+ * too). The control run shows the file loading when it ran to bun's summary with at least one test
+ * counted in its `Ran N tests` line (the file's selected tests registered), printed no error block
+ * at all, and was neither stopped, signalled nor unable to start. A block right below the file's
+ * header means it does not load alone without the mutant (`fails`); anything else is
+ * `inconclusive`. Both give no credit; only `loads` and `fails` say something about the file that
+ * does not depend on the mutant run (see {@link isCacheableControl}).
+ */
+export function judgeControlRun(candidate: LoadFailureCandidate, control: Omit<SoloRun, 'hitLimitReached' | 'failedTests'>, cwd: string): ControlVerdict {
+    const output = `${control.stdout}\n${control.stderr}`;
+    const inconclusive = (shown: string): ControlVerdict => ({ outcome: 'inconclusive', shown: `${shown} (summary: ${summaryShown(output)})` });
+    if(control.spawnError !== undefined) {
+        return { outcome: 'inconclusive', shown: `could not be started (${control.spawnError})` };
+    }
+    if(control.timedOut) {
+        return inconclusive(control.memoryLimitExceeded === true ? 'exceeded bun.maxChildRss and was stopped' : 'was stopped by the runner (the mutant run\'s time limit, or a dispose)');
+    }
+    if(control.signal) {
+        return inconclusive(`was terminated by ${control.signal}`);
+    }
+    const headers = blockHeaderFiles(control.stderr, runFileResolver([candidate.path], cwd));
+    if(headers.includes(candidate.path)) {
+        return { outcome: 'fails', shown: `printed an error block right below the file's header without the mutant too (summary: ${summaryShown(output)})` };
+    }
+    if(headers.length > 0) {
+        return inconclusive('printed an error block that is not right below the file\'s header');
+    }
+    const { ran } = readBunSummary(output);
+    if(ran === undefined || ran === 0) {
+        return inconclusive('did not count a test that ran');
+    }
+    return { outcome: 'loads' };
+}
+
+/**
+ * Whether a control verdict may be kept for later mutants of the same runner: `loads` and `fails`
+ * depend only on the file, the test-name pattern and the runner's fixed spawn settings, never on
+ * the mutant. An inconclusive one may come from the deadline, a dispose, the memory limit or a
+ * transient start failure, so it is not kept.
+ */
+export function isCacheableControl(verdict: ControlVerdict): boolean {
+    return verdict.outcome !== 'inconclusive';
+}
+
+/**
+ * The verdict of a run alone (`solo`) once its control run (`control`) is known: confirmed only
+ * when both are, so a file that fails to load alone without the mutant too, or whose control run
+ * showed nothing certain, is not credited.
+ */
+export function withControl(solo: SoloVerdict, control: ControlVerdict): SoloVerdict {
+    if(!solo.confirmed || control.outcome === 'loads') {
+        return solo;
+    }
+    const why = control.outcome === 'fails'
+        ? 'so the failure is not the mutant\'s'
+        : 'so whether it loads without the mutant is not known';
+    return { confirmed: false, shown: `failed to load alone with the mutant, but its control run alone without the mutant ${control.shown}, ${why}` };
 }

@@ -5,7 +5,7 @@ export type { SyncServerOptions, DrainRequest } from './sync-server.js';
 export { generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, readBunfigTestPreloads, readBunfigForScan } from './bunfig-sanitizer.js';
 export type { DroppedBunfigKey } from './bunfig-sanitizer.js';
 export { normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName } from './test-name.js';
-export { buildTestNamePattern, TEST_FILE_SUFFIX_RE } from './test-name-pattern.js';
+export { buildTestNamePattern, testNamePatternSelector, TEST_FILE_SUFFIX_RE } from './test-name-pattern.js';
 export { discoverTestFiles, expandTestFileEntries, findBuildOutputTestFiles } from './test-file-discovery.js';
 export { buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES } from './test-file-args.js';
 export type { TestFileArgs } from './test-file-args.js';

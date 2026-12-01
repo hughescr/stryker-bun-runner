@@ -15,8 +15,16 @@
  * - a run without bail of two files' covering tests, both failing to load, credits both;
  * - a worker that never ran the dry run credits the same tests, from the shared registry.
  *
- * When a test passed anywhere in the run (the whole suite, or a describe body that throws beside a
- * passing test of the same file), killedBy stays empty and the runner warns.
+ * When a test may have run beside the blocks, each file a block names is run alone with the same
+ * mutant, and credited only when that run shows it failing to load with no test run and a control
+ * run of it alone without the mutant shows it loading: the whole suite without bail credits the
+ * files that failed to load and not the one whose describe body threw beside a passing test, and
+ * issue #9's static run with bail credits the file that failed after another file's test passed.
+ * A file that loads and passes alone (the error was an earlier file's) is not credited, nor is one
+ * that fails to load alone without the mutant too (it needs an earlier file's setup), nor a
+ * describe body that throws beside a passing test in a run of that one file, and the runner warns
+ * why. Where an earlier file's error must be raised while the next file loads, the two files
+ * share a handshake (see LATE_TIMER_LIB), so the order does not hang on timing.
  */
 
 import path from 'node:path';
@@ -97,6 +105,194 @@ const FIXTURE: Fixture = {
     },
 };
 
+const NAMESAKE_TEST = 'tests/alpha/types.test.js';
+const SAGA_TEST = 'tests/saga/types.test.js';
+const BACKEND_TEST = 'tests/journal/backend.test.js';
+
+/**
+ * Issue #9's shape: a static mutant (module-level code only, so no test executes any of the module's mutants inside a
+ * test) of `src/journal/types.js`. Its likely-killer order puts every `types.test.js` first, cheapest first: the
+ * namesake that never reaches the module runs and passes before the namesake that reaches it only through
+ * `lib/saga.js` fails to load, and `--bail` then stops the run before the direct importer, `backend.test.js`, runs.
+ */
+const STATIC_FIXTURE: Fixture = {
+    sources: {
+        'src/journal/types.js': [
+            'import { EMOJI_RANGE } from \'../../lib/pattern.js\';',
+            'export const EMOJI = new RegExp(EMOJI_RANGE, \'u\');',
+            '',
+        ].join('\n'),
+    },
+    files: {
+        'lib/pattern.js': `${String.raw`export const EMOJI_RANGE = '[\\u{1F600}-\\u{1F64F}]';`}\n`,
+        'lib/saga.js':    'import { EMOJI } from \'../src/journal/types.js\';\nexport const saga = () => EMOJI.test(\'x\');\n',
+        // The cheapest file, named after the source, and never reaches it.
+        [NAMESAKE_TEST]:  [
+            'import { expect, test } from \'bun:test\';',
+            'test(\'unrelated types\', () => {',
+            '    expect(1).toBe(1);',
+            '});',
+            '',
+        ].join('\n'),
+        // Named after the source, reaches it only through lib/saga.js; slower than the namesake, so it runs second.
+        [SAGA_TEST]: [
+            'import { expect, test } from \'bun:test\';',
+            'import { saga } from \'../../lib/saga.js\';',
+            'test(\'saga\', async () => {',
+            '    await Bun.sleep(40);',
+            '    expect(saga()).toBe(false);',
+            '});',
+            '',
+        ].join('\n'),
+        // Imports the source directly, but is not named after it: it would run last.
+        [BACKEND_TEST]: [
+            'import { expect, test } from \'bun:test\';',
+            'import { EMOJI } from \'../../src/journal/types.js\';',
+            'test(\'backend\', async () => {',
+            '    await Bun.sleep(40);',
+            '    expect(EMOJI.test(\'a\')).toBe(false);',
+            '});',
+            '',
+        ].join('\n'),
+    },
+};
+
+const LATE_SOURCE = 'src/late.js';
+const LATE_TEST = 'tests/late.test.js';
+const SLOW_TEST = 'tests/slow-load.test.js';
+
+/**
+ * lib/late-timer.js (not mutated, so the only mutants are the sources'): a timer the mutant leaves behind, which
+ * throws only once the next file has said it is loading (a global the two share). It sets the global named by its
+ * prefix and `Armed` when armed, and the one named by its prefix and `Raised` just before it throws.
+ */
+const LATE_TIMER_LIB = [
+    'export function armLateTimer(prefix, message) {',
+    '    globalThis[prefix + \'Armed\'] = true;',
+    '    const poll = setInterval(() => {',
+    '        if (!globalThis.__nextFileLoading) {',
+    '            return;',
+    '        }',
+    '        clearInterval(poll);',
+    '        globalThis[prefix + \'Raised\'] = true;',
+    '        throw new Error(message);',
+    '    }, 1);',
+    '}',
+    '',
+].join('\n');
+
+/** The source line, inside an `if` inside a function, that arms the late timer (see LATE_TIMER_LIB). */
+const lateThrowingTimer = (prefix: string, message: string): string => `        armLateTimer('${prefix}', '${message}');`;
+
+/**
+ * The top level of a file that runs after the file that armed the late timer (see LATE_TIMER_LIB): when it is armed,
+ * it says it is loading and does not finish loading until the timer has thrown, so the error is raised while this file
+ * loads, whatever the timing. When nothing armed it (the file run alone), it loads at once.
+ */
+function waitForLateError(prefix: string): string[] {
+    return [
+        `if (globalThis.${prefix}Armed) {`,
+        '    globalThis.__nextFileLoading = true;',
+        `    for (let polls = 0; polls < 10_000 && !globalThis.${prefix}Raised; polls++) {`,
+        '        await Bun.sleep(1);',
+        '    }',
+        '}',
+    ];
+}
+
+/**
+ * An error that a block pins on the wrong file: the mutant (`value > 100` to `true`) makes late.test.js's test, which
+ * still passes, leave behind a timer that throws. The timer throws while the next file, slow-load.test.js, is loading
+ * (a handshake: see lateThrowingTimer and waitForLateError), so bun prints the block right below slow-load.test.js's
+ * header and registers none of its tests. Alone, slow-load.test.js never reaches the mutated module, loads, and passes.
+ */
+const LATE_FIXTURE: Fixture = {
+    sources: {
+        [LATE_SOURCE]: [
+            'import { armLateTimer } from \'../lib/late-timer.js\';',
+            'export function track(value) {',
+            '    if (value > 100) {',
+            lateThrowingTimer('__late', 'late failure'),
+            '    }',
+            '    return value;',
+            '}',
+            '',
+        ].join('\n'),
+    },
+    files: {
+        'lib/late-timer.js': LATE_TIMER_LIB,
+        // Exercises the mutated module, so the likely-killer order runs it first.
+        [LATE_TEST]:         [
+            'import { expect, test } from \'bun:test\';',
+            'import { track } from \'../src/late.js\';',
+            'test(\'tracks\', () => {',
+            '    expect(track(1)).toBe(1);',
+            '});',
+            '',
+        ].join('\n'),
+        // Never reaches the mutated module; after late.test.js under the mutant, it loads only once the timer has thrown.
+        [SLOW_TEST]: [
+            'import { expect, test } from \'bun:test\';',
+            ...waitForLateError('__late'),
+            'test(\'slow to load\', () => {',
+            '    expect(2).toBe(2);',
+            '});',
+            '',
+        ].join('\n'),
+    },
+};
+
+const SETUP_SOURCE = 'src/setup.js';
+const SETUP_TEST = 'tests/a-setup.test.js';
+const NEEDS_SETUP_TEST = 'tests/b-needs-setup.test.js';
+
+/**
+ * A file that fails to load alone for a reason of its own: b-needs-setup.test.js needs setup that a-setup.test.js's test
+ * does (a global), and throws `missing setup from a` at load without it, with or without the mutant. The mutant
+ * (`value > 100` to `true`) makes a-setup.test.js's test, which still passes, leave behind a timer that throws while
+ * b-needs-setup.test.js loads, so the block is printed right below b-needs-setup.test.js's header. Alone with the
+ * mutant, b-needs-setup.test.js fails to load with no test run, as a file the mutant stopped would; alone without
+ * the mutant (the control run), it fails the same way, so it is not credited.
+ */
+const SETUP_FIXTURE: Fixture = {
+    sources: {
+        [SETUP_SOURCE]: [
+            'import { armLateTimer } from \'../lib/late-timer.js\';',
+            'export function prepare(value) {',
+            '    globalThis.__setupFromA = \'ready\';',
+            '    if (value > 100) {',
+            lateThrowingTimer('__setup', 'late failure from a'),
+            '    }',
+            '    return value;',
+            '}',
+            '',
+        ].join('\n'),
+    },
+    files: {
+        'lib/late-timer.js': LATE_TIMER_LIB,
+        // Exercises the mutated module, so the likely-killer order runs it first; it also sorts first, for the dry run.
+        [SETUP_TEST]:        [
+            'import { expect, test } from \'bun:test\';',
+            'import { prepare } from \'../src/setup.js\';',
+            'test(\'prepares\', () => {',
+            '    expect(prepare(1)).toBe(1);',
+            '});',
+            '',
+        ].join('\n'),
+        [NEEDS_SETUP_TEST]: [
+            'import { expect, test } from \'bun:test\';',
+            ...waitForLateError('__setup'),
+            'if (globalThis.__setupFromA !== \'ready\') {',
+            '    throw new Error(\'missing setup from a\');',
+            '}',
+            'test(\'uses the setup\', () => {',
+            '    expect(globalThis.__setupFromA).toBe(\'ready\');',
+            '});',
+            '',
+        ].join('\n'),
+    },
+};
+
 /** The dry-run ids of `file`'s tests. */
 function idsOf(dry: DryRunResult, file: string): string[] {
     return dry.status === DryRunStatus.Complete ? dry.tests.filter(test => test.fileName === file).map(test => test.id) : [];
@@ -157,15 +353,20 @@ describe('a mutant that makes a test file fail to load (real bun children)', () 
             expect(both.status === MutantRunStatus.Killed && both.killedBy.toSorted(byName)).toEqual([...barrel, ...emoji].toSorted(byName));
             expect(unattributed(logged)).toEqual([]);
 
-            // Passing tests are hidden, so a test that passed anywhere in the run leaves no way to tell which
-            // files' tests ran: killedBy stays empty, with the warning. The whole suite without bail: other.test.js passes.
-            expect(await runFlagMutant(runner, undefined, true)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
-            expect(unattributed(logged)).toHaveLength(1);
-            // A describe body that throws prints the same block beside a test of the file that passes.
+            // The whole suite without bail: other.test.js and sibling.test.js's first test pass, so the summary cannot
+            // show that no test ran. Each file a block names is run alone: emoji and barrel fail to load with no test
+            // run and are credited; sibling's describe body throws beside a test that passes, so it is not.
+            const suite = await runFlagMutant(runner, undefined, true);
+            expect(suite.status).toBe(MutantRunStatus.Killed);
+            expect(suite.status === MutantRunStatus.Killed && suite.killedBy.toSorted(byName)).toEqual([...barrel, ...emoji].toSorted(byName));
+            expect(unattributed(logged)).toEqual([]);
+            // A describe body that throws prints the same block beside a test of the file that passes; the run was that
+            // file alone, so running it alone again would show the same.
             const sibling = idsOf(dry, SIBLING_TEST);
             expect(sibling.toSorted(byName)).toEqual(['tests/sibling.test.js > lazy > finds lazily', 'tests/sibling.test.js > sibling passes']);
             expect(await runFlagMutant(runner, sibling)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
-            expect(unattributed(logged)).toHaveLength(2);
+            expect(unattributed(logged)).toHaveLength(1);
+            expect(unattributed(logged)[0]).toContain('the run was that one file alone, so re-running it alone would repeat the run');
 
             await worker.init();
             const loaded = await runFlagMutant(worker, [...emoji, barrel[1]], true);
@@ -174,6 +375,129 @@ describe('a mutant that makes a test file fail to load (real bun children)', () 
             expect(unattributed(fresh.logged)).toEqual([]);
         } finally {
             await worker.dispose();
+            await runner.dispose();
+        }
+    }, 60_000);
+
+    // Issue #9. The whole run's summary counts the namesake's passing test beside the load failure ("Ran 2 tests across
+    // 2 files" / "Bailed out after 1 failure"), so the saga file is run alone, and fails to load with no test run.
+    it('credits the file that failed to load in a static run with bail, after another file\'s tests passed', async () => {
+        const entered = await enter('static', STATIC_FIXTURE);
+        dir = entered.dir;
+        const sourceFile = path.join(dir, 'src/journal/types.js');
+        const [staticMutant] = mutantIds(entered.instrumented, sourceFile, 'StringLiteral', '""');
+        expect(staticMutant).toBeDefined();
+
+        const { logger, logged } = recordingLogger();
+        const runner = newRunner(logger);
+        try {
+            await runner.init();
+            const dry = await runner.dryRun(DRY_RUN_OPTIONS);
+            expect(dry.status, await dryRunDiagnosis(dry, logged)).toBe(DryRunStatus.Complete);
+            // Static: executed while the files loaded, outside any test, so Stryker plans it with no covering tests.
+            expect(dry.status === DryRunStatus.Complete && dry.mutantCoverage?.static[staticMutant]).toBeGreaterThan(0);
+            const saga = idsOf(dry, SAGA_TEST);
+            expect(saga).toEqual(['tests/saga/types.test.js > saga']);
+
+            const result = await runner.mutantRun({
+                activeMutant:      { id: staticMutant, fileName: sourceFile },
+                mutantActivation:  'static',
+                timeout:           30_000,
+                sandboxFileName:   sourceFile,
+                testFilter:        undefined,
+                disableBail:       false,
+                reloadEnvironment: true,
+            } as unknown as MutantRunOptions);
+
+            // The namesake ran first and passed (onlyFailures hides it), and the saga file then failed to load right below
+            // its own header; bun's summary counts both files' tests, and bail stopped the run before backend.test.js.
+            const message = result.status === MutantRunStatus.Killed ? result.failureMessage : '';
+            expect(message).toStartWith(`Tests failed with exit code 1: ${SAGA_TEST}:\n\n# Unhandled error between tests`);
+            expect(message).toContain('Ran 2 tests across 2 files.');
+            expect(message).toContain('Bailed out after 1 failure');
+            expect(result).toMatchObject({ status: MutantRunStatus.Killed, killedBy: saga });
+            expect(unattributed(logged)).toEqual([]);
+            expect(logged.debug).toContain(`Mutant ${staticMutant}: other tests may have run, and 1 test file(s) failed to load with no test run when re-run alone (${SAGA_TEST}); killedBy holds their 1 selected test(s)`);
+        } finally {
+            await runner.dispose();
+        }
+    }, 60_000);
+
+    it('credits nothing when the file a block names loads and passes alone (an earlier file\'s timer threw while it loaded), and warns why', async () => {
+        const entered = await enter('late', LATE_FIXTURE);
+        dir = entered.dir;
+        const sourceFile = path.join(dir, LATE_SOURCE);
+        const [lateMutant] = mutantIds(entered.instrumented, sourceFile, 'ConditionalExpression', 'true');
+        expect(lateMutant).toBeDefined();
+
+        const { logger, logged } = recordingLogger();
+        const runner = newRunner(logger);
+        try {
+            await runner.init();
+            const dry = await runner.dryRun(DRY_RUN_OPTIONS);
+            expect(dry.status, await dryRunDiagnosis(dry, logged)).toBe(DryRunStatus.Complete);
+
+            const result = await runner.mutantRun({
+                activeMutant:      { id: lateMutant, fileName: sourceFile },
+                mutantActivation:  'static',
+                timeout:           30_000,
+                sandboxFileName:   sourceFile,
+                testFilter:        undefined,
+                disableBail:       false,
+                reloadEnvironment: true,
+            } as unknown as MutantRunOptions);
+
+            // late.test.js ran first and passed, leaving the timer behind; it threw while slow-load.test.js loaded, so the
+            // block is printed right below slow-load.test.js's header, though that file has nothing to do with the mutant.
+            const message = result.status === MutantRunStatus.Killed ? result.failureMessage : '';
+            expect(message).toStartWith(`Tests failed with exit code 1: ${SLOW_TEST}:\n\n# Unhandled error between tests`);
+            expect(result).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
+            const warned = unattributed(logged);
+            expect(warned).toHaveLength(1);
+            expect(warned[0]).toContain(`and re-run alone with the mutant, no file reproduced the load failure: ${SLOW_TEST} exited 0 (summary: 1 pass / 0 fail / 1 expect() calls / Ran 1 test across 1 file.`);
+            expect(warned[0]).toContain('Ran 2 tests across 2 files.');
+            expect(warned[0]).toContain('Bailed out after 1 failure');
+        } finally {
+            await runner.dispose();
+        }
+    }, 60_000);
+
+    it('credits nothing when the file a block names fails to load alone without the mutant too (it needs an earlier file\'s setup), and warns why', async () => {
+        const entered = await enter('setup', SETUP_FIXTURE);
+        dir = entered.dir;
+        const sourceFile = path.join(dir, SETUP_SOURCE);
+        const [setupMutant] = mutantIds(entered.instrumented, sourceFile, 'ConditionalExpression', 'true');
+        expect(setupMutant).toBeDefined();
+
+        const { logger, logged } = recordingLogger();
+        const runner = newRunner(logger);
+        try {
+            await runner.init();
+            const dry = await runner.dryRun(DRY_RUN_OPTIONS);
+            expect(dry.status, await dryRunDiagnosis(dry, logged)).toBe(DryRunStatus.Complete);
+            expect(idsOf(dry, NEEDS_SETUP_TEST)).toEqual(['tests/b-needs-setup.test.js > uses the setup']);
+
+            const result = await runner.mutantRun({
+                activeMutant:      { id: setupMutant, fileName: sourceFile },
+                mutantActivation:  'static',
+                timeout:           30_000,
+                sandboxFileName:   sourceFile,
+                testFilter:        undefined,
+                disableBail:       false,
+                reloadEnvironment: true,
+            } as unknown as MutantRunOptions);
+
+            // a-setup.test.js ran first and passed, leaving the timer behind; it threw while b-needs-setup.test.js loaded.
+            const message = result.status === MutantRunStatus.Killed ? result.failureMessage : '';
+            expect(message).toStartWith(`Tests failed with exit code 1: ${NEEDS_SETUP_TEST}:\n\n# Unhandled error between tests`);
+            expect(message).toContain('late failure from a');
+            expect(result).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
+            const warned = unattributed(logged);
+            expect(warned).toHaveLength(1);
+            // Alone with the mutant it fails to load with no test run (missing setup), which alone would have been credited.
+            expect(warned[0]).toContain(`no file reproduced the load failure: ${NEEDS_SETUP_TEST} failed to load alone with the mutant, but its control run alone without the mutant printed an error block right below the file's header without the mutant too`);
+            expect(warned[0]).toContain('so the failure is not the mutant\'s');
+        } finally {
             await runner.dispose();
         }
     }, 60_000);

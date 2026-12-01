@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect } from 'bun:test';
-import { parseBunTestOutput } from '../../src/parsers/console-parser.js';
+import { bunSummaryLines, headWithSummary, parseBunTestOutput } from '../../src/parsers/console-parser.js';
 
 const ESC = '\u001B';
 
@@ -393,5 +393,104 @@ describe('parseBunTestOutput summary block', () => {
             expect(result.passed).toBe(0);
             expect(result.skipped).toBe(3);
         });
+    });
+});
+
+describe('bunSummaryLines', () => {
+    it('gives the block from the pass line through the Ran line, trimmed, without colour or blank lines', () => {
+        const output = ['test output', '', ' 3 pass', `${ESC}[31m 1 fail${ESC}[0m`, ' 1 error', ' 4 expect() calls', 'Ran 4 tests across 2 files. [9.00ms]', 'after'].join('\n');
+
+        expect(bunSummaryLines(output)).toEqual(['3 pass', '1 fail', '1 error', '4 expect() calls', 'Ran 4 tests across 2 files. [9.00ms]']);
+    });
+
+    it('does not look for the pass line past a blank line above the Ran line, as readBunSummary does not', () => {
+        expect(bunSummaryLines(' 3 pass\n\nRan 4 tests across 2 files. [9.00ms]\n')).toEqual(['Ran 4 tests across 2 files. [9.00ms]']);
+    });
+
+    it('adds the bail line after the Ran line, and gives the Ran line alone when no count is printed', () => {
+        expect(bunSummaryLines('a block\nRan 2 tests across 2 files. [6.00ms]\nBailed out after 1 failure\n')).toEqual(['Ran 2 tests across 2 files. [6.00ms]', 'Bailed out after 1 failure']);
+    });
+
+    it('reads from the last pass line on when there is no Ran line', () => {
+        expect(bunSummaryLines(' 9 pass\nearlier\n 0 pass\n 1 fail\n')).toEqual(['0 pass', '1 fail']);
+    });
+
+    it('gives nothing for output with no summary', () => {
+        expect(bunSummaryLines('no summary here\n')).toEqual([]);
+    });
+
+    it('is bounded in lines and in each line\'s length', () => {
+        const lines = bunSummaryLines([' 0 pass', ...Array.from({ length: 20 }, (_, i) => `line ${i} ${'x'.repeat(300)}`)].join('\n'));
+
+        expect(lines).toHaveLength(10);
+        expect(lines.every(line => line.length <= 200)).toBe(true);
+    });
+
+    it('always keeps the counts and the Ran and Bailed out lines, and spends the rest of the bound on the other lines', () => {
+        const diagnostics = Array.from({ length: 12 }, (_, i) => ` ${i} snapshots: diagnostic`);
+        const output = [' 1 pass', ' 1 skip', ' 1 todo', ' 2 fail', ' 1 error', ...diagnostics, 'Ran 5 tests across 2 files. [9.00ms]', 'Bailed out after 2 failures'].join('\n');
+
+        expect(bunSummaryLines(output)).toEqual([
+            '1 pass', '1 skip', '1 todo', '2 fail', '1 error',
+            '0 snapshots: diagnostic', '1 snapshots: diagnostic', '2 snapshots: diagnostic',
+            'Ran 5 tests across 2 files. [9.00ms]', 'Bailed out after 2 failures',
+        ]);
+    });
+
+    it('shows a later attempt\'s summary, cut before its Ran line, rather than an earlier complete one', () => {
+        const output = [' 3 pass', ' 0 fail', 'Ran 3 tests across 1 file. [9.00ms]', 'tests/b.test.ts:', ' 0 pass', ' 1 fail'].join('\n');
+
+        expect(bunSummaryLines(output)).toEqual(['0 pass', '1 fail']);
+    });
+
+    it('shows no summary when a later attempt started after the earlier complete one and printed none', () => {
+        const output = [' 3 pass', ' 0 fail', 'Ran 3 tests across 1 file. [9.00ms]', 'bun test v1.4.5 (a7733435c)', 'tests/b.test.ts:', '(fail) b [1.00ms]'].join('\n');
+
+        expect(bunSummaryLines(output)).toEqual([]);
+    });
+});
+
+describe('headWithSummary', () => {
+    const summary = ' 0 pass\n 1 fail\n 1 error\nRan 1 test across 1 file. [4.00ms]';
+
+    it('returns a text that fits as it is', () => {
+        expect(headWithSummary(`short\n${summary}`, 1000)).toBe(`short\n${summary}`);
+    });
+
+    it('keeps the head and adds bun\'s summary lines when the limit cuts them off', () => {
+        expect(headWithSummary(`${'x'.repeat(50)}\n${summary}`, 10)).toBe(`${'x'.repeat(10)}\n…\n0 pass\n1 fail\n1 error\nRan 1 test across 1 file. [4.00ms]`);
+    });
+
+    it('gives only the head for a long text with no summary', () => {
+        expect(headWithSummary('y'.repeat(50), 10)).toBe('y'.repeat(10));
+    });
+
+    it('does not repeat a summary that lies wholly inside the head', () => {
+        const text = `${summary}\n${'z'.repeat(100)}`;
+
+        expect(headWithSummary(text, summary.length)).toBe(summary);
+        expect(headWithSummary(text, summary.length + 5)).toBe(text.slice(0, summary.length + 5));
+    });
+
+    it('adds the summary when the head cuts it off part way', () => {
+        expect(headWithSummary(`${summary}\nlater`, 20)).toBe(`${summary.slice(0, 20)}\n…\n0 pass\n1 fail\n1 error\nRan 1 test across 1 file. [4.00ms]`);
+    });
+
+    it('measures where the summary ends in the coloured text it cuts', () => {
+        const coloured = `${ESC}[31m 1 fail${ESC}[0m`;
+        const text = ` 0 pass\n${coloured}\nRan 1 test across 1 file. [4.00ms]\n${'q'.repeat(100)}`;
+        const end = text.indexOf('[4.00ms]') + '[4.00ms]'.length;
+
+        expect(headWithSummary(text, end)).toBe(text.slice(0, end));
+        expect(headWithSummary(text, end - 1)).toEndWith('…\n0 pass\n1 fail\nRan 1 test across 1 file. [4.00ms]');
+    });
+
+    it('keeps the Ran and Bailed out lines of a long summary within the line bound', () => {
+        const diagnostics = Array.from({ length: 12 }, (_, i) => `diag ${i}`);
+        const text = `${'x'.repeat(50)}\n 0 pass\n 1 fail\n${diagnostics.join('\n')}\nRan 1 test across 1 file. [4.00ms]\nBailed out after 1 failure`;
+        const shown = headWithSummary(text, 10).split('\n');
+
+        expect(shown).toHaveLength(2 + 10);
+        expect(shown.slice(-2)).toEqual(['Ran 1 test across 1 file. [4.00ms]', 'Bailed out after 1 failure']);
     });
 });

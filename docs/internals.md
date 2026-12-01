@@ -321,8 +321,8 @@ first execution (0.03 to 0.09 ms for 17 files, about 1.3 ms for 5,000).
 | What happened in the mutant run | Result |
 |---|---|
 | One or more tests failed and could be matched to dry-run tests | **Killed**, `killedBy` lists them |
-| No failing test, but a non-zero fail or error count (` 1 fail`, ` 1 error`, `Bailed out after 1 failure`): bun printed an error outside any test (`# Unhandled error between tests`), from a test file that failed to load, a describe body or a hook that threw, or a rejection nothing caught. Bun's summary shows that no test ran, and the block was printed right below the header of one file the run handed bun | **Killed**, `killedBy` lists that file's selected dry-run tests (see *Who killed a mutant that stopped a file loading* below) |
-| The same, but some test ran (passed) in the run, or no block can be pinned on one file of the run, or no selected dry-run test belongs to the file | **Killed**, empty `killedBy` (warned) |
+| No failing test, but a non-zero fail or error count (` 1 fail`, ` 1 error`, `Bailed out after 1 failure`): bun printed an error outside any test (`# Unhandled error between tests`), from a test file that failed to load, a describe body or a hook that threw, or a rejection nothing caught. The block was printed right below the header of one file the run handed bun, and bun's summary shows that no test ran, in the run or in a run of that file alone (and then a control run shows the file loading alone without the mutant) | **Killed**, `killedBy` lists that file's selected dry-run tests (see *Who killed a mutant that stopped a file loading* below) |
+| The same, but the file's run alone did not fail to load with no test run either (or was not made), or its control run did not show it loading without the mutant, or no block can be pinned on one file of the run, or no selected dry-run test belongs to the file | **Killed**, empty `killedBy` (warned, with the reason) |
 | Tests failed but none could be matched to a dry-run test | **Killed**, empty `killedBy` (warned) |
 | Every selected test passed: exit 0 and bun printed its summary | **Survived** |
 | Exit 0 with no summary (a test, hook or module called `process.exit(0)`), after a failing test that matches a dry-run test was reported (possible without bail) | **Killed**, `killedBy` lists the failing tests |
@@ -355,8 +355,20 @@ note for a `.failing` test that passed. When the lines before such a note hold n
 error heading (a timed-out test after other tests' output), the note alone is the reason. Each
 test's report is cut at 4,000 characters, before its notes are added, so a note is never cut; the reports of
 several failing tests (a run without bail) are joined with a blank line. A Killed run with no
-failing-test report, such as a test file that failed to load, gives the first 1,000 characters of
-bun's stderr instead.
+failing-test report gives the first 1,000 characters of bun's stderr instead. When no test failed
+(a test file that failed to load, say) or none could be identified, that is followed, when it cuts
+bun's summary off, by bun's summary lines (see below); a run with a failing test that bun printed
+no report for gives the 1,000 characters alone.
+
+Bun's summary lines, in that message and in the no-killing-test warning, are the block from the
+` N pass` line nearest above the last `Ran N tests` line through that line and the
+`Bailed out after N failures` line, at most ten lines of at most 200 characters each. The `Ran`
+and `Bailed out` lines and the pass, skip, pending, fail and error counts are always among them;
+other lines of the block (`N expect() calls`, snapshot counts) fill what is left. They are not
+added when the cut-off text already holds the whole block. When the output holds a complete
+summary and then a later attempt cut short, the later one is shown: a ` N pass` line after the
+last `Ran` line is read as a summary cut before its `Ran` line, and a later `bun test v…` banner
+with no summary after it shows none rather than the earlier attempt's.
 
 **Why load failures are Killed.** A mutant can stop a test file from loading: a source module
 throws at import (a mutated module-level constant or config object, say), a source file no longer
@@ -376,15 +388,20 @@ stopped, and otherwise leaves `killedBy` empty.
 Bun prints such an error as an `# Unhandled error between tests` block, but the block is not
 specific to a file that failed to load: a `describe` body that throws beside a test that still
 passes, or a rejection an `afterAll` hook leaves behind after the file's tests passed, print the
-same block. Mutant runs hide passing tests (`onlyFailures`), so no line says which file's tests
-ran; only bun's summary counts do, and they are for the whole run. Measured on bun 1.4.5, the
-runner credits a block's file when all of these hold:
+same block, and an asynchronous error that an earlier file's test left behind (a timer that
+throws) can be raised while the next file is loading, which prints it below the next file's
+header. Mutant runs hide passing tests (`onlyFailures`), so no line says which file's tests ran;
+only bun's summary counts do, and they are for the whole run. Measured on bun 1.4.5, the runner
+credits a block's file when all of these hold:
 
 - **No test ran.** Without bail: ` 0 pass`, a `Ran N tests` count equal to the skip, pending and
   fail counts together, and no more fails than blocks (each file that fails to load counts one).
   With bail bun prints no counts: `Ran N tests` must equal the `Bailed out after K failures`
   count, so the run counted nothing but the failure that stopped it (a skipped test before it
-  counts too, and then nothing is credited).
+  counts too). When the run's summary does not show this (another file's tests passed before
+  the file that failed, as in a static mutant's run whose likeliest killers come first, or the
+  whole suite ran without bail), the runner runs that file alone, and the run alone must show it:
+  see *Confirming a load failure alone* below.
 - **The block names one file of the run.** The last line before it that is not blank is a file
   header (`tests/a.test.ts:`, also with GitHub Actions' `::group::` prefix), and since the block
   before it nothing else looks like a header: bun prints a file's header the first time the file
@@ -408,10 +425,76 @@ through a barrel included:
 - without covering tests (a static mutant, `coverageAnalysis` `'all'` or `'off'`, a run of
   Stryker's `testFiles`), every test of the file that ran in the dry run.
 
+When the run was narrowed by a `--test-name-pattern`, a selected test must also be one the
+pattern as spawned certainly selects: bun's exact name for it is in the registry and the pattern
+matches it, or the name the pattern was built from needed no rewrite of the id. A test whose
+name was rebuilt by collapsing ` > ` or stripping a ` [N]` suffix may be one bun's name for which
+the pattern does not match (a literal title `a > b` is rebuilt as `a b`), so it did not run and
+is not credited. This holds for the direct credit and for the credit after a run alone, which has
+the same pattern; a full-suite retry has no pattern, so it is not narrowed this way.
+
+**Confirming a load failure alone.** When the blocks name files of the run and the run's summary
+is all that refused the credit, the runner runs each such file that has selected tests alone,
+through the same spawn as the mutant run: the active mutant, bun arguments, mutant-run bunfig,
+preload, bail setting, sequential mode, memory limit and hit limit, and the same
+`--test-name-pattern` when the run was narrowed, with the file list cut to that one file. Its
+environment differs from the run's in what the runner sets for the preload: a hit-limit token of
+its own, no watch list (no witness: the run already passed it), and, like every child, no
+`STRYKER_BUN_PROFILE` (it reports to no profile). The run alone confirms its file only when it
+exits non-zero with no failing test, a block right below that file's header, and a summary that
+shows no test ran, as above. Run alone, the file cannot show another file's passing tests or
+another file's errors, so its block and its summary are its own. Anything else confirms nothing:
+a pass, a real failing test, a stop at the time limit or for `bun.maxChildRss`, the hit limit, a
+signal, a block under no header or another one, or tests counted beside the block.
+
+A file can also fail to load alone for a reason of its own: it depends on setup an earlier file
+of the suite does, so it throws at load whenever it runs alone, with the mutant or without. So a
+confirmed run alone is followed by a **control run**: the same file alone, spawned the same way
+but with no mutant active (and so no hit limit). The file is credited only when the control run
+shows it loading: it ran to bun's summary, its `Ran N tests` line counts at least one test, it
+printed no error block at all, and it was neither stopped, signalled nor unable to start. Its
+tests need not pass: a failing test is not a load failure. A block right below the file's header
+means the file fails to load alone without the mutant too, and anything else is inconclusive;
+both credit nothing, and the warning says which. A control run has no mutant, so its outcome for
+a file and pattern is the same for every mutant: the runner keeps a conclusive one (loads, or
+fails to load) for its lifetime, keyed by the working directory, the file, the pattern and the
+bail setting, so each costs at most one spawn per worker, and a file known to fail to load alone
+without the mutant is not run alone again. An inconclusive one (stopped at the deadline, by a
+dispose or for memory, a signal, a start that failed) is not kept.
+
+Neither run ever changes the run's verdict (Killed): they only add tests to `killedBy`. A run
+alone or a control run that throws or rejects (its spawn, say) confirms nothing, and the run's
+own result is returned as it was, with the reason in the warning.
+
+- The runs alone and control runs are made one at a time, after the mutant run, and spend what is
+  left of the same deadline as the run (Stryker's per-mutant timeout less the runner's margin).
+  Each reads the clock once and gets what is left less the longest stopping it can take: the
+  SIGTERM-to-SIGKILL grace (500 ms) plus the wait for a killed child's output to close (2,000
+  ms). So even a child that ignores SIGTERM and leaves its pipes held open is gone, and its result
+  read, by the deadline, and Stryker's own timer never fires on a run that was Killed. When what
+  is left cannot cover that and a useful run (one grace period, 500 ms), the run is not made and
+  the warning says so; with a short per-mutant timeout (under about four seconds), no file is run
+  alone at all. A control run counts against the same deadline.
+- At most three files are run alone per mutant; control runs do not count against that. With
+  bail, which is the default, a run names one file; without bail, a mutant in a module many test
+  files import can make all of them fail to load. One confirmed file already makes the kill
+  reusable, so files past the third get no credit from a run alone: the warning names them when
+  nothing is credited, and a debug line does when a file is.
+- A file is run in a process of its own rather than all of them in one, since a shared run could
+  again print one file's errors below another's header.
+- A run of one file only (a mutant whose covering tests are all in it) is not run again: the run
+  alone would be the same run.
+- Once `dispose()` begins, no run alone or control run starts: the one in flight is killed (SIGTERM,
+  then SIGKILL), the files still queued are not run, and nothing is credited from this path, since
+  the preload and bunfig they use are being removed. A runner Stryker initializes again afterwards
+  runs files alone again.
+
 In practice credit goes to a targeted run in which every covering file fails to load (one file,
 or several without bail; with bail, the first file bun ran, when it failed before any test ran),
-and to a static run with bail whose first file fails to load. A run in which some other file's
-tests pass gets none.
+to a static run with bail whose first file fails to load, and, after a run alone and its control
+run, to a file that failed to load after other files' tests passed and loads without the mutant.
+A describe body that throws beside a test that passes, an error left behind by an earlier file,
+and a file that fails to load alone without the mutant too get none.
 
 The dry run records which of its test ids belong to which test file (skipped tests left out) and
 shares the list through the registry; each id in `killedBy` comes from that list, so it is always
@@ -423,13 +506,19 @@ What crediting the file's tests does and does not buy: Stryker reuses the Killed
 least one credited test is unchanged, and re-runs the mutant once none is, as for any other kill. It does not track a test file's top-level code
 or its imports, so an edit there, outside any test body, does not by itself make Stryker re-run
 the mutant; `--force` re-runs everything. One case the checks above cannot tell apart, and that is
-accepted: an asynchronous error that one file starts and that is raised while the next file is
-loading is printed under the next file's header, and bun then registers none of that file's tests.
-That file's tests did not run, so when no other test ran either it is credited.
+accepted: in a run in which no test ran at all, an asynchronous error that one file that failed
+to load starts and that is raised while the next file is loading is printed under the next
+file's header, and bun then registers none of that file's tests. That file's tests did not run,
+so it is credited.
 
 When nothing can be credited `killedBy` stays empty and the runner warns
-`no killing test identifiable`; such a mutant runs again on every incremental run. A signal death
-or an early exit 0 with no failing test is Error whatever blocks bun printed (see the table above).
+`no killing test identifiable — emitting empty killedBy (<reason>)`, where the reason names the
+condition that refused the credit (no file list, no test index, a block under no single file's
+header, no selected test in the file, or other tests that may have run, with what each file's run
+alone and its control run showed, why a file was not run alone, or that the run was that one
+file alone, or that the runner was disposed meanwhile); such a mutant runs again on every
+incremental run. A signal death or an early exit 0 with no failing test is Error whatever blocks
+bun printed (see the table above).
 
 **Why crashes are Error.** A signal death or a failed spawn is not evidence that a test caught the
 mutant, so it scores Killed only when a failing test was reported and matched to a known test.
@@ -1617,12 +1706,16 @@ affected more than one mutant:
 | `bun test exited 0 before printing its summary, scoring as Error rather than Survived` | `Mutant <id>: bun exited 0 before running every selected test: ... — scoring as Error rather than Survived` |
 | `inconclusive timeout, scoring as Error rather than Timeout` | `Mutant <id>: inconclusive timeout, scoring as Error rather than Timeout` |
 | `failed test names could not be resolved to dry-run test ids` | `Mutant <id>: <N> failed test name(s) could not be resolved to dry-run test ids ...` |
-| `no killing test identifiable, emitting empty killedBy` | `Mutant <id>: no killing test identifiable — emitting empty killedBy` |
+| `no killing test identifiable, emitting empty killedBy` | `Mutant <id>: no killing test identifiable — emitting empty killedBy (<reason>)` |
 | `bun test child exceeded maxChildRss, reporting a timeout` | `bun test child exceeded maxChildRss (<N> bytes observed) during mutant run <id>` |
 | `dryRun registry file has an unexpected version (skipped)`, `dryRun registry file is malformed (treated as absent)`, `failed to load the dryRun registry file` | a worker that never ran the dry run could not use the shared registry; it retries on every mutant |
 
 The signal and no-evidence warnings include the first 600 (signal) or 500 (no evidence) characters
 of bun's output, which in a mutant run lists no passing test (see [Mutant runs](#mutant-runs)). The
+no-killing-test warning includes the first 600 characters of stdout and of stderr, each followed,
+when that cuts bun's summary off, by its summary lines (see
+[How results are scored](#how-results-are-scored)), so the `Ran N tests` and `Bailed out` lines
+always show. The
 early-exit warning includes the last 500 characters of its output (stdout, then stderr), which show
 where the exit happened.
 Run Stryker with `logLevel: 'debug'` (or `--logLevel debug`) to see every occurrence.
@@ -1757,7 +1850,8 @@ live child's group, and re-raises the signal so the default behaviour is preserv
 
 - **`dispose()` kills any run still in flight.** If Stryker disposes a runner while its `dryRun`
   or `mutantRun` has not finished (tearing down a stuck worker, say), the child is killed the same
-  way.
+  way, and a mutant run confirming a load failure starts no further run of a file alone (see
+  *Confirming a load failure alone* in [How results are scored](#how-results-are-scored)).
 - **A lifeline pipe covers a parent killed outright.** If the Stryker worker is killed with
   SIGKILL, no cleanup code runs at all. So every child is spawned with an extra pipe on file
   descriptor 3 (named to it in `__STRYKER_LIFELINE_FD__`), whose other end only the worker holds.

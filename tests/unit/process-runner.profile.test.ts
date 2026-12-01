@@ -160,13 +160,20 @@ describe('process-runner run profile', () => {
         expect(spawnedEnv()[PRELOAD_TIMINGS_ENV]).toBe('1');
     });
 
-    it('leaves an unprofiled spawn\'s environment alone and writes nothing', async () => {
+    it('keeps an unprofiled spawn\'s child (a load failure\'s run alone, say) from profiling runners it starts too, and writes nothing', async () => {
         process.env[PROFILE_ENV] = file;
         const resultPromise = runBunTests({ bunPath: 'bun', timeout: 5000 });
         fake.emit('stderr', 'data', Buffer.from('tests/a.test.ts:\nRan 1 test\n'));
         fake.emit('child', 'close', 0, null);
         await resultPromise;
-        expect(spawnedEnv()[PROFILE_ENV]).toBe(file);
+        expect(spawnedEnv()).not.toHaveProperty(PROFILE_ENV);
         expect(await fsp.readdir(dir)).toEqual([]);
+    });
+
+    it('keeps the profile variable out of a child even when the configured env sets it', async () => {
+        const resultPromise = runBunTests({ bunPath: 'bun', timeout: 5000, env: { [PROFILE_ENV]: file } });
+        fake.emit('child', 'close', 0, null);
+        await resultPromise;
+        expect(spawnedEnv()).not.toHaveProperty(PROFILE_ENV);
     });
 });

@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect } from 'bun:test';
-import { buildTestNamePattern, MAX_TEST_NAME_PATTERN_LENGTH, TEST_FILE_SUFFIX_PATTERN, TEST_FILE_SUFFIX_RE } from '../../src/utils/test-name-pattern.js';
+import { buildTestNamePattern, MAX_TEST_NAME_PATTERN_LENGTH, TEST_FILE_SUFFIX_PATTERN, TEST_FILE_SUFFIX_RE, testNamePatternSelector } from '../../src/utils/test-name-pattern.js';
 
 // ── buildTestNamePattern unit tests ────────────────────────────────────────
 
@@ -285,6 +285,45 @@ describe('buildTestNamePattern — testNameIndex fast path', () => {
         const result = buildTestNamePattern(testFilter, index);
         // Falls through to lossy reconstruction (suffix stripped), NOT the exact value above.
         expect(result).toBe('^(?:Suite dup)$');
+    });
+});
+
+describe('testNamePatternSelector', () => {
+    const FILE = 'tests/a.test.ts';
+
+    it('selects an id whose name the pattern was built from without a rewrite', () => {
+        const ids = [`${FILE} > plain`, `${FILE} > with (parens) and $`];
+        const selects = testNamePatternSelector(buildTestNamePattern(ids)!);
+
+        expect(ids.map(id => selects(id))).toEqual([true, true]);
+        expect(selects(`${FILE} > other`)).toBe(false);
+    });
+
+    it('does not select an id whose name was rebuilt with a collapsed " > ": a literal `a > b` title is `a > b` to bun, not `a b`', () => {
+        const nested = `${FILE} > a > b`;
+        const pattern = buildTestNamePattern([nested])!;
+
+        expect(pattern).toBe('^(?:a b)$');
+        expect(testNamePatternSelector(pattern)(nested)).toBe(false);
+    });
+
+    it('does not select an id whose name was rebuilt by stripping a " [N]" suffix, which may be the title\'s own text', () => {
+        const dup = `${FILE} > dup [1]`;
+
+        expect(testNamePatternSelector(buildTestNamePattern([dup])!)(dup)).toBe(false);
+    });
+
+    it('selects by bun\'s exact name from the index, and only when the pattern matches it', () => {
+        const nested = `${FILE} > a > b`;
+        const index = new Map([[nested, 'a > b'], [`${FILE} > dup [1]`, 'dup']]);
+        const pattern = buildTestNamePattern([nested, `${FILE} > dup [1]`], index)!;
+        const selects = testNamePatternSelector(pattern, index);
+
+        expect(pattern).toBe('^(?:a > b|dup)$');
+        expect(selects(nested)).toBe(true);
+        expect(selects(`${FILE} > dup [1]`)).toBe(true);
+        // In the index, but the pattern was built from other ids.
+        expect(testNamePatternSelector('^(?:other)$', index)(nested)).toBe(false);
     });
 });
 

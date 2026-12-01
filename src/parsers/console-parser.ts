@@ -532,6 +532,100 @@ export function readBunSummary(output: string): BunSummary {
     return summary;
 }
 
+/** At most this many of bun's summary lines are shown by {@link bunSummaryLines}, each cut to {@link SUMMARY_LINE_CHARS}, so the text stays bounded whatever a run prints. */
+const MAX_SUMMARY_LINES = 10;
+const SUMMARY_LINE_CHARS = 200;
+
+/** The banner bun prints (on stdout) when a `bun test` run starts: `bun test v1.4.5 (a7733435c)`. */
+const BANNER_LINE = /^\s*bun test v\d/;
+
+/**
+ * The indexes of the non-blank lines of bun's summary block in `lines` (ANSI already stripped),
+ * in order, or none when the output shows no summary of the run. Located as
+ * {@link readBunSummary} locates it: from the ` N pass` line nearest above the last `Ran N tests`
+ * line through the Ran line, then each `Bailed out after N failures` line after it; without a Ran
+ * line, from the last ` N pass` line to the end. Output can also hold an earlier attempt's
+ * complete summary and then a later attempt cut short: a ` N pass` line after the last Ran line
+ * is the later attempt's summary, cut before its Ran line, and is read as a summary with no Ran
+ * line; a later `bun test v…` banner with no pass line after it means the later attempt printed
+ * no summary, so none is shown rather than the earlier attempt's.
+ */
+function summaryLineIndexes(lines: readonly string[]): number[] {
+    const lastIndex = lines.length - 1;
+    const lastPass = lastLineMatching(lines, lastIndex, PASS_LINE, false);
+    let ran = lastLineMatching(lines, lastIndex, RAN_LINE, false);
+    if(ran !== undefined && lastPass !== undefined && lastPass.index > ran.index) {
+        ran = undefined;
+    }
+    let block: number[];
+    if(ran === undefined) {
+        block = lastPass === undefined ? [] : Array.from({ length: lines.length - lastPass.index }, (_, offset) => lastPass.index + offset);
+    } else {
+        const after = lines.slice(ran.index + 1);
+        if(after.some(line => BANNER_LINE.test(line))) {
+            return [];
+        }
+        const ranIndex = ran.index;
+        const start = lastLineMatching(lines, ranIndex - 1, PASS_LINE, true)?.index ?? ranIndex;
+        const bail = after.flatMap((line, offset) => (BAIL_LINE.test(line) ? [ranIndex + 1 + offset] : []));
+        block = [...Array.from({ length: ranIndex + 1 - start }, (_, offset) => start + offset), ...bail];
+    }
+    return block.filter(index => lines[index].trim() !== '');
+}
+
+/**
+ * Which of the summary block's line indexes ({@link summaryLineIndexes}) to show within
+ * {@link MAX_SUMMARY_LINES}, in order: the anchor lines first (the `Ran N tests` and `Bailed out`
+ * lines, then the pass, skip, pending, fail and error counts), then the block's other lines
+ * (`N expect() calls`, test output in a summary cut before its Ran line) while room is left.
+ */
+function shownSummaryIndexes(lines: readonly string[], block: readonly number[]): number[] {
+    const ends = block.filter(index => RAN_LINE.test(lines[index]) || BAIL_LINE.test(lines[index]));
+    const counts = block.filter(index => COUNT_LINE.test(lines[index]));
+    const rest = block.filter(index => !ends.includes(index) && !counts.includes(index));
+    return [...new Set([...ends, ...counts, ...rest])].slice(0, MAX_SUMMARY_LINES).toSorted((a, b) => a - b);
+}
+
+/**
+ * Bun's summary block as printed, for diagnostics only (nothing is counted from it), located by
+ * {@link summaryLineIndexes}: trimmed, blank lines dropped, each line cut to
+ * {@link SUMMARY_LINE_CHARS}, and at most {@link MAX_SUMMARY_LINES} lines, among which the
+ * `Ran N tests` and `Bailed out` lines and the counts are always kept ({@link shownSummaryIndexes}).
+ * Empty when the output shows no summary of the run.
+ */
+export function bunSummaryLines(output: string): string[] {
+    const lines = stripAnsi(output).split('\n');
+    return shownSummaryIndexes(lines, summaryLineIndexes(lines)).map(index => lines[index].trim().slice(0, SUMMARY_LINE_CHARS));
+}
+
+/**
+ * The first `limit` characters of `text`, and, when that cuts off bun's summary, `…` and the
+ * summary's lines ({@link bunSummaryLines}), so a long output still shows how the run ended (its
+ * `Ran N tests` and `Bailed out` lines) in bounded text. A text of at most `limit` characters, a
+ * text with no summary, and one whose summary lies wholly inside those characters give just its
+ * first `limit` characters.
+ */
+export function headWithSummary(text: string, limit: number): string {
+    const head = text.slice(0, limit);
+    if(text.length <= limit) {
+        return head;
+    }
+    const lines = text.split('\n');
+    const plain = lines.map(line => stripAnsi(line));
+    const block = summaryLineIndexes(plain);
+    if(block.length === 0) {
+        return head;
+    }
+    // Where the block's last line ends in `text`: each line before it is followed by its '\n'.
+    const last = block.at(-1)!;
+    const blockEnd = lines.slice(0, last + 1).reduce((offset, line) => offset + line.length + 1, 0) - 1;
+    if(blockEnd <= limit) {
+        return head;
+    }
+    const shown = shownSummaryIndexes(plain, block).map(index => plain[index].trim().slice(0, SUMMARY_LINE_CHARS));
+    return `${head}\n…\n${shown.join('\n')}`;
+}
+
 /**
  * Parse summary lines from output
  */
