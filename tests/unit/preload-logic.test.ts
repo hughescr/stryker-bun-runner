@@ -164,6 +164,7 @@ describe('preload-logic', () => {
                 syncToken:     undefined,
                 coverageFile:  '/path/to/coverage.json',
                 activeMutant:  '123',
+                runtimeOnly:   false,
                 hitLimit:      undefined,
                 hitLimitToken: undefined,
                 keysOnly:      false,

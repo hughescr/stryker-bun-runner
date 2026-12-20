@@ -10,7 +10,8 @@ coverage so that each mutant runs only the tests that reach it.
 - **Per-test coverage**, so each mutant runs only its covering tests, in only their files,
   cheapest file first; a static mutant's whole-suite run starts with the files likeliest to kill it.
 - **Honest scoring**: a crash or a run that proves nothing is an Error, not a kill; a test file
-  that a mutant stops from loading is a kill; an infinite loop is stopped early and scored Timeout.
+  that a mutant stops from loading is a kill by default. An infinite loop is stopped early and
+  scored Timeout.
 - **A strict dry run** that fails loudly rather than hand Stryker incomplete coverage.
 - **Only the files your tests load are imported**, so a file that no test loads, such as an app's
   entry point, cannot break the dry run.
@@ -317,8 +318,9 @@ Most projects need no config change, but these differ from 1.4:
   uses it to record which tests reach each mutant.
 - **Covering tests**: the tests that reached a mutant in the dry run. A mutant run normally runs
   only these.
-- **Static mutant**: a mutant in code that runs only while a module loads (module-level constants,
-  top-level setup), so no single test covers it, and every test has to run for it.
+- **Static mutant**: a mutant reached outside any test, for example at module load or in
+  a `beforeAll` hook. If tests reach it too, Stryker calls it a hybrid mutant. Both run the
+  whole suite by default. See [`ignoreStatic`](#ignorestatic-faster-but-skips-module-level-code).
 - **Full-suite fallback**: a mutant that had covering tests but ran the whole suite instead, because
   the list of test names was too long for the command line or matched no test.
 - **killedBy**: the tests Stryker records as having killed a mutant. Incremental mode uses it to
@@ -371,6 +373,7 @@ Runner options go under `bun` in your Stryker config. Stryker validates them: an
 | `bun.testFiles` | `string[]` (non-empty) | none | The test files or directories to run, instead of auto-discovery. See [Choosing the test files](#choosing-the-test-files). |
 | `bun.alwaysImport` | `'all'` or `string[]` of globs | none | Mutated files that the dry run imports before the tests even when no test loads them, so that their module-level code runs before any test. `'all'` imports every file that `mutate` matches, in one run of the tests, as earlier versions did. A glob is matched against the project-relative paths of the files that `mutate` matches (dot files and dot directories included), so it cannot add a file that `mutate` leaves out. Negated (`!`) globs are rejected, and the runner warns about a glob that matches none of the files. See [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports). |
 | `bun.importDiscovery` | `'scan'` or `'run'` | `'scan'` | How the dry run finds out which mutated files the tests load. `'scan'`: by reading the import statements of the test files and preloads, with a [plain run](#terms) of the tests first only when the import statements cannot settle it. `'run'`: always with a plain run of the tests first, which also finds files that a package loads, at the cost of a second run of your suite. When the tests' imports and `bun.alwaysImport` together cover every mutated file, there is nothing to find out, and either value gives one run. |
+| `bun.requireFailingTestForKill` | `boolean` | `false` | Require an individual failing test for a kill. An error outside a test, such as a failed import, then scores Error if no test fails. See [How results are scored](#how-results-are-scored). |
 | `bun.smol` | `boolean` | `false` | Pass Bun's `--smol` to every process: a smaller JavaScriptCore heap at some cost to speed. |
 | `bun.maxChildRss` | `number` (bytes, >= 0) | none | Soft memory ceiling per `bun test` process. One that exceeds it is killed and that run scored Timeout. |
 | `bun.rssCheckIntervalMs` | `number` (ms, >= 0) | `1000` | How often to check `maxChildRss`. |
@@ -394,6 +397,7 @@ export default {
     testFiles: ['tests'],          // a directory: every test file below it (omit to auto-discover)
     alwaysImport: ['src/plugins/**'], // imported before the tests even if no test loads them; 'all' for every mutated file
     importDiscovery: 'scan',       // 'run': always make a plain run of the tests first
+    requireFailingTestForKill: false, // true to require a failed test for a kill
     smol: true,
     maxChildRss: 1_500_000_000,    // about 1.5 GB per bun test process
     rssCheckIntervalMs: 1000,
@@ -466,7 +470,7 @@ mutants, and so how many tests each mutant runs:
 
 | Value | What the runner records in the dry run | What each mutant runs |
 |---|---|---|
-| `'perTest'` (default) | which tests reach each mutant | only the tests that reach it ([static mutants](#terms): every test); a mutant no test reaches is NoCoverage |
+| `'perTest'` (default) | which tests reach each mutant | only the tests that reach it, or every test by default for [static mutants](#terms); a mutant no test reaches is NoCoverage |
 | `'all'` | only whether some test reaches each mutant | every test, for each mutant that some test reaches; a mutant no test reaches is NoCoverage |
 | `'off'` | nothing about mutants | every test, for every mutant; no mutant is NoCoverage (one no test reaches is Survived) |
 
@@ -1153,15 +1157,16 @@ More: [Mutant runs](docs/internals.md#mutant-runs), [the dry run in detail](docs
 
 ### How results are scored
 
-- **Killed** when a test fails, or when bun reports an error outside any test (a test file that
-  fails to load, a describe body or a hook that throws) with a failure or error count but no
-  failing test. `killedBy` lists the failing tests. With no failing test it lists the selected
-  tests of each file that failed to load only when bun's summary shows that no test ran at all
-  (passing tests are hidden in mutant runs, so nothing else shows whose tests ran), and the error
-  was printed right below the header of one of the files the run handed bun; otherwise it is empty
-  and the mutant re-runs on every incremental run. Stryker reuses a Killed result while at least
-  one test in `killedBy` is unchanged; it does not track a test file's top-level code or its
-  imports, so an edit there alone does not make it re-run the mutant. `--force` re-runs everything.
+- **Killed** when a test fails. By default, a mutant is also Killed when bun reports an error
+  outside any test (a file that fails to load, a `describe` body or a hook that throws) with a
+  failure or error count but no failing test. `killedBy` lists the failing tests. With no failing
+  test it lists the selected tests of each file that failed to load only when bun's summary
+  shows that no test ran at all (passing tests are hidden in mutant runs, so nothing else shows
+  whose tests ran), and the error was printed right below the header of one of the files the
+  run handed bun. Otherwise `killedBy` is empty and the mutant re-runs on every incremental run.
+  Stryker reuses a Killed result while at least one test in `killedBy` is unchanged. It does
+  not track a test file's top-level code or its imports, so an edit there alone does not make
+  it re-run the mutant. `--force` re-runs everything.
 - **Survived** when every selected test passes and bun finishes the run (prints its summary).
 - **Timeout** when the hit limit is exceeded, the time limit is reached, or `bun.maxChildRss` is
   exceeded.
@@ -1170,6 +1175,20 @@ More: [Mutant runs](docs/internals.md#mutant-runs), [the dry run in detail](docs
   count, exited 0 before running every selected test (a test, hook or module called
   `process.exit(0)`) with no failing test that matches a known test, or a full-suite fallback ran out of the time Stryker sized
   for the covering tests. An early exit is never Survived: the tests after it never ran.
+
+Set `bun.requireFailingTestForKill` to `true` to require an individual test failure for a kill.
+If bun exits non-zero with a failure or error count but reports no failing test, the runner
+returns Error without naming any killing tests. This applies even when another test passed.
+Stryker reports `RuntimeError` and leaves the mutant out of the score.
+
+Bun reports failed imports and errors during test collection the same way as some hook failures
+and unhandled rejections. The option covers all of them. If bun also reports a failing test,
+the usual Killed rules apply. With bail on, a load failure can stop the run before that test.
+
+With `incremental`, run `bunx stryker run --force` once after turning the option on or off.
+Stryker can reuse a previous Killed or RuntimeError result across the change. It can also reuse
+a RuntimeError with no killing test if no new test covers the mutant. Use `--force` again to
+recheck a cached error after changing a top-level import or hook.
 
 The full table and the reasoning: [How results are scored](docs/internals.md#how-results-are-scored).
 
@@ -1192,7 +1211,7 @@ still the slow part.
 - **Incremental mode.** With Stryker's `incremental: true`, a run reuses the previous results
   (`reports/stryker-incremental.json` by default) and only re-tests mutants whose code or covering
   tests changed. The runner keeps test ids stable across runs, so results stay reusable. Run with
-  `--force` only when the cached results look wrong.
+  `--force` after changing `bun.requireFailingTestForKill` or when the cached results look wrong.
 - **`concurrency`.** Stryker runs this many workers, each with one `bun test` process at a time; with
   a checker, Stryker splits it between checker and test-runner processes. More is faster until CPU or
   memory runs out: peak memory is roughly `concurrency` × the memory one run of your suite needs. On a
@@ -1204,11 +1223,15 @@ still the slow part.
 
 ### `ignoreStatic`: faster, but skips module-level code
 
-Each [static mutant](#terms) runs your whole suite in a fresh process, so a project with many
-module-level constants or much top-level setup can spend a large part of its time on them.
-Stryker's `ignoreStatic: true` skips them. They are then never tested and not counted in your score,
-so a bug a mutant there would have revealed goes unnoticed. Leave it off if module-level behaviour
-matters to you; turn it on if run time matters more.
+By default each [static mutant](#terms) runs your whole suite in a fresh process. This can
+be expensive when a project has many module-level constants or much top-level setup.
+With `ignoreStatic: true`, Stryker skips mutants reached only outside tests. It excludes them
+from the score. Leave this option off if you need to test module initialisation.
+
+If both a `beforeAll` hook and a test call the same function, the dry run records both hits.
+With `ignoreStatic: true`, Stryker still runs the covering test. The runner activates the mutant
+during the test, so the hook sees the original function. [Workers and child processes](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process)
+need the mutant active at launch.
 
 ```javascript
 export default {
@@ -1404,7 +1427,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `The coverage preload reported problems on the dry-run child's stderr` | The preload could not write coverage, for example. | Read the `[Stryker Coverage]` lines it quotes. |
 | `The dry run's coverage data shows no mutant covered by any test` | Every mutant would be NoCoverage. | Check that `mutate` matches the files your tests import, and that tests import sources, not a built copy in `dist/`. |
 | `Bun exited with code <N> and its console output reported <N> failed test(s), but no failing test could be identified` | Usually an unhandled error between tests (a rejected promise nobody awaited). | Look for unawaited async work, especially in the file that ran last. |
-| `mutant coverage was recorded between tests, after '<test>' completed` | Async work from that test kept running after it ended, or a `beforeAll` ran between tests. | `await` the work in the test. Harmless if it is a `beforeAll`. |
+| `mutant coverage was recorded between tests, after '<test>' completed` | Async work from that test kept running after it ended, or a `beforeAll` ran between tests. | `await` the work in the test. A `beforeAll` hit is static. Tests that call the same code keep their own coverage. |
 | `Failed to write dryRun registry file` | Other workers cannot read the dry run's test names. | Check the temporary directory; mutants still run, with less precise test selection. |
 | `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests` ... `It does not import the other <K> itself: <files>.` (info) | Which mutated files the dry run imported before the tests, and why. Shown only when some files were left out. When it says `The tests hand <n> of them to a worker or a child process`, the mutants of those files are tested against the tests in the test files that start them, or against every test, as it says. | Nothing, unless a test loads one of the files that it does not import in a way that the runner cannot see (through a package): add that file to `bun.alwaysImport`. For a file that a worker or a child process runs, see [If a test runs a mutated file in a worker or a child process](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process). See [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports). |
 | `<file> was loaded during the dry run, but the scan of the test files' imports found no route to it. The run is discarded, and the dry run starts again` ... | The file loaded during the dry run although the test files' import statements do not lead to it (a package loaded it, say). The runner starts again with a plain run first: three runs in all. A variant names a test file that ran but that the runner did not read. | See [If a test loads a mutated file late](#if-a-test-loads-a-mutated-file-late). |
@@ -1427,6 +1450,7 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
 |---|---|---|
 | `Mutant <id>: bun test terminated by <SIGNAL>` ... `scoring as Error rather than Killed` | The process crashed (SIGSEGV, an out-of-memory kill) without a failing test. | A few can be a real crash in your suite; many mean memory pressure: lower `concurrency`, set `bun.maxChildRss`. |
 | `Mutant <id>: could not start bun test: <error>` | Bun could not be started. | Check `bun.bunPath`, `PATH` and system limits. |
+| `Mutant <id>: bun reported a failure or error without a failing test` | `bun.requireFailingTestForKill` is set and bun reported only a failure or error count. | Read the error in the mutation report. See [How results are scored](#how-results-are-scored). |
 | `Mutant <id>: bun test exited with code <N> but reported no failing test and no fail/error count` | Bun failed before running tests (a missing preload, an unreadable bunfig). | Read the output in the warning. |
 | `Mutant <id>: bun exited 0 before running every selected test` ... `scoring as Error rather than Survived` | The mutant made a test, hook or module call `process.exit(0)`, so bun stopped without its summary. | Usually nothing: the mutant changed behaviour. If many mutants do this, look for a `process.exit` in the code under test. |
 | `Mutant <id>: inconclusive timeout, scoring as Error rather than Timeout` | A full-suite fallback did not finish within the time Stryker sized for the covering tests. | Raise Stryker's `timeoutMS` or `timeoutFactor`. |
@@ -1476,7 +1500,7 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
 - **Cross-file order dependence.** Mutant runs order files by cost, not as in the dry run, so a
   global change one test file leaves behind (an unrestored `mock.module()`) can change results.
 - **No randomized order in mutant runs**, and `retry`/`rerunEach` are not supported.
-- **Static mutants** each run the whole suite in a fresh process. See
+- **Static mutants** each run the whole suite in a fresh process by default. See
   [`ignoreStatic`](#ignorestatic-faster-but-skips-module-level-code).
 - **`bun.maxChildRss` is a polled, soft limit**, not a kernel-enforced one.
 - **The dry run's fixed bounds** (the 30 s drain handshake ceiling, the 4 s silence limit) have no

@@ -106,70 +106,6 @@ export function mapCoverageToInspectorIds(
 }
 
 /**
- * Build the new perTest map, stripping mutants that are recorded in the static bucket.
- * Test entries left empty after stripping are dropped.
- */
-function buildFilteredPerTest(
-    perTestEntries: [string, Record<string, number>][],
-    staticIds: Set<string>
-): Record<string, Record<string, number>> {
-    const newPerTest: Record<string, Record<string, number>> = {};
-    for(const [testId, counts] of perTestEntries) {
-        const filteredCounts: Record<string, number> = {};
-        for(const [mutantId, hitCount] of Object.entries(counts)) {
-            if(!staticIds.has(mutantId)) {
-                filteredCounts[mutantId] = hitCount;
-            }
-        }
-        // Only keep the test entry if it still has any mutants after filtering.
-        if(Object.keys(filteredCounts).length > 0) {
-            newPerTest[testId] = filteredCounts;
-        }
-    }
-    return newPerTest;
-}
-
-/**
- * Enforce "static wins" attribution: strip from every perTest entry any
- * mutant ID that is already recorded in the static bucket.
- *
- * Module-level (top-level) code executes eagerly during preload — see
- * src/templates/coverage-preload.ts Section 3 (eager module imports) —
- * while no test is active (currentTestId is undefined), so the instrumenter
- * records module-init mutants deterministically into the raw static bucket
- * before any test runs. When tests later call into the same code, those
- * mutants can ALSO appear in perTest entries; static is the more
- * conservative claim ("run all tests for this mutant"), so it wins and the
- * perTest duplicates are stripped.
- *
- * Mutants that appear in multiple perTest entries WITHOUT a static record
- * are left untouched: multi-test coverage is the normal shape for shared
- * code paths, and preserving it is what lets Stryker plan targeted per-test
- * mutant runs and lets the incremental differ detect newly-added covering
- * tests.
- *
- * Degraded path: if a module's eager import throws during preload, the
- * preload catches the error and warns (see src/templates/coverage-preload.ts
- * Section 3) rather than crashing. That module's top-level code then runs
- * instead at the first *lazy* import of the module — i.e. while a test is
- * active — so its module-init mutants land in that single perTest entry
- * rather than in static. This matches the pre-change behavior: the removed
- * `count > 1` promotion rule never fired for single-entry mutants anyway,
- * so no protection is lost here — attribution for this rare case simply
- * isn't static.
- *
- * @param coverage - Fully-mapped MutantCoverage (perTest keys are test names)
- * @returns New MutantCoverage with static-covered mutants stripped from perTest
- */
-function stabilizeCoverage(coverage: MutantCoverage): MutantCoverage {
-    const staticIds = new Set(Object.keys(coverage.static));
-    return {
-        'static': coverage.static,
-        perTest:  buildFilteredPerTest(Object.entries(coverage.perTest), staticIds),
-    };
-}
-
-/**
  * Per-mutant hit totals exactly as Stryker core computes them
  * (mutants/test-coverage.js): the `static` count plus the count in every
  * perTest entry.
@@ -210,14 +146,9 @@ export function reachedOnly(coverage: MutantCoverage): MutantCoverage {
  * coverage, without changing which buckets it appears in.
  *
  * Stryker gives each mutant run a hitLimit of 100 × the mutant's total hits.
- * Mapping changes attribution — "static wins" strips static mutants out of
- * perTest, and keys that cannot be paired with an inspector test are dropped —
- * and both would otherwise drop hits along with it. A static mutant hit once at
- * module load and 1000 times by tests would get a limit of 100, and its
- * full-suite mutant run would be stopped as a false Timeout. So each mapped
- * mutant's shortfall is added to one bucket that already holds it: `static`
- * when it is static, else the first perTest entry holding it. Mutants that no
- * longer appear anywhere are left out; adding them would invent coverage.
+ * Hits from keys that cannot be paired with an inspector test still count
+ * towards that limit. Credit them to static if it holds the mutant, otherwise
+ * to the first test covering it. Mutants hit only by orphaned keys stay uncovered.
  *
  * @returns A copy; neither input is modified.
  * @throws Error when a mapped mutant is missing from the raw coverage or has more
@@ -236,14 +167,7 @@ export function restoreHitTotals(rawCoverage: MutantCoverage, mapped: MutantCove
     };
     // The first bucket holding each mutant, found in one pass over all of them: searching
     // the buckets once per mutant costs mutants × tests, which is minutes for a large suite.
-    const firstHolder = new Map<string, Record<string, number>>();
-    for(const counts of [result.static, ...Object.values(result.perTest)]) {
-        for(const mutantId of Object.keys(counts)) {
-            if(!firstHolder.has(mutantId)) {
-                firstHolder.set(mutantId, counts);
-            }
-        }
-    }
+    const firstHolder = firstHolders(result.static, result.perTest);
     for(const [mutantId, mappedTotal] of sumHitsByMutant(result)) {
         const bucket = firstHolder.get(mutantId)!;
         const rawTotal = rawTotals.get(mutantId);
@@ -523,17 +447,8 @@ function resolveEachTestName(
 }
 
 /**
- * The mapped coverage of file-prefixed counter keys, built in one pass over the
- * raw hits. It is exactly
- * `restoreHitTotals(raw, stabilizeCoverage({ static: raw.static, perTest: remapped }))`,
- * where `remapped` credits each resolved key's hits to its final test name
- * (merging the attempts of a retried test), without building and copying those
- * three intermediate results: on a 2,000-test suite they cost the dry run about
- * 150 ms, mostly in allocation and garbage collection.
- *
- * - A resolved key's hit on a mutant that is in `static` goes to `static`
- *   ("static wins", with the hits kept for the mutant's hitLimit); any other
- *   hit goes to the key's test.
+ * - Each resolved hit belongs to its test, even when the mutant also ran at
+ *   module load. Stryker uses those tests for hybrid mutants with ignoreStatic.
  * - A test left with no mutant is left out.
  * - An orphaned key's hits (a key resolved to no test) go to the first bucket
  *   that holds the mutant: `static`, else the first test, in order, that does.
@@ -552,11 +467,7 @@ function buildMappedCoverage(
     const nameInspectorIds = buildNameInspectorIds(resolved);
     const duplicateNameIndex = buildDuplicateNameIndex(nameInspectorIds, testHierarchy);
     const staticCounts: Record<string, number> = { ...rawCoverage.static };
-    const staticIds = new Set(Object.keys(staticCounts));
     const creditedByName = new Map<string, Record<string, number>>();
-    // A test credited with exactly one key's hits, none of them static (most tests), shares
-    // that key's raw record instead of copying it hit by hit; any other test gets a copy
-    // before anything is added to it.
     const orphaned: Record<string, number>[] = [];
 
     for(const [i, key] of counterIds.entries()) {
@@ -568,36 +479,20 @@ function buildMappedCoverage(
         }
         const finalName = resolveEachTestName(baseName, inspectorId, nameInspectorIds, duplicateNameIndex);
         const credited = creditedByName.get(finalName);
-        if(!credited && !holdsAny(incoming, staticIds)) {
+        if(!credited) {
             creditedByName.set(finalName, incoming);
             continue;
         }
         const writable = { ...credited };
         creditedByName.set(finalName, writable);
-        creditHits(incoming, writable, staticIds, staticCounts);
+        for(const [mutantId, hits] of Object.entries(incoming)) {
+            writable[mutantId] = (writable[mutantId] ?? 0) + hits;
+        }
     }
 
     const perTest = nonEmptyTests(creditedByName, orphaned.length > 0);
     creditOrphanedHits(orphaned, staticCounts, perTest);
     return { 'static': staticCounts, perTest };
-}
-
-/** Add one key's hits to its test, or to `static` for a static mutant ("static wins"). See {@link buildMappedCoverage}. */
-function creditHits(
-    incoming: Record<string, number>,
-    credited: Record<string, number>,
-    staticIds: ReadonlySet<string>,
-    staticCounts: Record<string, number>
-): void {
-    for(const mutantId of Object.keys(incoming)) {
-        const hits = incoming[mutantId];
-        if(staticIds.has(mutantId)) {
-            staticCounts[mutantId] += hits;
-        } else {
-            // Retries merge: each attempt's hits add to the same test.
-            credited[mutantId] = (credited[mutantId] ?? 0) + hits;
-        }
-    }
 }
 
 /**
@@ -616,16 +511,6 @@ function nonEmptyTests(
         }
     }
     return perTest;
-}
-
-/** Whether `counts` holds any of `mutantIds`. */
-function holdsAny(counts: Record<string, number>, mutantIds: ReadonlySet<string>): boolean {
-    for(const mutantId of Object.keys(counts)) {
-        if(mutantIds.has(mutantId)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /** Each mutant's first bucket: `static` if it holds the mutant, else the first test in `perTest` order that does. */
@@ -875,7 +760,7 @@ function mapLegacyCounterKeys(
     }
 
     // Second pass: map coverage with deduplicated names
-    const remappedPerTest: Record<string, Record<string, number>> = {};
+    const remappedPerTest = new Map<string, Record<string, number>>();
     const nameIndexes = new Map<string, number>();
     let creditedKeyCount = 0;
 
@@ -907,19 +792,15 @@ function mapLegacyCounterKeys(
             nameIndexes.set(baseName, index + 1);
         }
 
-        remappedPerTest[finalName] = rawCoverage.perTest[counterId];
+        remappedPerTest.set(finalName, rawCoverage.perTest[counterId]);
         creditedKeyCount++;
     }
 
-    // Return new coverage with remapped perTest and original static, with
-    // static-covered mutants stripped from perTest (static wins), and every
-    // mutant's raw hit total kept for Stryker's hitLimit. Every key not credited
-    // above (no test start, or a start with no found event) is orphaned.
     return {
-        coverage: restoreHitTotals(rawCoverage, stabilizeCoverage({
+        coverage: restoreHitTotals(rawCoverage, {
             'static': rawCoverage.static,
-            perTest:  remappedPerTest,
-        })),
+            perTest:  nonEmptyTests(remappedPerTest, false),
+        }),
         orphanedKeyCount: counterIds.length - creditedKeyCount,
     };
 }

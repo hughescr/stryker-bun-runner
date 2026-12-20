@@ -1433,10 +1433,7 @@ describe('mapCoverageToInspectorIds', () => {
         });
     });
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Static-wins attribution (raw static bucket strips perTest duplicates)
-    // ─────────────────────────────────────────────────────────────────────────
-    describe('static-wins attribution', () => {
+    describe('static and per-test attribution', () => {
         it('keeps a mutant that appears in multiple perTest entries in both entries (no promotion to static)', () => {
             // Mutant '5' is ordinary shared code hit by two tests — the NORMAL shape for
             // perTest coverage; it must stay in both entries and must NOT be reported as
@@ -1468,32 +1465,6 @@ describe('mapCoverageToInspectorIds', () => {
             expect(Object.values(result!.perTest).some(c => '20' in c)).toBe(true);
         });
 
-        it('should remove from perTest any mutant already in static', () => {
-            // Mutant '99' is already in static in one run; in another run it appears in perTest
-            // After mapping, stabilizeCoverage should strip it from perTest
-            const rawCoverage: MutantCoverage = {
-                'static': { '99': 1 },
-                perTest:  {
-                    'tests/b.test.ts@@test-1': { '99': 1, '7': 1 },
-                },
-            };
-            const executionOrder = [1];
-            const testHierarchy = new Map<number, TestInfo>([
-                [1, { id: 1, name: 'sole-test', fullName: 'sole-test', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/b.test.ts' }],
-            ]);
-
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
-
-            // '99' must remain in static, its stripped perTest hit folded into its count
-            expect(result!.static).toMatchObject({ '99': 2 });
-            // '99' must NOT appear in perTest (stripped because it's already static)
-            for(const counts of Object.values(result!.perTest)) {
-                expect(Object.keys(counts)).not.toContain('99');
-            }
-            // '7' is uniquely attributed — stays in perTest
-            expect(Object.values(result!.perTest).some(c => '7' in c)).toBe(true);
-        });
-
         it('should leave perTest unchanged when every mutant appears in exactly one test', () => {
             // No promotion needed — all mutants are uniquely attributed
             const rawCoverage: MutantCoverage = {
@@ -1518,12 +1489,7 @@ describe('mapCoverageToInspectorIds', () => {
             expect(Object.values(result!.perTest).some(c => '3' in c)).toBe(true);
         });
 
-        it('drops a perTest entry completely when all its mutants are already static', () => {
-            // NOTE: this test passes BOTH pre- and post-fix by design — it pins retained
-            // rule-(a) behavior (raw-static stripping and empty-entry drop, which the old
-            // code also performed for already-static IDs); its value is mutation-kill on
-            // buildFilteredPerTest's empty-entry guard, not failing-first TDD. Do not
-            // 'strengthen' it into asserting promotion.
+        it('keeps a test that only hits mutants also covered at load', () => {
             const rawCoverage: MutantCoverage = {
                 'static': { '10': 1, '20': 1 },
                 perTest:  {
@@ -1539,18 +1505,13 @@ describe('mapCoverageToInspectorIds', () => {
 
             const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
 
-            // '10' and '20' are already static (their 2 stripped perTest hits each folded into
-            // the static count); test-2 entry disappears — exactly 1 perTest entry remains
-            expect(result!.static).toEqual({ '10': 3, '20': 3 });
-            // Only test-1 entry (which owns '30') should remain
-            expect(Object.keys(result!.perTest)).toHaveLength(1);
-            // '30' is unique to test-1 so test-1 entry still exists
-            expect(Object.values(result!.perTest).some(c => '30' in c)).toBe(true);
-            // No perTest entry should contain '10' or '20'
-            for(const counts of Object.values(result!.perTest)) {
-                expect(Object.keys(counts)).not.toContain('10');
-                expect(Object.keys(counts)).not.toContain('20');
-            }
+            expect(result).toEqual({
+                'static': { '10': 1, '20': 1 },
+                perTest:  {
+                    'tests/d.test.ts > first':  { '10': 1, '20': 1, '30': 1 },
+                    'tests/d.test.ts > second': { '10': 1, '20': 1 },
+                },
+            });
         });
 
         it('keeps every shared mutant in perTest when nothing is static', () => {
@@ -1579,16 +1540,12 @@ describe('mapCoverageToInspectorIds', () => {
             }
         });
 
-        it('produces empty perTest when every covered mutant is already static', () => {
-            // NOTE: passes BOTH pre- and post-fix by design — pins retained rule-(a)
-            // behavior and the 'empty object, not undefined' output shape; its value is
-            // mutation-kill on the empty-entry guard (`>` → `>=` keeps empty entries so
-            // toEqual({}) fails). Not a failing-first test.
+        it('omits empty test entries when only module loading ran mutated code', () => {
             const rawCoverage: MutantCoverage = {
                 'static': { '100': 1, '200': 1, '300': 1 },
                 perTest:  {
-                    'tests/f.test.ts@@test-1': { '100': 1, '200': 1, '300': 1 },
-                    'tests/f.test.ts@@test-2': { '100': 1, '200': 1, '300': 1 },
+                    'tests/f.test.ts@@test-1': {},
+                    'tests/f.test.ts@@test-2': {},
                 },
             };
             const executionOrder = [1, 2];
@@ -1599,10 +1556,7 @@ describe('mapCoverageToInspectorIds', () => {
 
             const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
 
-            // All mutants already static; perTest must be an empty object, not undefined
-            expect(result!.perTest).toEqual({});
-            // Static keeps each mutant's total hits (1 static + 2 stripped perTest)
-            expect(result!.static).toEqual({ '100': 3, '200': 3, '300': 3 });
+            expect(result).toEqual({ 'static': rawCoverage.static, perTest: {} });
         });
 
         it('should produce identical coverage regardless of which test first triggered module import (simulates drift)', () => {
@@ -1652,115 +1606,28 @@ describe('mapCoverageToInspectorIds', () => {
             expect(test1EntryB?.[0]).toBeDefined();
         });
 
-        it('strips already-static mutants while preserving multi-test mutants (mixed case)', () => {
-            // Mixed scenario: '99' is already static and must be stripped from perTest;
-            // '42' is ordinary shared code hit by two tests and must be PRESERVED in both
-            // (not promoted) — exactly the shape eager-import produces for module-level
-            // helpers also called at test time. FAILS pre-fix ('42' gets promoted).
+        it.each(['tests/x.test.ts@@', ''])('keeps static and per-test counts independent with key prefix "%s"', (prefix) => {
             const rawCoverage: MutantCoverage = {
-                'static': { '99': 1 },               // existing static entry
+                'static': { '99': 5 },
                 perTest:  {
-                    'tests/x.test.ts@@test-1': { '99': 1, '42': 1, '7': 1 },
-                    'tests/x.test.ts@@test-2': { '42': 1, '8': 1 },
+                    [`${prefix}test-1`]: { '99': 3, '42': 1, '7': 1 },
+                    [`${prefix}test-2`]: { '42': 1, '8': 1 },
                 },
             };
-            const executionOrder = [1, 2];
             const testHierarchy = new Map<number, TestInfo>([
                 [1, { id: 1, name: 'a', fullName: 'a', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/x.test.ts' }],
                 [2, { id: 2, name: 'b', fullName: 'b', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/x.test.ts' }],
             ]);
 
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
+            const { coverage } = mapCoverageToInspectorIds(rawCoverage, [1, 2], testHierarchy);
 
-            // '99' remains static (with its stripped perTest hit); '42' must NOT be promoted
-            expect(result!.static).toEqual({ '99': 2 });
-            expect(Object.keys(result!.perTest)).toHaveLength(2);
-            // '99' must NOT appear in any perTest entry (already static); '42' stays with count 1
-            for(const counts of Object.values(result!.perTest)) {
-                expect(Object.keys(counts)).not.toContain('99');
-                expect(counts['42']).toBe(1);
-            }
-            // '7' and '8' are unique per-test — they stay in perTest
-            expect(Object.values(result!.perTest).some(c => '7' in c)).toBe(true);
-            expect(Object.values(result!.perTest).some(c => '8' in c)).toBe(true);
-        });
-
-        it('preserves existing static hit counts (does not overwrite)', () => {
-            // Raw-static hit counts must survive stabilization — never rebuilt with
-            // default counts; the stripped perTest hit is added on top.
-            const rawCoverage: MutantCoverage = {
-                'static': { '99': 5 },  // pre-existing hit count of 5
+            expect(coverage).toEqual({
+                'static': { '99': 5 },
                 perTest:  {
-                    'tests/y.test.ts@@test-1': { '99': 1, '1': 1 },  // '99' already static
+                    'tests/x.test.ts > a': { '99': 3, '42': 1, '7': 1 },
+                    'tests/x.test.ts > b': { '42': 1, '8': 1 },
                 },
-            };
-            const executionOrder = [1];
-            const testHierarchy = new Map<number, TestInfo>([
-                [1, { id: 1, name: 'only', fullName: 'only', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/y.test.ts' }],
-            ]);
-
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
-
-            // '99' is already in static with count 5 — must NOT be overwritten to 1 (5 + 1 stripped)
-            expect(result!.static['99']).toBe(6);
-        });
-
-        it('preserves existing static entries when stripping perTest', () => {
-            // Static must be returned intact — existing static entries ('10': 1) must
-            // not be lost while stripping the corresponding perTest duplicates.
-            const rawCoverage: MutantCoverage = {
-                'static': { '10': 1 },
-                perTest:  {
-                    'tests/z.test.ts@@test-1': { '10': 1, '20': 1 },
-                    'tests/z.test.ts@@test-2': { '10': 1, '30': 1 },
-                },
-            };
-            const executionOrder = [1, 2];
-            const testHierarchy = new Map<number, TestInfo>([
-                [1, { id: 1, name: 'first', fullName: 'first', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/z.test.ts' }],
-                [2, { id: 2, name: 'second', fullName: 'second', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/z.test.ts' }],
-            ]);
-
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
-
-            // '10' is already in static AND appears in 2+ tests — must remain in static, its
-            // original count plus the 2 stripped perTest hits
-            expect(result!.static['10']).toBe(3);
-            // '20' and '30' appear in only one test each — they stay in perTest
-            expect(Object.values(result!.perTest).some(c => '20' in c)).toBe(true);
-            expect(Object.values(result!.perTest).some(c => '30' in c)).toBe(true);
-        });
-
-        it('keeps multi-test mutants in perTest and strips static ones with legacy test-N keys', () => {
-            // The mandated legacy-key-format regression test: shared '77' must stay in
-            // both perTest entries; raw-static '66' must be stripped from perTest and
-            // remain in static. Proves mapLegacyCounterKeys' shared stabilizeCoverage
-            // call (:656) exhibits both rules without duplicating the file-prefixed test.
-            // FAILS pre-fix (shared '77' gets promoted).
-            const rawCoverage: MutantCoverage = {
-                'static': { '66': 1 },
-                perTest:  {
-                    'test-1': { '77': 1, '88': 1, '66': 1 },
-                    'test-2': { '77': 1, '99': 1 },
-                },
-            };
-            const executionOrder = [10, 20];
-            const testHierarchy = new Map<number, TestInfo>([
-                [10, { id: 10, name: 'legacy-first', fullName: 'legacy-first', type: 'test' }],
-                [20, { id: 20, name: 'legacy-second', fullName: 'legacy-second', type: 'test' }],
-            ]);
-
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
-
-            expect(result!.static).toEqual({ '66': 2 });
-            expect(Object.keys(result!.perTest)).toHaveLength(2);
-            for(const counts of Object.values(result!.perTest)) {
-                expect(counts['77']).toBe(1);
-                expect(Object.keys(counts)).not.toContain('66');
-            }
-            // '88' and '99' are unique → stay in perTest
-            expect(Object.values(result!.perTest).some(c => '88' in c)).toBe(true);
-            expect(Object.values(result!.perTest).some(c => '99' in c)).toBe(true);
+            });
         });
     });
 });
@@ -2123,7 +1990,7 @@ describe('duplicate-suffix reconciliation (buildDuplicateNameIndex / resolveEach
 describe('hit totals (what Stryker sizes each mutant\'s hitLimit from)', () => {
     // Stryker core (mutants/test-coverage.js) sums, per mutant, the counts in `static`
     // and in EVERY perTest entry, and gives the mutant run a hitLimit of 100 × that sum.
-    // Whatever the mapper strips or drops for attribution, that per-mutant sum must not
+    // Whatever the mapper drops for attribution, that per-mutant sum must not
     // shrink — an understated limit stops a legitimately hot mutant as a false Timeout.
     function strykerHitTotals(coverage: MutantCoverage): Record<string, number> {
         const totals: Record<string, number> = {};
@@ -2137,10 +2004,7 @@ describe('hit totals (what Stryker sizes each mutant\'s hitLimit from)', () => {
 
     const fileUrl = (file: string) => `file:///.stryker-tmp/sandbox-X/${file}`;
 
-    it('folds a static mutant\'s stripped perTest hits into its static count ("static wins" keeps attribution, not just the count)', () => {
-        // Mutant 99 runs once at module load and 1000 times inside the test. Static wins
-        // attribution, but a static count of 1 would give it a hitLimit of 100, and its
-        // full-suite mutant run would hit it 1001 times: a false Timeout.
+    it('keeps a hybrid mutant\'s full hit total for the hit limit', () => {
         const rawCoverage: MutantCoverage = {
             'static': { '99': 1 },
             perTest:  { 'tests/b.test.ts@@test-1': { '99': 1000, '7': 3 } },
@@ -2152,12 +2016,12 @@ describe('hit totals (what Stryker sizes each mutant\'s hitLimit from)', () => {
         const { coverage } = mapCoverageToInspectorIds(rawCoverage, [1], testHierarchy);
 
         expect(coverage).toEqual({
-            'static': { '99': 1001 },
-            perTest:  { 'tests/b.test.ts > sole-test': { '7': 3 } },
+            'static': { '99': 1 },
+            perTest:  { 'tests/b.test.ts > sole-test': { '99': 1000, '7': 3 } },
         });
     });
 
-    it('keeps every mapped mutant\'s raw total through retries, static wins and dropped entries', () => {
+    it('keeps every mapped mutant\'s raw total through retries with hybrid coverage', () => {
         const rawCoverage: MutantCoverage = {
             'static': { '10': 2 },
             perTest:  {
@@ -2176,8 +2040,9 @@ describe('hit totals (what Stryker sizes each mutant\'s hitLimit from)', () => {
 
         expect(strykerHitTotals(coverage!)).toEqual(strykerHitTotals(rawCoverage));
         expect(strykerHitTotals(coverage!)).toEqual({ '10': 24, '20': 18, '30': 32 });
-        // Attribution is unchanged: 10 is static and in no perTest entry.
-        expect(Object.values(coverage!.perTest).some(counts => '10' in counts)).toBe(false);
+        expect(coverage!.static['10']).toBe(2);
+        expect(coverage!.perTest['tests/a.test.ts > one']['10']).toBe(5);
+        expect(coverage!.perTest['tests/a.test.ts > two']['10']).toBe(17);
     });
 
     it('adds the hits of an orphaned test to the entry that still holds the mutant, without changing attribution', () => {
@@ -2219,8 +2084,8 @@ describe('hit totals (what Stryker sizes each mutant\'s hitLimit from)', () => {
         const { coverage } = mapCoverageToInspectorIds(rawCoverage, [10, 20], testHierarchy);
 
         expect(coverage).toEqual({
-            'static': { '3': 46 },
-            perTest:  { 'a.test.ts > a1': { '4': 1 } },
+            'static': { '3': 41 },
+            perTest:  { 'a.test.ts > a1': { '3': 5, '4': 1 } },
         });
     });
 
@@ -2261,8 +2126,8 @@ describe('hit totals (what Stryker sizes each mutant\'s hitLimit from)', () => {
         const { coverage } = mapCoverageToInspectorIds(rawCoverage, [42], testHierarchy, { warn: mock(() => {}), debug: mock(() => {}) });
 
         expect(coverage).toEqual({
-            'static': { '1': 5 },
-            perTest:  { 'tests/foo.test.ts > only': { '2': 53 } },
+            'static': { '1': 1 },
+            perTest:  { 'tests/foo.test.ts > only': { '1': 4, '2': 53 } },
         });
     });
 
@@ -2278,7 +2143,7 @@ describe('hit totals (what Stryker sizes each mutant\'s hitLimit from)', () => {
 
         const { coverage } = mapCoverageToInspectorIds(rawCoverage, [42], testHierarchy);
 
-        expect(coverage!.static).toEqual({ '99': 10 });
+        expect(coverage!.static).toEqual({ '99': 1 });
         expect(rawCoverage).toEqual(snapshot);
     });
 });

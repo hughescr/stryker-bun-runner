@@ -167,7 +167,6 @@ describe('file-prefixed mapping in one pass', () => {
         return { raw: { 'static': staticCounts, perTest }, executionOrder, hierarchy, names };
     }
 
-    /** What the mapping did in three passes: credit keys to tests, strip static mutants, restore the raw hit totals. */
     function referenceMapping(raw: MutantCoverage, names: Map<string, string | undefined>): MutantCoverage {
         const remapped: Record<string, Record<string, number>> = {};
         const counterIds = Object.keys(raw.perTest).toSorted((a, b) => Number(a.split('@@test-')[1]) - Number(b.split('@@test-')[1]));
@@ -181,18 +180,11 @@ describe('file-prefixed mapping in one pass', () => {
                 into[mutantId] = (into[mutantId] ?? 0) + hits;
             }
         }
-        const staticIds = new Set(Object.keys(raw.static));
-        const stripped: Record<string, Record<string, number>> = {};
-        for(const [name, counts] of Object.entries(remapped)) {
-            const kept = Object.fromEntries(Object.entries(counts).filter(([mutantId]) => !staticIds.has(mutantId)));
-            if(Object.keys(kept).length > 0) {
-                stripped[name] = kept;
-            }
-        }
-        return restoreHitTotals(raw, { 'static': raw.static, perTest: stripped });
+        const perTest = Object.fromEntries(Object.entries(remapped).filter(([, counts]) => Object.keys(counts).length > 0));
+        return restoreHitTotals(raw, { 'static': raw.static, perTest });
     }
 
-    it('gives the same coverage, in the same order, as crediting, stripping static mutants and restoring hit totals one after the other', () => {
+    it('gives the same coverage, in the same order, as crediting tests then restoring hit totals', () => {
         let orphanedRuns = 0;
         for(let seed = 1; seed <= 300; seed++) {
             const { raw, executionOrder, hierarchy, names } = randomRun(seed);
@@ -209,7 +201,7 @@ describe('file-prefixed mapping in one pass', () => {
         expect(orphanedRuns).toBeGreaterThan(50);
     });
 
-    it('keeps a static mutant\'s hits from every test, a retry included, on static, and drops a test left with no mutant', () => {
+    it('adds all attempts of a retried test without changing static hits', () => {
         const rawCoverage: MutantCoverage = {
             'static': { '1': 2 },
             perTest:  {
@@ -219,13 +211,16 @@ describe('file-prefixed mapping in one pass', () => {
             },
         };
         const testHierarchy = new Map<number, TestInfo>([
-            [1, { id: 1, name: 'only static', fullName: 'only static', type: 'test', url: fileUrl('tests/a.test.ts') }],
+            [1, { id: 1, name: 'first', fullName: 'first', type: 'test', url: fileUrl('tests/a.test.ts') }],
             [2, { id: 2, name: 'retried', fullName: 'retried', type: 'test', url: fileUrl('tests/a.test.ts') }],
         ]);
 
         const { coverage } = mapCoverageToInspectorIds(rawCoverage, [1, 2, 2], testHierarchy);
 
-        expect(coverage).toEqual({ 'static': { '1': 11 }, perTest: { 'tests/a.test.ts > retried': { '2': 5 } } });
+        expect(coverage).toEqual({
+            'static': { '1': 2 },
+            perTest:  { 'tests/a.test.ts > first': { '1': 3 }, 'tests/a.test.ts > retried': { '1': 6, '2': 5 } },
+        });
     });
 
     it('adds an orphaned key\'s hits to the first test that holds the mutant, and leaves out a mutant only it holds', () => {
@@ -274,7 +269,7 @@ describe('record sharing with the raw coverage', () => {
         [2, { id: 2, name: 'static-hit', fullName: 'static-hit', type: 'test', url: fileUrl('tests/a.test.ts') }],
     ]);
 
-    it('hands on the raw record of a test credited with one key and no static mutant, and copies one that holds a static mutant', () => {
+    it('shares single-attempt records even when their mutants were also hit at load', () => {
         // Copying every record hit by hit costs the dry run of a large suite tens of milliseconds
         // in allocation and garbage collection; only a record that must change is copied.
         const rawCoverage: MutantCoverage = {
@@ -289,11 +284,11 @@ describe('record sharing with the raw coverage', () => {
         const { coverage } = mapCoverageToInspectorIds(rawCoverage, [1, 2], testHierarchy);
 
         expect(coverage).toEqual({
-            'static': { '9': 5 },
-            perTest:  { 'tests/a.test.ts > plain': { '1': 2 }, 'tests/a.test.ts > static-hit': { '2': 3 } },
+            'static': { '9': 1 },
+            perTest:  { 'tests/a.test.ts > plain': { '1': 2 }, 'tests/a.test.ts > static-hit': { '2': 3, '9': 4 } },
         });
         expect(coverage!.perTest['tests/a.test.ts > plain']).toBe(rawCoverage.perTest['tests/a.test.ts@@test-1']);
-        expect(coverage!.perTest['tests/a.test.ts > static-hit']).not.toBe(rawCoverage.perTest['tests/a.test.ts@@test-2']);
+        expect(coverage!.perTest['tests/a.test.ts > static-hit']).toBe(rawCoverage.perTest['tests/a.test.ts@@test-2']);
         expect(rawCoverage).toEqual(snapshot);
     });
 
@@ -314,19 +309,19 @@ describe('record sharing with the raw coverage', () => {
     });
 });
 
-describe('legacy mapping of a test whose every mutant is static', () => {
-    it('leaves no empty perTest entry for it', () => {
+describe('legacy mapping of hybrid hits', () => {
+    it('keeps tests with hybrid hits and skips tests without hits', () => {
         const rawCoverage: MutantCoverage = {
             'static': { '5': 1 },
-            perTest:  { 'test-1': { '5': 2 }, 'test-2': { '6': 1 } },
+            perTest:  { 'test-1': { '5': 2 }, 'test-2': {} },
         };
         const testHierarchy = new Map<number, TestInfo>([
-            [1, { id: 1, name: 'only-static', fullName: 'only-static', type: 'test' }],
-            [2, { id: 2, name: 'own-mutant', fullName: 'own-mutant', type: 'test' }],
+            [1, { id: 1, name: 'hybrid', fullName: 'hybrid', type: 'test' }],
+            [2, { id: 2, name: 'empty', fullName: 'empty', type: 'test' }],
         ]);
 
         const { coverage } = mapCoverageToInspectorIds(rawCoverage, [1, 2], testHierarchy);
 
-        expect(coverage).toEqual({ 'static': { '5': 3 }, perTest: { 'own-mutant': { '6': 1 } } });
+        expect(coverage).toEqual({ 'static': { '5': 1 }, perTest: { hybrid: { '5': 2 } } });
     });
 });

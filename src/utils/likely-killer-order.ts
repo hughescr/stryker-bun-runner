@@ -79,11 +79,9 @@ export interface TestFileCoverageJson {
  *
  * Built from the raw per-test coverage: the preload keys each test's entry
  * `<project file>@@test-<n>` (see splitCounterKey in coverage-mapper.ts), so the
- * file is the key's prefix and no pairing with inspector tests is needed. Raw
- * coverage still holds the per-test hits of static mutants, which the coverage
- * handed to Stryker strips ("static wins"); those are what rank a static mutant's
- * own files first. Keys without `@@` (the legacy `test-<n>` format) name no file
- * and are left out.
+ * file is the key's prefix and no pairing with inspector tests is needed.
+ * Per-test hits of a static mutant rank its own files first. Keys without
+ * `@@` (the legacy `test-<n>` format) name no file and are left out.
  */
 export class TestFileCoverage {
     private constructor(

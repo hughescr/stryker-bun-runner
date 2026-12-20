@@ -114,9 +114,9 @@ treats as paths and runs in order (logged once at debug). If even those do not f
 
 ## Mutant runs
 
-For each mutant, Stryker tells the runner which tests covered it in the dry run, or, for a static
-mutant and with `coverageAnalysis` `'all'` or `'off'` (see [coverageAnalysis](#coverageanalysis)),
-none, which means every test. The runner then:
+Stryker selects the tests for each mutant from the [dry run's coverage](#coverageanalysis).
+A static hit normally selects the whole suite. With `ignoreStatic`, only the tests that also
+reached the mutant run. If there are none, Stryker skips it. The runner then:
 
 1. **Selects the covering tests** with a `--test-name-pattern` built from their exact bun names
    (from the dry-run registry), and passes bun only the files those tests live in. A pattern over
@@ -136,10 +136,8 @@ none, which means every test. The runner then:
    a killed static mutant typically ran a third of the suite before the file that killed it. The
    ranks, in this order (files that rank the same stay cheapest first):
    - **The mutant's own coverage**: the files whose tests executed this mutant in the dry run. The
-     dry run records which mutants each test file's tests executed, from the raw per-test coverage,
-     so a static mutant's per-test hits count even though the coverage handed to Stryker drops
-     them. The registry holds it as a table of test files plus, per mutant, the indices of its
-     files.
+     registry records the files from the raw per-test coverage, including hits on static mutants.
+     It stores a table of test files and, per mutant, the indices of its files.
    - **The source file's coverage**: then the files whose tests executed more of the mutated source
      file's other mutants, usually the module's own unit tests. The runner reads a source file's
      mutant ids from its instrumented copy in the sandbox, once per worker.
@@ -159,7 +157,7 @@ none, which means every test. The runner then:
      deadline) or the hit limit stops a run early. If no file fails, every file runs in any order,
      the same tests pass, and the run takes the same total time against the same deadline. A
      reorder never runs fewer files when nothing fails.
-   - *A detected mutant stays detected, as Killed or Timeout.* When some file fails, hangs or trips
+   - *By default, a detected mutant stays detected, as Killed or Timeout.* When some file fails, hangs or trips
      the hit limit, every order stops at the first such file it reaches, and which one that is can
      change the verdict between Killed and Timeout:
      - one file fails a test and another hangs or loops: whichever runs first decides;
@@ -170,6 +168,9 @@ none, which means every test. The runner then:
      - bun's per-test timeout (`[test].timeout`) against the runner's deadline: an awaited hang
        is a failing test (Killed) if bun's timeout fires first and a Timeout if the deadline does,
        so when the hanging test starts matters.
+   - With `bun.requireFailingTestForKill` and bail on, a load failure can stop the run before
+     a failing test. The run scores Error if the load failure comes first and Killed if the test
+     fails first.
    - *The exception: a mutant that crashes bun or exits the process.* If the mutant makes one file
      crash bun (a signal) or call `process.exit()`, and another file kills it, the order decides
      which ends the run. A crash, or an exit (with any code) with no failing test, is Error; never
@@ -194,8 +195,11 @@ none, which means every test. The runner then:
    prints a file's header before them too). On a 165-file suite that cuts a full run's stderr from
    126 KB to 115 bytes and makes its `bun test` about 36 ms faster (bun 1.4.2). The dry run prints
    every test.
-6. **Runs the child** with the mutant active, under the time limit described in
-   [Timeouts](#timeouts) and Stryker's hit limit.
+6. **Runs the child** under the [time limit](#timeouts) and Stryker's hit limit.
+   For runtime activation the preload enables the mutant in `beforeEach` and clears it in
+   `afterEach`. The instrumenter's header also reads `__STRYKER_ACTIVE_MUTANT__`, so that
+   variable must be absent while the test file loads. Static runs, file-scoped runs and
+   files handed to workers or child processes need activation at launch.
 
 Because mutant runs order files by kill likelihood and cost rather than in the dry run's order,
 and two mutants' runs may order the same files differently, a suite whose test files depend on
@@ -318,6 +322,12 @@ first execution (0.03 to 0.09 ms for 17 files, about 1.3 ms for 5,000).
 
 ## How results are scored
 
+The table shows the default. With `bun.requireFailingTestForKill` set to `true`, a non-zero
+failure or error count without an individual failing test gives **Error**. This includes
+`Bailed out after 1 failure`. The runner returns before it looks for files to credit, even when
+other tests passed. A failing test line counts even if the name matches no dry-run id. The
+rules for signals, early exits and the zero-match retry still apply.
+
 | What happened in the mutant run | Result |
 |---|---|
 | One or more tests failed and could be matched to dry-run tests | **Killed**, `killedBy` lists them |
@@ -358,14 +368,12 @@ several failing tests (a run without bail) are joined with a blank line. A Kille
 failing-test report, such as a test file that failed to load, gives the first 1,000 characters of
 bun's stderr instead.
 
-**Why load failures are Killed.** A mutant can stop a test file from loading: a source module
+**Why load failures are Killed by default.** A mutant can stop a test file from loading: a source module
 throws at import (a mutated module-level constant or config object, say), a source file no longer
 parses, or a `describe` body throws. Bun reports that only in its summary. Stryker only mutates
 source files, and the dry run, which must pass, loaded every one of those files without error,
-so the load failure came from the mutant. Stryker's jest and vitest runners score a test file
-that fails to load the same way. The residual risk is a test file that only loads after some
-other file has run: a targeted run passes bun only the covering tests' files, so such a file fails
-here and not in the dry run. That is a test-isolation defect, as it would be under jest.
+so the runner attributes the load failure to the mutant by default. A test file that depends
+on another file running first can also fail to load when a targeted run selects it alone.
 
 **Who killed a mutant that stopped a file loading.** No test fails when a file cannot load, so
 there is no failing test to name in `killedBy`. A wrong entry is worse than none: on an
@@ -489,9 +497,8 @@ milliseconds instead of running until the timeout.
 
 - **Real hit counts.** The dry run records how many times each mutant executed, per test and
   outside tests, and reports those counts to Stryker. Stryker sums them per mutant and gives each
-  mutant run a hit limit of 100 × that sum. When the runner moves a mutant's coverage (for example,
-  a mutant that also runs at module load is reported as static), its hits move with it, so the sum
-  does not change.
+  mutant run a hit limit of 100 × that sum. If a function runs once at module load and twice
+  in a test, its mutant has one static hit and two hits under that test's id. Its limit is 300.
 - **Enforcement.** For a mutant run, the coverage preload sets `__stryker__.hitCount = 0` and
   `__stryker__.hitLimit` in the child. Stryker's instrumented code counts every execution of the
   active mutant and throws `Stryker: Hit count limit reached (N)` once the count exceeds the limit,
@@ -566,15 +573,16 @@ does with each shape is read from core 10.0.0 and 10.1.1, where it is the same
 
 | Value | What the dry run returns | What Stryker does with it |
 |---|---|---|
-| `'perTest'` | each test's hits under its id in `perTest`, hits outside any test in `static` | a mutant reached only by tests runs those tests; a mutant with a `static` hit (a static mutant) runs every test; a mutant reached by nothing is NoCoverage |
+| `'perTest'` | each test's hits under its id in `perTest`, hits outside any test in `static` | a mutant reached only by tests runs those tests; a mutant with a `static` hit runs every test by default; a mutant reached by nothing is NoCoverage |
 | `'all'` | every reached mutant's hits, static and per test summed, in `static`; `perTest` empty | every reached mutant is a static mutant to Stryker and runs every test; a mutant reached by nothing is NoCoverage |
 | `'off'` | no `mutantCoverage` at all (not an empty one) | every mutant runs every test, with no hit limit; none is NoCoverage |
 
 "Every test" is every test of Stryker's `testFiles` selection when that is set (see
 [Mutant runs](#mutant-runs)).
 
-Stryker rejects `ignoreStatic` with any value but `'perTest'`, so a static mutant is always run
-with `'all'`.
+With `'perTest'`, a hit outside a test never removes a test's own hits on the same mutant.
+This lets Stryker select the covering tests with `ignoreStatic`. Stryker rejects `ignoreStatic`
+with any other coverage setting.
 
 **`'all'`** takes the same steps as `'perTest'`: the same import list and procedure (below), the
 same checks, and the same [witness](#the-witness-in-mutant-runs) in the mutant runs, since a mutant
@@ -1517,7 +1525,7 @@ The runner reads the counts only from bun's own summary block (the lines from ` 
 ` 3 skip` or `Ran 9 tests`, cannot change them. A test that exceeds its timeout ends with the
 inspector status `timeout`, which bun counts as a failure, and the dry run reports it as a failed
 test. Coverage recorded while no test is running (module load, `beforeAll`, or between tests) goes
-to Stryker's static coverage, which runs every test for that mutant, so it is never lost.
+to Stryker's static coverage. The same mutant can also have per-test coverage.
 
 ### Coverage checks
 
@@ -1613,6 +1621,7 @@ affected more than one mutant:
 | `testFilter ids missing from exact-name registry (lossy fallback)` | `Mutant <id>: <N> of <M> testFilter ids missing from exact-name registry ...` |
 | `bun test terminated by a signal, scoring as Error rather than Killed` | `Mutant <id>: bun test terminated by <SIGNAL> ... — scoring as Error rather than Killed` |
 | `could not start bun test, scoring as Error rather than Killed` | `Mutant <id>: could not start bun test: <error> — scoring as Error rather than Killed` |
+| `bun reported a failure or error without a failing test, scoring as Error` | `Mutant <id>: bun reported a failure or error without a failing test (bun.requireFailingTestForKill is set).` |
 | `bun test exited non-zero with no failing test and no fail/error count, scoring as Error rather than Killed` | `Mutant <id>: bun test exited with code <N> but reported no failing test and no fail/error count — scoring as Error rather than Killed` |
 | `bun test exited 0 before printing its summary, scoring as Error rather than Survived` | `Mutant <id>: bun exited 0 before running every selected test: ... — scoring as Error rather than Survived` |
 | `inconclusive timeout, scoring as Error rather than Timeout` | `Mutant <id>: inconclusive timeout, scoring as Error rather than Timeout` |

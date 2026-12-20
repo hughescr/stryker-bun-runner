@@ -1261,6 +1261,7 @@ describe('runBunTests', () => {
         // nested preload at the outer run's file and sync server.
         it.each([
             ['__STRYKER_ACTIVE_MUTANT__', '17'],
+            ['__STRYKER_RUNTIME_MUTANT__', '17'],
             ['__STRYKER_COVERAGE_FILE__', '/tmp/outer-run/coverage.json'],
             ['__STRYKER_SYNC_PORT__', '41234'],
             [DRY_RUN_PLAN_ENV, '/tmp/outer-run/plan.json'],

@@ -120,6 +120,11 @@ export const strykerValidationSchema = {
                     description: 'How the dry run establishes which mutated files the tests load. \'scan\' (default): the runner reads the imports of the test files and preloads, and runs the tests once when that settles it; otherwise it first observes a plain run of the tests. \'run\': a plain run of the tests is always observed first, unless the files the tests import, with alwaysImport, already cover every mutated file.',
                     'default':   'scan',
                 },
+                requireFailingTestForKill: {
+                    type:        'boolean',
+                    description: 'Score a mutant as Killed only if bun reports an individual failing test. A failure or error count alone then gives Error, even when other tests passed.',
+                    'default':   false,
+                },
             },
             additionalProperties: false,
         },

@@ -7,7 +7,7 @@
  * as static), whether or not a test also imports it; a mutant run of those tests
  * then kills them through the worker or the child. The instrumentation header
  * reads the active mutant from `process.env.__STRYKER_ACTIVE_MUTANT__`, which a
- * bun Worker shares and a spawned child inherits, so the mutant is active there too.
+ * Bun Worker and Bun.spawn inherit.
  */
 
 import { rm } from 'node:fs/promises';
@@ -79,8 +79,15 @@ function plannerHitLimit(result: DryRunResult, id: string): number | undefined {
 async function mutantRunOf(made: BunTestRunner, result: DryRunResult, dir: string, file: string, id: string): Promise<{ status: MutantRunStatus, killedBy: string[], reason?: string }> {
     const fileName = path.join(dir, file);
     const owners = ownersOf(result, id);
-    const testFilter = owners.length === 0 || owners.includes('static') ? {} : { testFilter: owners };
-    const run = await made.mutantRun({ activeMutant: { id, fileName }, timeout: 30_000, sandboxFileName: fileName, hitLimit: plannerHitLimit(result, id), ...testFilter } as unknown as MutantRunOptions);
+    const testFilter = owners.length === 0 || owners.includes('static') ? undefined : owners;
+    const run = await made.mutantRun({
+        activeMutant:     { id, fileName },
+        timeout:          30_000,
+        sandboxFileName:  fileName,
+        hitLimit:         plannerHitLimit(result, id),
+        mutantActivation: testFilter ? 'runtime' : 'static',
+        testFilter,
+    } as MutantRunOptions);
     if(run.status === MutantRunStatus.Timeout) {
         return { status: run.status, killedBy: [], reason: run.reason };
     }
@@ -97,7 +104,14 @@ async function ignoreStaticRunOf(made: BunTestRunner, result: DryRunResult, dir:
         return { status: 'Ignored', killedBy: [] };
     }
     const fileName = path.join(dir, file);
-    const run = await made.mutantRun({ activeMutant: { id, fileName }, timeout: 30_000, sandboxFileName: fileName, hitLimit: plannerHitLimit(result, id), testFilter: tests } as unknown as MutantRunOptions);
+    const run = await made.mutantRun({
+        activeMutant:     { id, fileName },
+        timeout:          30_000,
+        sandboxFileName:  fileName,
+        hitLimit:         plannerHitLimit(result, id),
+        mutantActivation: 'runtime',
+        testFilter:       tests,
+    } as MutantRunOptions);
     return { status: run.status, killedBy: run.status === MutantRunStatus.Killed ? [...run.killedBy] : [] };
 }
 
