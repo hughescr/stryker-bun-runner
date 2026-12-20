@@ -1762,7 +1762,7 @@ live child's group, and re-raises the signal so the default behaviour is preserv
   SIGKILL, no cleanup code runs at all. So every child is spawned with an extra pipe on file
   descriptor 3 (named to it in `__STRYKER_LIFELINE_FD__`), whose other end only the worker holds.
   The kernel closes every descriptor of a process that exits, however it exits, so the child's
-  preload reads end-of-file the moment the worker is gone, prints
+  preload sees end-of-file when the worker dies. On the next event loop turn it prints
   `[Stryker] Parent process is no longer running — terminating to avoid an orphaned bun test process`
   on stderr, and exits. This is an I/O event, not a timer, so it works whatever the suite does
   with timers: Bun moves a real interval that ticks while `jest.useFakeTimers()` is in effect into
@@ -1776,6 +1776,9 @@ live child's group, and re-raises the signal so the default behaviour is preserv
   it and 11.6 ms with Bun's stream, against 11.3 ms with no lifeline at all. On the benchmark
   fixture, switching readers took a whole Stryker run from 28.7 s to 22.8 s.
   - Whether Stryker runs on Node or on Bun, descriptor 3 is one end of a socketpair.
+  - Under `--isolate`, Bun 1.5 also ends pending reads when it tears down each test file.
+    The preload defers the exit with `setImmediate`. Bun discards that callback during teardown.
+    The next file starts a fresh read on the same pipe.
   - Bun reads a close-on-exec duplicate of descriptor 3, made when the stream opens (Bun 1.4.2).
     Closing descriptor 3 itself is therefore harmless, and processes the suite spawns do not
     inherit the duplicate.

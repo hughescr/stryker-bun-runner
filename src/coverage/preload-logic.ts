@@ -1274,8 +1274,12 @@ export type LifelineFile = (fd: number) => { stream: () => { getReader: () => { 
  * trivial test file, spawned the way process-runner.ts spawns it, took 29.3 ms
  * with it, 11.6 ms with this reader and 11.3 ms with no lifeline at all. That
  * is more than the whole of a small mutant run's own work, paid on every run.
- * This reader reports end-of-file as soon as the parent's end closes, arms no
- * timer, and drains whatever the parent writes.
+ * This reader drains whatever the parent writes and arms no timer.
+ *
+ * When Bun 1.5 tears down a file under `--isolate`, it completes the pending
+ * read with `done: true` even if the parent is alive. Bun discards immediates
+ * queued by the departing realm. Deliver EOF on the next turn so only a live
+ * realm reports it. Capture setImmediate before the suite can replace it.
  *
  * The reader is created before this returns, so a descriptor bun cannot open
  * (EBADF, EISDIR) throws here, and watchParentLifeline reports that as
@@ -1297,6 +1301,7 @@ export type LifelineFile = (fd: number) => { stream: () => { getReader: () => { 
 export function openLifelineReader(fd: number, file?: LifelineFile): LifelineStream {
     const openFile = file ?? ((lifelineFd: number) => (globalThis as unknown as { Bun: { file: LifelineFile } }).Bun.file(lifelineFd));
     const reader = openFile(fd).stream().getReader();
+    const deferEnd = setImmediate;
     let onEnd: (() => void) | undefined;
     let onError: ((error: unknown) => void) | undefined;
     const drain = async (): Promise<void> => {
@@ -1304,7 +1309,9 @@ export function openLifelineReader(fd: number, file?: LifelineFile): LifelineStr
             // eslint-disable-next-line no-await-in-loop -- one read at a time: each waits until the parent writes or goes away
             const { done } = await reader.read();
             if(done) {
-                onEnd?.();
+                if(onEnd) {
+                    deferEnd(onEnd);
+                }
                 return;
             }
         }
