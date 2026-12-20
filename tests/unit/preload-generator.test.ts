@@ -770,12 +770,6 @@ describe('withoutSelectedTestFiles', () => {
 });
 
 describe('eager-import determinism guard', () => {
-    // The coverage-mapper's static-wins rule (stabilizeCoverage) relies on this
-    // template block: every mutated module is imported during preload while
-    // currentTestId is undefined, so module-init mutants land deterministically
-    // in the RAW static bucket. If this block is removed, module-level coverage
-    // attribution becomes nondeterministic again — do not delete it without
-    // reworking coverage-mapper.ts.
     it('template eagerly imports the plan\'s EAGER_MODULES during coverage collection', async () => {
         const templateSource = await Bun.file(new URL('../../src/templates/coverage-preload.ts', import.meta.url)).text();
         // The plan is read from the plan variable only outside a mutant run.

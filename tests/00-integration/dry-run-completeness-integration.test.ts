@@ -267,8 +267,7 @@ describe('dry-run completeness gate (real bun children)', () => {
     test('keeps every hit recorded while no test runs (module load, between tests, after the last test) as static, with its count', async () => {
         // Hits outside a test go to the static bucket wherever they happen: at module load, in a
         // describe's beforeAll between two tests (the gap window the bleed check watches), in a
-        // file's afterAll and in the next file's module code. A static mutant's hits inside tests
-        // move to static too ("static wins"), so each total is every hit the mutant had.
+        // file's afterAll and in the next file's module code.
         const staticA = path.join(tempDir, 'static-a.test.ts');
         await fsPromises.writeFile(staticA, [
             "import { describe, test, beforeAll, afterAll } from 'bun:test';",
@@ -303,11 +302,11 @@ describe('dry-run completeness gate (real bun children)', () => {
         // reports them as trailing bleed. Whichever file bun runs last, its tail is that hit.
         expect(warnings.some(line => line.includes('mutant coverage was recorded between tests') && /tail[AB]/.test(line))).toBe(true);
         expect(result.mutantCoverage).toEqual({
-            'static': { loadA: 3, gapA: 2, tailA: 1, loadB: 2, tailB: 1 },
+            'static': { loadA: 2, gapA: 1, tailA: 1, loadB: 1, tailB: 1 },
             perTest:  {
-                'static-a.test.ts > first':          { ownA: 1 },
-                'static-a.test.ts > group > second': { ownB: 2 },
-                'static-b.test.ts > third':          { ownC: 1 },
+                'static-a.test.ts > first':          { loadA: 1, ownA: 1 },
+                'static-a.test.ts > group > second': { gapA: 1, ownB: 2 },
+                'static-b.test.ts > third':          { loadB: 1, ownC: 1 },
             },
         });
     }, 60_000);

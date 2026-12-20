@@ -4,7 +4,8 @@
  */
 
 import { type ChildProcess, type SpawnOptions, spawn } from 'node:child_process';
-import { COVERAGE_KEYS_ONLY_ENV, DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, PRELOAD_TIMINGS_ENV, SYNC_TOKEN_ENV, WATCH_LIST_ENV } from './coverage/preload-logic.js';
+import type { MutantActivation } from '@stryker-mutator/api/test-runner';
+import { COVERAGE_KEYS_ONLY_ENV, DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, PRELOAD_TIMINGS_ENV, RUNTIME_MUTANT_ENV, SYNC_TOKEN_ENV, WATCH_LIST_ENV } from './coverage/preload-logic.js';
 import type { RunProfile } from './run-profile.js';
 import { killProcessGroup } from './utils/process-group.js';
 import { getProcessRssBytes } from './utils/process-rss.js';
@@ -99,10 +100,9 @@ export interface BunTestRunOptions {
    */
     testNamePattern?: string
 
-    /**
-   * Active mutant ID (set as __STRYKER_ACTIVE_MUTANT__ env var)
-   */
-    activeMutant?: string
+    /** The mutant to activate, at load unless runtime activation is requested. */
+    activeMutant?:     string
+    mutantActivation?: MutantActivation
 
     /**
    * Stryker's hit limit for the active mutant (MutantRunOptions.hitLimit), set
@@ -529,8 +529,13 @@ function buildChildEnv(options: BunTestRunOptions, spawnDepth: number): Record<s
     // port and token point the nested preload at the outer run's file and sync
     // server, and an inherited plan or watch list makes it import, record or watch
     // for the outer run.
+    // The instrumenter's header reads __STRYKER_ACTIVE_MUTANT__ on import. Only
+    // the preload should know a runtime mutant's id until the first test starts.
+    const mutantId = options.activeMutant === '' ? undefined : options.activeMutant;
+    const runtimeOnly = options.mutantActivation === 'runtime';
     const preloadVars: Record<string, string | undefined> = {
-        __STRYKER_ACTIVE_MUTANT__:   options.activeMutant === '' ? undefined : options.activeMutant,
+        __STRYKER_ACTIVE_MUTANT__:   runtimeOnly ? undefined : mutantId,
+        [RUNTIME_MUTANT_ENV]:        runtimeOnly ? mutantId : undefined,
         __STRYKER_HIT_LIMIT__:       options.hitLimit === undefined ? undefined : String(options.hitLimit),
         __STRYKER_HIT_LIMIT_TOKEN__: options.hitLimitToken,
         __STRYKER_COVERAGE_FILE__:   options.coverageFile === '' ? undefined : options.coverageFile,

@@ -12,6 +12,7 @@ import {
     setActiveMutant,
     installHitLimit,
     HIT_LIMIT_TOKEN_ENV,
+    RUNTIME_MUTANT_ENV,
     SYNC_TOKEN_ENV,
     DRY_RUN_PLAN_ENV,
     WATCH_LIST_ENV,
@@ -103,7 +104,8 @@ interface StrykerGlobal {
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
 const config = getPreloadConfig();
 // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Config from placeholder import
-const { syncPort, syncToken, coverageFile, activeMutant, hitLimit, hitLimitToken, keysOnly } = config;
+const { syncPort, syncToken, coverageFile, activeMutant, runtimeOnly, hitLimit, hitLimitToken, keysOnly } = config;
+delete process.env[RUNTIME_MUTANT_ENV];
 // Hide the hit-limit token from the test files, so that their output cannot carry a
 // sentinel the runner accepts by accident. See formatHitLimitSentinel. This is no
 // defence against project code set on forging one (a project preload that runs
@@ -291,8 +293,19 @@ if(activeMutant) {
     // Read before setActiveMutant, which sets the field a header would have set.
     // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
     const instrumentedBefore = watchListFile !== undefined && instrumentedCodeHasRun(strykerGlobal);
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- Placeholder import replaced at runtime
-    setActiveMutant(strykerGlobal, activeMutant);
+    if(runtimeOnly) {
+        // Children that copy process.env at spawn time must see the same mutant as the test process.
+        beforeEach(() => {
+            setActiveMutant(strykerGlobal, activeMutant);
+            process.env.__STRYKER_ACTIVE_MUTANT__ = activeMutant;
+        });
+        afterEach(() => {
+            strykerGlobal.activeMutant = undefined;
+            delete process.env.__STRYKER_ACTIVE_MUTANT__;
+        });
+    } else {
+        setActiveMutant(strykerGlobal, activeMutant);
+    }
     // The witness: with a watch list (files the dry run neither imported nor saw load), the
     // first execution of the mutant looks them up in the module cache and reports any found
     // on one line signed with the run's token. The list is read here, once, before any test.

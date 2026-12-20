@@ -70,6 +70,7 @@ export interface PreloadConfig {
     syncToken?:     string
     coverageFile?:  string
     activeMutant?:  string
+    runtimeOnly?:   boolean
     /** Stryker's hit limit for the active mutant (mutant runs only), see {@link installHitLimit}. */
     hitLimit?:      number
     /** This run's secret for signing the hit-limit sentinel, see {@link formatHitLimitSentinel}. */
@@ -85,6 +86,9 @@ export interface PreloadConfig {
  */
 export const COVERAGE_KEYS_ONLY_ENV = '__STRYKER_COVERAGE_KEYS_ONLY__';
 
+/** A mutant id for test hooks only. Instrumented modules ignore it at load. */
+export const RUNTIME_MUTANT_ENV = '__STRYKER_RUNTIME_MUTANT__';
+
 /** Env var carrying the per-run token the hit-limit sentinel must include. */
 export const HIT_LIMIT_TOKEN_ENV = '__STRYKER_HIT_LIMIT_TOKEN__';
 
@@ -92,11 +96,13 @@ export const HIT_LIMIT_TOKEN_ENV = '__STRYKER_HIT_LIMIT_TOKEN__';
 export const SYNC_TOKEN_ENV = '__STRYKER_SYNC_TOKEN__';
 
 export function getPreloadConfig(): PreloadConfig {
+    const runtimeMutant = process.env[RUNTIME_MUTANT_ENV];
     return {
         syncPort:      process.env.__STRYKER_SYNC_PORT__,
         syncToken:     process.env[SYNC_TOKEN_ENV],
         coverageFile:  process.env.__STRYKER_COVERAGE_FILE__,
-        activeMutant:  process.env.__STRYKER_ACTIVE_MUTANT__,
+        activeMutant:  runtimeMutant ?? process.env.__STRYKER_ACTIVE_MUTANT__,
+        runtimeOnly:   runtimeMutant !== undefined,
         hitLimit:      parseHitLimit(process.env.__STRYKER_HIT_LIMIT__),
         hitLimitToken: process.env[HIT_LIMIT_TOKEN_ENV],
         keysOnly:      process.env[COVERAGE_KEYS_ONLY_ENV] === '1',

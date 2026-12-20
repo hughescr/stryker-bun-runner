@@ -1,8 +1,6 @@
 /**
  * Stryker's coverageAnalysis through BunTestRunner with real `bun test`
- * children and Stryker's real instrumentation, on one fixture project: a file
- * the tests call, a file whose module-level code the tests load, and a file no
- * test loads.
+ * children and Stryker's real instrumentation.
  *
  * - 'perTest' hands Stryker per-test coverage (the reference for the others);
  * - 'all' hands Stryker only which mutants were reached: the same mutants and
@@ -15,9 +13,9 @@
 
 import path from 'node:path';
 import type { MutantCoverage } from '@stryker-mutator/api/core';
-import { DryRunStatus, MutantRunStatus, type DryRunResult } from '@stryker-mutator/api/test-runner';
+import { DryRunStatus, MutantRunStatus, type DryRunResult, type MutantRunOptions } from '@stryker-mutator/api/test-runner';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
-import { coveredIds, dryRunDiagnosis, dryRunOnce, idsIn, newRunner, recordingLogger, runsOf, scanAnswerOf, useDryRunProjects, type Fixture } from '../helpers/dry-run-project.js';
+import { DRY_RUN_OPTIONS, coveredIds, dryRunDiagnosis, dryRunOnce, idsIn, newRunner, recordingLogger, runsOf, scanAnswerOf, useDryRunProjects, type Fixture } from '../helpers/dry-run-project.js';
 import { mutantIds } from '../helpers/instrumenter.js';
 
 const { enter } = useDryRunProjects('coverage-analysis-integration-', { beforeAll, afterEach, afterAll });
@@ -59,6 +57,50 @@ function totalsOf(coverage: MutantCoverage | undefined): Record<string, number> 
 }
 
 describe('coverageAnalysis (real bun children)', () => {
+    it('activates a hybrid mutant only during tests for runtime runs, and at load for static and file-scoped runs', async () => {
+        const { dir, instrumented } = await enter('hybrid', {
+            sources: { 'src/age.js': 'export function adult(age) { return age >= 18; }\nexport const atLoad = adult(18);\n' },
+            files:   {
+                'tests/age.test.js': [
+                    "import { expect, test } from 'bun:test';",
+                    "import { adult, atLoad } from '../src/age.js';",
+                    "test('adult', () => { expect(atLoad).toBe(true); expect(adult(20)).toBe(true); });",
+                ].join('\n'),
+            },
+        });
+        const fileName = path.join(dir, 'src/age.js');
+        const [boundary] = mutantIds(instrumented, fileName, 'EqualityOperator', 'age > 18');
+        const [inverted] = mutantIds(instrumented, fileName, 'EqualityOperator', 'age < 18');
+        const { logger, logged } = recordingLogger();
+        const runner = newRunner(logger);
+        try {
+            await runner.init();
+            const dry = await runner.dryRun(DRY_RUN_OPTIONS);
+            expect(dry.status, await dryRunDiagnosis(dry, logged)).toBe(DryRunStatus.Complete);
+            const testId = 'tests/age.test.js > adult';
+            const statusOf = async (id: string, mutantActivation: MutantRunOptions['mutantActivation'], testFilter?: string[]) => {
+                const result = await runner.mutantRun({
+                    activeMutant:    { id, fileName },
+                    sandboxFileName: fileName,
+                    timeout:         30_000,
+                    mutantActivation,
+                    testFilter,
+                } as MutantRunOptions);
+                return result.status;
+            };
+
+            expect(await statusOf(boundary, 'runtime', [testId])).toBe(MutantRunStatus.Survived);
+            expect(await statusOf(inverted, 'runtime', [testId])).toBe(MutantRunStatus.Killed);
+            expect(await statusOf(boundary, 'runtime', ['tests/age.test.js > missing'])).toBe(MutantRunStatus.Survived);
+            expect(await statusOf(boundary, 'static')).toBe(MutantRunStatus.Killed);
+            expect(await statusOf(boundary, 'runtime', [path.join(dir, 'tests/age.test.js')])).toBe(MutantRunStatus.Killed);
+            expect(coverageOf(dry)?.static[boundary]).toBe(1);
+            expect(coverageOf(dry)?.perTest[testId][boundary]).toBe(1);
+        } finally {
+            await runner.dispose();
+        }
+    }, 60_000);
+
     it('all: the mutants perTest reaches, with the same hit totals, all in static; perTest empty; an unreached mutant absent', async () => {
         const { dir, instrumented } = await enter('all', FIXTURE);
 

@@ -135,7 +135,7 @@ import { creditLoadFailures, indexTestIdsByFile, parseTestIdsByFile, TEST_ID_FIL
 import type { StrykerBunOptions } from './options.js';
 import { parseBunTestOutput, type ParsedTestResults } from './parsers/console-parser.js';
 import { describeUnhandledErrors } from './parsers/unhandled-errors.js';
-import { runBunTests, STDIO_CLOSE_GRACE_MS, type BunProcessResult } from './process-runner.js';
+import { runBunTests, STDIO_CLOSE_GRACE_MS, type BunProcessResult, type BunTestRunOptions } from './process-runner.js';
 import { createWorkerProfiler, mutantRunScope, profileInspectorHandlers, type RunProfile, type WorkerProfiler } from './run-profile.js';
 import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, readBunfigForScan, expandTestFileEntries, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery, saveDryRunOutput, errorText, redactSecrets, cleanDiagnosticText, escapeControlCharacters, resolveAgainstProject, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
 import { stripAnsi } from './utils/strip-ansi.js';
@@ -3856,8 +3856,6 @@ export class BunTestRunner implements TestRunner {
         // and the full suite runs instead (see MAX_TEST_NAME_PATTERN_LENGTH).
         // Sequential mode (--max-concurrency=1) is required to match dryRun's serialized
         // execution semantics — parallel timing can cause mutants to escape detection.
-        // IMPORTANT: Preload script IS needed to set globalThis.__stryker__.activeMutant
-        // The preload script skips coverage collection when __STRYKER_ACTIVE_MUTANT__ is set
         const testNamePattern = buildTestNamePattern(filterIds, this.testNameIndex);
 
         // Build a LOCAL index from options.testFilter so that every worker — not just
@@ -3944,7 +3942,7 @@ export class BunTestRunner implements TestRunner {
     }
 
     /**
-     * The hit limit and the watch list of a mutant run's child. A mutant of a file handed to a
+     * Activation, hit limit and watch list for the child. A mutant of a file handed to a
      * worker or a child process, however publication credited it, may run there first: what the
      * tests load and execute in the test process afterwards (a fallback that imports a support
      * file and the handed file, and runs its code many times) follows from the mutant. So its run
@@ -3952,11 +3950,17 @@ export class BunTestRunner implements TestRunner {
      * no hit limit, which Stryker derived from hits that measured nothing of the worker or the
      * child (see creditHandedCoverage); the run's timeout still applies. Every other run gets both.
      */
-    private mutantRunGuards(options: MutantRunOptions): { readonly hitLimit: number | undefined, readonly watchList: string | undefined } {
+    private mutantRunGuards({ options, testFileScope }: MutantRunContext): Pick<BunTestRunOptions, 'mutantActivation' | 'hitLimit' | 'watchList'> {
         if(this.handedFileOf(options) !== undefined) {
-            return { hitLimit: undefined, watchList: undefined };
+            // Bun.spawn inherits the environment at launch, before test hooks run.
+            return { mutantActivation: 'static' };
         }
-        return { hitLimit: options.hitLimit, watchList: this.watchListForMutantRuns() };
+        return {
+            // Stryker also labels its global testFiles filter 'runtime', even for static mutants.
+            mutantActivation: testFileScope === undefined ? options.mutantActivation : 'static',
+            hitLimit:         options.hitLimit,
+            watchList:        this.watchListForMutantRuns(),
+        };
     }
 
     /** The watch list every mutant run's child gets: the campaign's, when it watches anything. */
@@ -4091,7 +4095,6 @@ export class BunTestRunner implements TestRunner {
         this.currentAbortController = abortController;
         // Per spawn, so neither a retry nor a later run can accept another child's report.
         const hitLimitToken = newHitLimitToken();
-        const guards = this.mutantRunGuards(options);
         // Narrowed to the covering tests' own files when the run is targeted; the full
         // list whenever it is not, or whenever the narrowing cannot be proven safe (see
         // resolveCoveringTestFiles). A file-scoped run (Stryker's testFiles option) runs
@@ -4111,9 +4114,8 @@ export class BunTestRunner implements TestRunner {
                 bunArgs:               this.mutantBunArgs, // No --randomize/--seed: see stripRandomizeArgs
                 bunfigPath,
                 activeMutant:          options.activeMutant.id,
-                hitLimit:              guards.hitLimit, // Arms the instrumenter's infinite-loop protection in the preload
+                ...this.mutantRunGuards(ctx),
                 hitLimitToken, // The preload signs its hit-limit report with it; see readReportedHitCount
-                watchList:             guards.watchList, // The witness's files, signed with the same token; see enforceWitness
                 bail:                  !options.disableBail, // Bail on first failure unless Stryker's disableBail is set
                 sequentialMode:        true,            // Match dryRun's serialized execution for deterministic results
                 preloadScript:         this.preloadScriptPath, // Needed to set globalThis.__stryker__.activeMutant
@@ -4898,8 +4900,6 @@ export class BunTestRunner implements TestRunner {
             return { coverage: undefined, inspectorIdToProjectFile: new Map(), coverageKeys: undefined, counterKeyToTestName: new Map() };
         }
 
-        // From the raw keys, before mapping: they name each test's file, and still hold the
-        // per-test hits of static mutants that the mapped coverage strips.
         const testFileCoverage = TestFileCoverage.fromPerTest(rawCoverage.perTest);
 
         // Map coverage counter keys to full test names and extract the inspector-ID → project-file
@@ -4928,10 +4928,6 @@ export class BunTestRunner implements TestRunner {
    * recorded in the gap between one test's afterEach and the next test's
    * beforeEach, most likely because a fire-and-forget promise chain from the
    * ended test kept running past the test boundary.
-   *
-   * Diagnostic only: never alters dryRun/mutantRun results or coverage
-   * attribution (stabilizeCoverage's "static wins" rule already governs
-   * attribution independently of this warning).
    *
    * A known benign trigger this deliberately does NOT try to suppress: a
    * same-file describe-level beforeAll running in the gap looks identical to

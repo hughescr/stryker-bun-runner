@@ -317,8 +317,9 @@ Most projects need no config change, but these differ from 1.4:
   uses it to record which tests reach each mutant.
 - **Covering tests**: the tests that reached a mutant in the dry run. A mutant run normally runs
   only these.
-- **Static mutant**: a mutant in code that runs only while a module loads (module-level constants,
-  top-level setup), so no single test covers it, and every test has to run for it.
+- **Static mutant**: a mutant reached outside any test, for example at module load or in
+  a `beforeAll` hook. If tests reach it too, Stryker calls it a hybrid mutant. Both run the
+  whole suite by default. See [`ignoreStatic`](#ignorestatic-faster-but-skips-module-level-code).
 - **Full-suite fallback**: a mutant that had covering tests but ran the whole suite instead, because
   the list of test names was too long for the command line or matched no test.
 - **killedBy**: the tests Stryker records as having killed a mutant. Incremental mode uses it to
@@ -466,7 +467,7 @@ mutants, and so how many tests each mutant runs:
 
 | Value | What the runner records in the dry run | What each mutant runs |
 |---|---|---|
-| `'perTest'` (default) | which tests reach each mutant | only the tests that reach it ([static mutants](#terms): every test); a mutant no test reaches is NoCoverage |
+| `'perTest'` (default) | which tests reach each mutant | only the tests that reach it, or every test by default for [static mutants](#terms); a mutant no test reaches is NoCoverage |
 | `'all'` | only whether some test reaches each mutant | every test, for each mutant that some test reaches; a mutant no test reaches is NoCoverage |
 | `'off'` | nothing about mutants | every test, for every mutant; no mutant is NoCoverage (one no test reaches is Survived) |
 
@@ -1204,11 +1205,15 @@ still the slow part.
 
 ### `ignoreStatic`: faster, but skips module-level code
 
-Each [static mutant](#terms) runs your whole suite in a fresh process, so a project with many
-module-level constants or much top-level setup can spend a large part of its time on them.
-Stryker's `ignoreStatic: true` skips them. They are then never tested and not counted in your score,
-so a bug a mutant there would have revealed goes unnoticed. Leave it off if module-level behaviour
-matters to you; turn it on if run time matters more.
+By default each [static mutant](#terms) runs your whole suite in a fresh process. This can
+be expensive when a project has many module-level constants or much top-level setup.
+With `ignoreStatic: true`, Stryker skips mutants reached only outside tests. It excludes them
+from the score. Leave this option off if you need to test module initialisation.
+
+If both a `beforeAll` hook and a test call the same function, the dry run records both hits.
+With `ignoreStatic: true`, Stryker still runs the covering test. The runner activates the mutant
+during the test, so the hook sees the original function. [Workers and child processes](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process)
+need the mutant active at launch.
 
 ```javascript
 export default {
@@ -1404,7 +1409,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `The coverage preload reported problems on the dry-run child's stderr` | The preload could not write coverage, for example. | Read the `[Stryker Coverage]` lines it quotes. |
 | `The dry run's coverage data shows no mutant covered by any test` | Every mutant would be NoCoverage. | Check that `mutate` matches the files your tests import, and that tests import sources, not a built copy in `dist/`. |
 | `Bun exited with code <N> and its console output reported <N> failed test(s), but no failing test could be identified` | Usually an unhandled error between tests (a rejected promise nobody awaited). | Look for unawaited async work, especially in the file that ran last. |
-| `mutant coverage was recorded between tests, after '<test>' completed` | Async work from that test kept running after it ended, or a `beforeAll` ran between tests. | `await` the work in the test. Harmless if it is a `beforeAll`. |
+| `mutant coverage was recorded between tests, after '<test>' completed` | Async work from that test kept running after it ended, or a `beforeAll` ran between tests. | `await` the work in the test. A `beforeAll` hit is static. Tests that call the same code keep their own coverage. |
 | `Failed to write dryRun registry file` | Other workers cannot read the dry run's test names. | Check the temporary directory; mutants still run, with less precise test selection. |
 | `Dry run: of the <N> files matched by mutate, the runner imports <M> before the tests` ... `It does not import the other <K> itself: <files>.` (info) | Which mutated files the dry run imported before the tests, and why. Shown only when some files were left out. When it says `The tests hand <n> of them to a worker or a child process`, the mutants of those files are tested against the tests in the test files that start them, or against every test, as it says. | Nothing, unless a test loads one of the files that it does not import in a way that the runner cannot see (through a package): add that file to `bun.alwaysImport`. For a file that a worker or a child process runs, see [If a test runs a mutated file in a worker or a child process](#if-a-test-runs-a-mutated-file-in-a-worker-or-a-child-process). See [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports). |
 | `<file> was loaded during the dry run, but the scan of the test files' imports found no route to it. The run is discarded, and the dry run starts again` ... | The file loaded during the dry run although the test files' import statements do not lead to it (a package loaded it, say). The runner starts again with a plain run first: three runs in all. A variant names a test file that ran but that the runner did not read. | See [If a test loads a mutated file late](#if-a-test-loads-a-mutated-file-late). |
@@ -1476,7 +1481,7 @@ also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics)
 - **Cross-file order dependence.** Mutant runs order files by cost, not as in the dry run, so a
   global change one test file leaves behind (an unrestored `mock.module()`) can change results.
 - **No randomized order in mutant runs**, and `retry`/`rerunEach` are not supported.
-- **Static mutants** each run the whole suite in a fresh process. See
+- **Static mutants** each run the whole suite in a fresh process by default. See
   [`ignoreStatic`](#ignorestatic-faster-but-skips-module-level-code).
 - **`bun.maxChildRss` is a polled, soft limit**, not a kernel-enforced one.
 - **The dry run's fixed bounds** (the 30 s drain handshake ceiling, the 4 s silence limit) have no

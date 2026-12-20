@@ -238,10 +238,11 @@ describe('hit limit (real bun children)', () => {
 
             const startedAt = Date.now();
             const result = await runner.mutantRun({
-                activeMutant:    { id: '6' },
-                testFilter:      [testId],
-                sandboxFileName: path.join(tempDir, 'loop.js'),
-                timeout:         30_000,
+                activeMutant:     { id: '6' },
+                mutantActivation: 'runtime',
+                testFilter:       [testId],
+                sandboxFileName:  path.join(tempDir, 'loop.js'),
+                timeout:          30_000,
                 hitLimit,
             } as unknown as MutantRunOptions);
             const elapsedMs = Date.now() - startedAt;
