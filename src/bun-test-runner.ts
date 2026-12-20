@@ -768,6 +768,7 @@ const MUTANT_WARN_KIND = {
     zeroMatchNoRetry:    '--test-name-pattern matched 0 tests with no covering tests left to retry',
     spawnError:          'could not start bun test, scoring as Error rather than Killed',
     signalError:         'bun test terminated by a signal, scoring as Error rather than Killed',
+    noFailingTest:       'bun reported a failure or error without a failing test, scoring as Error',
     noEvidence:          'bun test exited non-zero with no failing test and no fail/error count, scoring as Error rather than Killed',
     earlyExit:           'bun test exited 0 before printing its summary, scoring as Error rather than Survived',
     inconclusiveTimeout: 'inconclusive timeout, scoring as Error rather than Timeout',
@@ -982,6 +983,7 @@ export class BunTestRunner implements TestRunner {
     private readonly alwaysImport?:       AlwaysImportOption;
     /** `bun.importDiscovery` as given (undefined is the default, 'scan'). */
     private readonly importDiscovery?:    ImportDiscoveryOption;
+    private readonly requireFailingTest:  boolean;
     /** Stryker's `incremental` option: the messages that name a remedy then add the --force advice. */
     private readonly incremental:         boolean;
     /** Stryker's `inPlace` option: campaigns of one process then share the run directory (see dry-run-files.ts). */
@@ -1068,6 +1070,7 @@ export class BunTestRunner implements TestRunner {
         this.inPlace = (options as { inPlace?: boolean }).inPlace === true;
         this.alwaysImport = bunOptions.alwaysImport;
         this.importDiscovery = bunOptions.importDiscovery;
+        this.requireFailingTest = bunOptions.requireFailingTestForKill === true;
         this.mutantWarnings = new MutantWarnAggregator(logger);
         this.profiler = createWorkerProfiler(logger);
 
@@ -4172,7 +4175,6 @@ export class BunTestRunner implements TestRunner {
             exitCode:   result.exitCode,
         });
 
-        // Non-zero exit code means tests failed, mutant is killed.
         if(result.exitCode !== 0) {
             // A pattern that matched zero tests across the WHOLE run (bun's zero-match
             // error is total, never partial — verified live, bun 1.3.14) is a runner
@@ -4296,12 +4298,10 @@ export class BunTestRunner implements TestRunner {
             return this.buildSignalErrorResult(result, mutantId, `bun test terminated by ${result.signal} before any test reported a failure`);
         }
 
-        // No individual test failed: decide whether bun still reported a failure (Killed)
-        // or nothing at all (Error) — see classifyRunWithoutFailedTest.
         if(rawFailedNames.length === 0) {
-            const noEvidenceResult = this.classifyRunWithoutFailedTest(result, parsed, mutantId);
-            if(noEvidenceResult) {
-                return noEvidenceResult;
+            const errorResult = this.classifyRunWithoutFailedTest(result, parsed, mutantId);
+            if(errorResult) {
+                return errorResult;
             }
         }
 
@@ -4390,14 +4390,14 @@ export class BunTestRunner implements TestRunner {
 
     /**
    * Classify a non-zero, non-signal, non-timeout mutant run in which no
-   * individual test reported a failure. Returns an Error result when there is
-   * no evidence the mutant was detected, or null to let the caller score it
+   * individual test reported a failure. Returns Error when requireFailingTestForKill
+   * is set or bun reported no failure, or null to let the caller score it
    * Killed (no single test failed, so killedBy holds the selected tests of the
    * test files that failed to load when they can be told for certain, and is
    * otherwise empty: see creditFilesThatFailedToLoad).
    *
-   * Killed needs evidence that the suite failed, and bun's summary is that
-   * evidence: a non-zero ' N fail' (or 'Bailed out after N failures') or
+   * By default bun's summary alone can show that the suite failed. Look for
+   * a non-zero ' N fail' (or 'Bailed out after N failures') or
    * ' N error' count. That is exactly what bun prints when a test file cannot
    * load — its import graph throws (TypeError, ReferenceError, …), a source or
    * test file no longer parses, a describe body throws — as an "# Unhandled
@@ -4405,9 +4405,7 @@ export class BunTestRunner implements TestRunner {
    * source module that throws at import gives ' 1 fail' + ' 1 error'; a
    * describe body that throws gives ' 0 fail' + ' 1 error'; under --bail both
    * the throwing import and a source syntax error give 'Bailed out after 1
-   * failure'. Stryker's jest and vitest runners score a test file that fails to
-   * load as Killed too, and a whole class of mutants (module-level constants,
-   * config objects) can only ever be detected this way.
+   * failure'.
    *
    * Why that is not a false Killed: a load failure in a test FILE and one in a
    * SOURCE file print the same shape, but under mutation only source files are
@@ -4457,6 +4455,14 @@ export class BunTestRunner implements TestRunner {
         }
 
         if(parsed.failed > 0 || parsed.summaryErrors > 0) {
+            if(this.requireFailingTest) {
+                const reason = 'bun reported a failure or error without a failing test (bun.requireFailingTestForKill is set).';
+                this.mutantWarnings.warn(MUTANT_WARN_KIND.noFailingTest, mutantId, 'Mutant %s: %s', mutantId, reason);
+                return {
+                    status:       MutantRunStatus.Error,
+                    errorMessage: `${reason}\n${cleanDiagnosticText(stderr).trim().slice(0, 1000)}`,
+                };
+            }
             this.logger.debug(
                 'Mutant %s: bun reported %d failure(s) and %d error(s) outside any single test (e.g. a test file that failed to load) — scoring Killed',
                 mutantId,

@@ -190,6 +190,14 @@ export interface BunTestRunnerOptions {
    * @default 'scan'
    */
     importDiscovery?: 'scan' | 'run'
+
+    /**
+   * Score a mutant as Killed only if bun reports an individual failing test.
+   * A failure or error count alone (for example, a file that failed to load)
+   * then gives Error, even when other tests passed.
+   * @default false
+   */
+    requireFailingTestForKill?: boolean
 }
 
 /**

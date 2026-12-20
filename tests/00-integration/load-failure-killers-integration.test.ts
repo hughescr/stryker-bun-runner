@@ -5,9 +5,9 @@
  * test file that imports the module fails before any of its tests registers, bun prints an
  * `# Unhandled error between tests` block under that file's header, and no test fails.
  *
- * The run is Killed. When bun's summary shows that no test ran, killedBy holds the dry-run ids of
- * the selected tests of each file that failed to load (the file's, not the mutated module's), so
- * Stryker's incremental mode can reuse the verdict:
+ * By default the run is Killed. When bun's summary shows that no test ran, killedBy holds the
+ * dry-run ids of the selected tests in each file that failed to load. Stryker's incremental
+ * mode can reuse the verdict:
  *
  * - a run of one file's covering tests credits exactly that file's dry-run tests;
  * - a file that reaches the module through a barrel is credited for its own load failure;
@@ -174,6 +174,46 @@ describe('a mutant that makes a test file fail to load (real bun children)', () 
             expect(unattributed(fresh.logged)).toEqual([]);
         } finally {
             await worker.dispose();
+            await runner.dispose();
+        }
+    }, 60_000);
+
+    it('with requireFailingTestForKill, scores a load failure as Error unless an individual test fails too', async () => {
+        const inside = 'tests/inside.test.js';
+        const entered = await enter('require-failure', {
+            sources: FIXTURE.sources,
+            files:   {
+                ...FIXTURE.files,
+                [inside]: [
+                    'import { test } from \'bun:test\';',
+                    'test(\'loads inside a test\', () => { require(\'../src/emoji.js\'); });',
+                    '',
+                ].join('\n'),
+            },
+        });
+        dir = entered.dir;
+        [flagMutant] = mutantIds(entered.instrumented, path.join(dir, 'src/emoji.js'), 'StringLiteral', '""');
+        expect(flagMutant).toBeDefined();
+
+        const { logger, logged } = recordingLogger();
+        const runner = newRunner(logger, { bun: { requireFailingTestForKill: true } });
+        try {
+            await runner.init();
+            const dry = await runner.dryRun(DRY_RUN_OPTIONS);
+            expect(dry.status, await dryRunDiagnosis(dry, logged)).toBe(DryRunStatus.Complete);
+            const emoji = idsOf(dry, EMOJI_TEST);
+            const loadError: MutantRunResult = {
+                status:       MutantRunStatus.Error,
+                errorMessage: expect.stringContaining('# Unhandled error between tests'),
+            };
+            expect(await runFlagMutant(runner, emoji)).toEqual(loadError);
+            expect(await runFlagMutant(runner, [...emoji, ...idsOf(dry, OTHER_TEST)], true)).toEqual(loadError);
+            expect(await runFlagMutant(runner, idsOf(dry, SIBLING_TEST), true)).toEqual(loadError);
+            expect(unattributed(logged)).toEqual([]);
+
+            const mixed = await runFlagMutant(runner, [...emoji, ...idsOf(dry, inside)], true);
+            expect(mixed).toMatchObject({ status: MutantRunStatus.Killed, killedBy: ['tests/inside.test.js > loads inside a test'] });
+        } finally {
             await runner.dispose();
         }
     }, 60_000);

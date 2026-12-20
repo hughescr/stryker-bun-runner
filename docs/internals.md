@@ -157,7 +157,7 @@ reached the mutant run. If there are none, Stryker skips it. The runner then:
      deadline) or the hit limit stops a run early. If no file fails, every file runs in any order,
      the same tests pass, and the run takes the same total time against the same deadline. A
      reorder never runs fewer files when nothing fails.
-   - *A detected mutant stays detected, as Killed or Timeout.* When some file fails, hangs or trips
+   - *By default, a detected mutant stays detected, as Killed or Timeout.* When some file fails, hangs or trips
      the hit limit, every order stops at the first such file it reaches, and which one that is can
      change the verdict between Killed and Timeout:
      - one file fails a test and another hangs or loops: whichever runs first decides;
@@ -168,6 +168,9 @@ reached the mutant run. If there are none, Stryker skips it. The runner then:
      - bun's per-test timeout (`[test].timeout`) against the runner's deadline: an awaited hang
        is a failing test (Killed) if bun's timeout fires first and a Timeout if the deadline does,
        so when the hanging test starts matters.
+   - With `bun.requireFailingTestForKill` and bail on, a load failure can stop the run before
+     a failing test. The run scores Error if the load failure comes first and Killed if the test
+     fails first.
    - *The exception: a mutant that crashes bun or exits the process.* If the mutant makes one file
      crash bun (a signal) or call `process.exit()`, and another file kills it, the order decides
      which ends the run. A crash, or an exit (with any code) with no failing test, is Error; never
@@ -319,6 +322,12 @@ first execution (0.03 to 0.09 ms for 17 files, about 1.3 ms for 5,000).
 
 ## How results are scored
 
+The table shows the default. With `bun.requireFailingTestForKill` set to `true`, a non-zero
+failure or error count without an individual failing test gives **Error**. This includes
+`Bailed out after 1 failure`. The runner returns before it looks for files to credit, even when
+other tests passed. A failing test line counts even if the name matches no dry-run id. The
+rules for signals, early exits and the zero-match retry still apply.
+
 | What happened in the mutant run | Result |
 |---|---|
 | One or more tests failed and could be matched to dry-run tests | **Killed**, `killedBy` lists them |
@@ -359,14 +368,12 @@ several failing tests (a run without bail) are joined with a blank line. A Kille
 failing-test report, such as a test file that failed to load, gives the first 1,000 characters of
 bun's stderr instead.
 
-**Why load failures are Killed.** A mutant can stop a test file from loading: a source module
+**Why load failures are Killed by default.** A mutant can stop a test file from loading: a source module
 throws at import (a mutated module-level constant or config object, say), a source file no longer
 parses, or a `describe` body throws. Bun reports that only in its summary. Stryker only mutates
 source files, and the dry run, which must pass, loaded every one of those files without error,
-so the load failure came from the mutant. Stryker's jest and vitest runners score a test file
-that fails to load the same way. The residual risk is a test file that only loads after some
-other file has run: a targeted run passes bun only the covering tests' files, so such a file fails
-here and not in the dry run. That is a test-isolation defect, as it would be under jest.
+so the runner attributes the load failure to the mutant by default. A test file that depends
+on another file running first can also fail to load when a targeted run selects it alone.
 
 **Who killed a mutant that stopped a file loading.** No test fails when a file cannot load, so
 there is no failing test to name in `killedBy`. A wrong entry is worse than none: on an
@@ -1614,6 +1621,7 @@ affected more than one mutant:
 | `testFilter ids missing from exact-name registry (lossy fallback)` | `Mutant <id>: <N> of <M> testFilter ids missing from exact-name registry ...` |
 | `bun test terminated by a signal, scoring as Error rather than Killed` | `Mutant <id>: bun test terminated by <SIGNAL> ... — scoring as Error rather than Killed` |
 | `could not start bun test, scoring as Error rather than Killed` | `Mutant <id>: could not start bun test: <error> — scoring as Error rather than Killed` |
+| `bun reported a failure or error without a failing test, scoring as Error` | `Mutant <id>: bun reported a failure or error without a failing test (bun.requireFailingTestForKill is set).` |
 | `bun test exited non-zero with no failing test and no fail/error count, scoring as Error rather than Killed` | `Mutant <id>: bun test exited with code <N> but reported no failing test and no fail/error count — scoring as Error rather than Killed` |
 | `bun test exited 0 before printing its summary, scoring as Error rather than Survived` | `Mutant <id>: bun exited 0 before running every selected test: ... — scoring as Error rather than Survived` |
 | `inconclusive timeout, scoring as Error rather than Timeout` | `Mutant <id>: inconclusive timeout, scoring as Error rather than Timeout` |
