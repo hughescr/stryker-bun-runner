@@ -3024,16 +3024,8 @@ tests/example.test.ts:
                 // drain handler's OWN send() call (made after this one-shot value is
                 // consumed) should hang, forcing the silence give-up.
                 mockInspectorClient.send.mockResolvedValueOnce(undefined).mockImplementation(() => new Promise(() => {}));
-                mockInspectorClient.getMsSinceLastFrame.mockReturnValue(4000);
+                mockInspectorClient.getMsSinceLastFrame.mockReturnValue(DRAIN_ACK_SILENCE_TIMEOUT_MS);
                 const { handlerRegistered } = deferHandlerRegistration();
-
-                // The silence bound now also requires elapsed-since-request to clear
-                // silenceMs (not just sinceLastFrame), so Date.now() must be advanced
-                // alongside the fake-timer tick — otherwise a single 250ms tick can never
-                // satisfy the 4000ms elapsed-time half of the bound.
-                const realDateNow = Date.now.bind(Date);
-                let fakeNow = realDateNow();
-                const dateNowSpy = spyOn(Date, 'now').mockImplementation(() => fakeNow);
 
                 mockRunBunTests.mockImplementation((options: { onInspectorReady?: (url: string) => void }) => {
                     if(options.onInspectorReady) {
@@ -3042,10 +3034,7 @@ tests/example.test.ts:
                     return (async () => {
                         const handler = await handlerRegistered;
                         const handlerPromise = handler();
-                        fakeNow += 4000;
-                        jest.advanceTimersByTime(250);
-                        await Promise.resolve();
-                        await Promise.resolve();
+                        jest.advanceTimersByTime(DRAIN_ACK_SILENCE_TIMEOUT_MS);
                         await handlerPromise;
                         return {
                             exitCode: 0,
@@ -3062,7 +3051,6 @@ tests/example.test.ts:
                     await runner.init();
                     await runner.dryRun();
                 } finally {
-                    dateNowSpy.mockRestore();
                     jest.useRealTimers();
                 }
 

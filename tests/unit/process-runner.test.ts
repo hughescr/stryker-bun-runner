@@ -9,6 +9,7 @@ import { COVERAGE_KEYS_ONLY_ENV, DRY_RUN_PLAN_ENV, LIFELINE_FD_ENV, WATCH_LIST_E
 import { runBunTests, readSpawnDepth, killAllLiveChildren, ensureSignalCleanup, removeSignalCleanup, SPAWN_DEPTH_ENV, DEFAULT_MAX_SPAWN_DEPTH } from '../../src/process-runner.js';
 import * as processRss from '../../src/utils/process-rss.js';
 import { PROJECT_DIR_ENV } from '../../src/utils/project-dir.js';
+import { trackTimers } from '../helpers/fake-clock.js';
 import { asChildProcess, type ChildHandler, type MockChildProcess } from '../helpers/mock-child-process.js';
 import { mockSpawn, resetChildProcessMocks, mockKillProcessGroup, resetProcessGroupMocks } from '../test-preload.js';
 
@@ -1727,16 +1728,13 @@ describe('runBunTests', () => {
 
     describe('maxChildRss memory ceiling', () => {
         let getRssSpy: ReturnType<typeof spyOn>;
-        let clearIntervalSpy: ReturnType<typeof spyOn>;
 
         beforeEach(() => {
             getRssSpy = spyOn(processRss, 'getProcessRssBytes');
-            clearIntervalSpy = spyOn(globalThis, 'clearInterval');
         });
 
         afterEach(() => {
             getRssSpy.mockRestore();
-            clearIntervalSpy.mockRestore();
         });
 
         it('does not probe RSS at all when maxChildRss is not set', async () => {
@@ -1793,6 +1791,7 @@ describe('runBunTests', () => {
 
         it('clears the RSS poll interval as soon as the ceiling is exceeded (before the process closes)', async () => {
             jest.useFakeTimers();
+            const timers = trackTimers();
             try {
                 getRssSpy.mockResolvedValue(200 * 1024 * 1024);
 
@@ -1807,13 +1806,14 @@ describe('runBunTests', () => {
                 await Promise.resolve();
                 await Promise.resolve();
 
-                // The interval must already be cleared at this point — the process
-                // hasn't closed yet (mockChildProcess.closeHandler has not fired).
-                expect(clearIntervalSpy).toHaveBeenCalled();
+                expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGTERM');
+                expect(timers.pending(), 'only the run timeout and SIGKILL escalation should remain').toBe(2);
 
                 mockChildProcess.closeHandler?.(null);
                 await resultPromise;
+                expect(timers.pending()).toBe(0);
             } finally {
+                timers.restore();
                 jest.useRealTimers();
             }
         });
@@ -1856,6 +1856,7 @@ describe('runBunTests', () => {
 
         it('clears the RSS poll interval when the process closes normally (maxChildRss set, ceiling never exceeded)', async () => {
             jest.useFakeTimers();
+            const timers = trackTimers();
             try {
                 getRssSpy.mockResolvedValue(10 * 1024 * 1024);
 
@@ -1866,17 +1867,20 @@ describe('runBunTests', () => {
                     rssCheckIntervalMs: 1000,
                 });
 
+                expect(timers.pending(), 'the run timeout and RSS poll should be active').toBe(2);
                 mockChildProcess.closeHandler?.(0);
                 await resultPromise;
 
-                expect(clearIntervalSpy).toHaveBeenCalled();
+                expect(timers.pending()).toBe(0);
             } finally {
+                timers.restore();
                 jest.useRealTimers();
             }
         });
 
         it('clears the RSS poll interval when the process errors (maxChildRss set)', async () => {
             jest.useFakeTimers();
+            const timers = trackTimers();
             try {
                 getRssSpy.mockResolvedValue(10 * 1024 * 1024);
 
@@ -1887,11 +1891,13 @@ describe('runBunTests', () => {
                     rssCheckIntervalMs: 1000,
                 });
 
+                expect(timers.pending(), 'the run timeout and RSS poll should be active').toBe(2);
                 mockChildProcess.errorHandler?.(new Error('spawn failed'));
                 await resultPromise;
 
-                expect(clearIntervalSpy).toHaveBeenCalled();
+                expect(timers.pending()).toBe(0);
             } finally {
+                timers.restore();
                 jest.useRealTimers();
             }
         });

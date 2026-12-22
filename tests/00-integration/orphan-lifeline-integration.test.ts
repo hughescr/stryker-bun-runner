@@ -64,7 +64,8 @@ function parentScript(fixture: string, port: number): string {
         `const { generatePreloadScript } = await import(${JSON.stringify(generatorUrl)});`,
         `const preloadScript = await generatePreloadScript({ tempDir: ${JSON.stringify(path.join(fixture, 'preload'))}, coverageFile: ${JSON.stringify(path.join(fixture, 'coverage.json'))} });`,
         `process.chdir(${JSON.stringify(fixture)});`,
-        `await runBunTests({ bunPath: process.execPath, timeout: 600_000, activeMutant: 'mutant-1', preloadScript, bunfigPath: '/dev/null', testFiles: ['orphan.test.ts'], maxSpawnDepth: 2, env: { ORPHAN_REPORT_PORT: '${port}' } });`,
+        `const result = await runBunTests({ bunPath: process.execPath, timeout: 600_000, activeMutant: 'mutant-1', preloadScript, bunfigPath: '/dev/null', bunArgs: ['--isolate'], testFiles: ['first.test.ts', 'orphan.test.ts'], maxSpawnDepth: 2, env: { ORPHAN_REPORT_PORT: '${port}' } });`,
+        'process.stderr.write(result.stderr);',
     ].join('\n');
 }
 
@@ -112,11 +113,15 @@ describe('orphan prevention', () => {
         resetFsMocks();
     });
 
-    it('a bun test child exits when its parent is killed while the suite has fake timers installed', async () => {
+    it('the child survives the first isolated file and exits when its parent is killed under fake timers in the second', async () => {
         // Resolved (macOS: tmpdir() is under the /var -> /private/var symlink): the host
         // generates the preload under this directory, and the private temp directory
         // check rejects any path with a symlinked ancestor.
         fixture = await realpath(await mkdtemp(path.join(tmpdir(), 'stryker-bun-orphan-')));
+        await writeFile(path.join(fixture, 'first.test.ts'), [
+            "import { test } from 'bun:test';",
+            "test('record the child PID', () => Bun.write('first.pid', String(process.pid)));",
+        ].join('\n'));
         await writeFile(path.join(fixture, 'orphan.test.ts'), fixtureSuite());
         server = createServer();
         const reported = once(server, 'connection') as Promise<[Socket]>;
@@ -148,6 +153,7 @@ describe('orphan prevention', () => {
         const [firstLine] = await unlessHostExits(once(report, 'data')) as [Buffer];
         childPid = Number(firstLine.toString().trim());
         const childGone = lifelineCut(report);
+        expect(await Bun.file(path.join(fixture, 'first.pid')).text()).toBe(String(childPid));
         expect(isProcessRunning(childPid)).toBe(true);
 
         // SIGKILL: the parent runs no cleanup, so only the child itself can notice.
