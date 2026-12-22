@@ -22,7 +22,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Install dependencies
         run: bun install
@@ -42,6 +42,12 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.5.0
+
+      # One test loads the built plugin in Node, as Stryker does.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
 
       - name: Install dependencies
         run: bun install
@@ -68,7 +74,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 26
 
       - name: Install dependencies
         run: bun install
@@ -76,6 +82,8 @@ jobs:
       - name: Build
         run: bun run build
 
+      # The `mutate` script turns off V8's JSON.stringify fast path: on Node 26 it crashes Stryker with
+      # "Zone Allocation failed" on the mutation plan of a run from scratch, as every run here is.
       - name: Run mutation testing
         run: bun run mutate
         env:

@@ -41,7 +41,7 @@
     "checks": "sh bench/lock.sh --shared -- sh -c 'bun test && bun run lint && bun run typecheck'",
     "lint": "node node_modules/oxlint/bin/oxlint --deny-warnings --format unix && bun node_modules/eslint/bin/eslint.js -c eslint.package-json.config.mjs package.json && bun run check:ast-grep",
     "lint:fix": "node node_modules/oxlint/bin/oxlint --fix && bun node_modules/eslint/bin/eslint.js -c eslint.package-json.config.mjs --fix package.json",
-    "mutate": "stryker run",
+    "mutate": "node --no-json-stringify-fast-path node_modules/@stryker-mutator/core/bin/stryker.js run",
     "prepublishOnly": "bun run build",
     "release": "bun pm version --no-git-tag-version",
     "test": "bun test",
