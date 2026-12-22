@@ -1071,7 +1071,7 @@ export class BunTestRunner implements TestRunner {
      * Set when dispose() begins, and cleared by init(): from then on no run of a file alone (nor a
      * control run) is started, since dispose() is removing the preload and bunfig they use.
      */
-    private disposing = false;
+    private disposing?: boolean;
 
     /**
      * The control runs' conclusive verdicts (see judgeControlRun and isCacheableControl), for the
@@ -4311,8 +4311,8 @@ export class BunTestRunner implements TestRunner {
      * dispose(); it has no witness, which the run itself already passed, so it can add attribution
      * but never change the run's verdict. Its time limit leaves room for its whole termination
      * before the mutant run's deadline (see confirmationTimeout), from one read of the clock, and
-     * nothing is spawned when that room is not there or once dispose() has begun. It reports to no
-     * profile.
+     * nothing is spawned when that room is not there. The caller (confirmAlone) starts none once
+     * dispose() has begun. It reports to no profile.
      */
     private async runFileAlone(candidate: LoadFailureCandidate, ctx: MutantRunContext, testNamePattern: string | undefined): Promise<SoloVerdict> {
         const mutantId = ctx.options.activeMutant.id;
@@ -4334,9 +4334,6 @@ export class BunTestRunner implements TestRunner {
 
     /** The run of `candidate`'s file alone with the mutant, judged (see runFileAlone). */
     private async spawnAlone(candidate: LoadFailureCandidate, ctx: MutantRunContext, testNamePattern: string | undefined, mutantId: string): Promise<SoloVerdict> {
-        if(this.disposing) {
-            return soloNotRun('the runner is being disposed');
-        }
         const budget = confirmationTimeout(ctx.deadline, Date.now());
         if(budget.notRun !== undefined) {
             return soloNotRun(budget.notRun);
@@ -4406,7 +4403,7 @@ export class BunTestRunner implements TestRunner {
      * working directory, the file, the test-name pattern, and the bail setting.
      */
     private controlRunKey(candidate: LoadFailureCandidate, ctx: MutantRunContext, testNamePattern: string | undefined): string {
-        return JSON.stringify([process.cwd(), candidate.path, testNamePattern ?? null, ctx.options.disableBail === true]);
+        return JSON.stringify([process.cwd(), candidate.path, testNamePattern ?? null, ctx.options.disableBail]);
     }
 
     /**

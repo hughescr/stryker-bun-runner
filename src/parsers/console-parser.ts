@@ -428,17 +428,17 @@ const COUNT_LINE = /^\s*(\d+)\s+(pass|skip|todo|fail|errors?)\s*$/;
 const BAIL_LINE = /^\s*Bailed out after (\d+) failures?\s*$/;
 
 /**
- * The last line at or before index `from` that matches `pattern`, with its
+ * The last line before index `end` that matches `pattern`, with its
  * index, or `undefined`. With `stopAtBlank` the search gives up at the first
  * blank line it reaches.
  */
 function lastLineMatching(
     lines: readonly string[],
-    from: number,
+    end: number,
     pattern: RegExp,
     stopAtBlank: boolean
 ): { index: number, match: RegExpExecArray } | undefined {
-    for(let index = from; index >= 0; index--) {
+    for(let index = end - 1; index >= 0; index--) {
         const match = pattern.exec(lines[index]);
         if(match) {
             return { index, match };
@@ -506,13 +506,10 @@ export interface BunSummary extends Record<CountWord, number> {
  */
 export function readBunSummary(output: string): BunSummary {
     const lines = stripAnsi(output).split('\n');
-    // Stryker disable next-line ArithmeticOperator: equivalent: both searches from lastIndex run without stopAtBlank, and an index past the end reads undefined, which RAN_LINE and PASS_LINE test as "undefined" and never match
-    const lastIndex = lines.length - 1;
-
-    const ran = lastLineMatching(lines, lastIndex, RAN_LINE, false);
+    const ran = lastLineMatching(lines, lines.length, RAN_LINE, false);
     const pass = ran
-        ? lastLineMatching(lines, ran.index - 1, PASS_LINE, true)
-        : lastLineMatching(lines, lastIndex, PASS_LINE, false);
+        ? lastLineMatching(lines, ran.index, PASS_LINE, true)
+        : lastLineMatching(lines, lines.length, PASS_LINE, false);
 
     const summary: BunSummary = {
         pass:    0,
@@ -563,14 +560,10 @@ const BANNER_LINE = /^\s*bun test v\d/;
  * no summary, so none is shown rather than the earlier attempt's.
  */
 function summaryLineIndexes(lines: readonly string[]): number[] {
-    const lastIndex = lines.length - 1;
-    const lastPass = lastLineMatching(lines, lastIndex, PASS_LINE, false);
-    let ran = lastLineMatching(lines, lastIndex, RAN_LINE, false);
-    if(ran !== undefined && lastPass !== undefined && lastPass.index > ran.index) {
-        ran = undefined;
-    }
+    const ran = lastLineMatching(lines, lines.length, RAN_LINE, false);
     let block: number[];
-    if(ran === undefined) {
+    if(ran === undefined || lines.slice(ran.index).some(line => PASS_LINE.test(line))) {
+        const lastPass = lastLineMatching(lines, lines.length, PASS_LINE, false);
         block = lastPass === undefined ? [] : Array.from({ length: lines.length - lastPass.index }, (_, offset) => lastPass.index + offset);
     } else {
         const after = lines.slice(ran.index + 1);
@@ -578,7 +571,7 @@ function summaryLineIndexes(lines: readonly string[]): number[] {
             return [];
         }
         const ranIndex = ran.index;
-        const start = lastLineMatching(lines, ranIndex - 1, PASS_LINE, true)?.index ?? ranIndex;
+        const start = lastLineMatching(lines, ranIndex, PASS_LINE, true)?.index ?? ranIndex;
         const bail = after.flatMap((line, offset) => (BAIL_LINE.test(line) ? [ranIndex + 1 + offset] : []));
         block = [...Array.from({ length: ranIndex + 1 - start }, (_, offset) => start + offset), ...bail];
     }
@@ -586,28 +579,30 @@ function summaryLineIndexes(lines: readonly string[]): number[] {
 }
 
 /**
- * Which of the summary block's line indexes ({@link summaryLineIndexes}) to show within
- * {@link MAX_SUMMARY_LINES}, in order: the anchor lines first (the `Ran N tests` and `Bailed out`
- * lines, then the pass, skip, pending, fail and error counts), then the block's other lines
- * (`N expect() calls`, test output in a summary cut before its Ran line) while room is left.
+ * The summary block's lines to show, of those at the indexes `block` ({@link summaryLineIndexes}):
+ * at most {@link MAX_SUMMARY_LINES}, in order, trimmed and each cut to {@link SUMMARY_LINE_CHARS}.
+ * The anchor lines are chosen first (the `Ran N tests` and `Bailed out` lines, then the pass, skip,
+ * pending, fail and error counts), then the block's other lines (`N expect() calls`, test output in
+ * a summary cut before its Ran line) while room is left.
  */
-function shownSummaryIndexes(lines: readonly string[], block: readonly number[]): number[] {
+function shownSummaryLines(lines: readonly string[], block: readonly number[]): string[] {
     const ends = block.filter(index => RAN_LINE.test(lines[index]) || BAIL_LINE.test(lines[index]));
     const counts = block.filter(index => COUNT_LINE.test(lines[index]));
-    const rest = block.filter(index => !ends.includes(index) && !counts.includes(index));
-    return [...new Set([...ends, ...counts, ...rest])].slice(0, MAX_SUMMARY_LINES).toSorted((a, b) => a - b);
+    // A Set keeps an index where it was first added, so `block` adds only the other lines here.
+    return [...new Set([...ends, ...counts, ...block])].slice(0, MAX_SUMMARY_LINES).toSorted((a, b) => a - b)
+        .map(index => lines[index].trim().slice(0, SUMMARY_LINE_CHARS));
 }
 
 /**
  * Bun's summary block as printed, for diagnostics only (nothing is counted from it), located by
  * {@link summaryLineIndexes}: trimmed, blank lines dropped, each line cut to
  * {@link SUMMARY_LINE_CHARS}, and at most {@link MAX_SUMMARY_LINES} lines, among which the
- * `Ran N tests` and `Bailed out` lines and the counts are always kept ({@link shownSummaryIndexes}).
+ * `Ran N tests` and `Bailed out` lines and the counts are always kept ({@link shownSummaryLines}).
  * Empty when the output shows no summary of the run.
  */
 export function bunSummaryLines(output: string): string[] {
     const lines = stripAnsi(output).split('\n');
-    return shownSummaryIndexes(lines, summaryLineIndexes(lines)).map(index => lines[index].trim().slice(0, SUMMARY_LINE_CHARS));
+    return shownSummaryLines(lines, summaryLineIndexes(lines));
 }
 
 /**
@@ -619,23 +614,19 @@ export function bunSummaryLines(output: string): string[] {
  */
 export function headWithSummary(text: string, limit: number): string {
     const head = text.slice(0, limit);
-    if(text.length <= limit) {
-        return head;
-    }
     const lines = text.split('\n');
     const plain = lines.map(line => stripAnsi(line));
     const block = summaryLineIndexes(plain);
-    if(block.length === 0) {
+    const last = block.at(-1);
+    if(last === undefined) {
         return head;
     }
     // Where the block's last line ends in `text`: each line before it is followed by its '\n'.
-    const last = block.at(-1)!;
     const blockEnd = lines.slice(0, last + 1).reduce((offset, line) => offset + line.length + 1, 0) - 1;
     if(blockEnd <= limit) {
         return head;
     }
-    const shown = shownSummaryIndexes(plain, block).map(index => plain[index].trim().slice(0, SUMMARY_LINE_CHARS));
-    return `${head}\n…\n${shown.join('\n')}`;
+    return `${head}\n…\n${shownSummaryLines(plain, block).join('\n')}`;
 }
 
 /**

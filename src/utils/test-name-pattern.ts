@@ -76,7 +76,7 @@ function escapeRegex(str: string): string {
  */
 function patternNameOf(id: string, testNameIndex: ReadonlyMap<string, string> | undefined): { readonly name: string, readonly certain: boolean } {
     const exact = testNameIndex?.get(id);
-    if(exact !== undefined && exact.length > 0 && !exact.includes('\0')) {
+    if(exact !== undefined && !exact.includes('\0')) {
         return { name: exact, certain: true };
     }
 

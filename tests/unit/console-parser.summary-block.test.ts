@@ -437,16 +437,34 @@ describe('bunSummaryLines', () => {
         ]);
     });
 
+    it('finds a bail line further below the Ran line, past other output', () => {
+        expect(bunSummaryLines('Ran 2 tests across 2 files. [6.00ms]\nan exit handler\'s output\n\nBailed out after 1 failure\n')).toEqual(['Ran 2 tests across 2 files. [6.00ms]', 'Bailed out after 1 failure']);
+    });
+
+    it('drops a line of only whitespace inside the block', () => {
+        expect(bunSummaryLines(' 0 pass\r\n\r\n 1 fail\r\n')).toEqual(['0 pass', '1 fail']);
+    });
+
+    it('keeps a count printed below more other lines than the bound has room for', () => {
+        const output = [' 1 pass', ...Array.from({ length: 12 }, (_, i) => `line ${i}`), ' 2 fail', 'Ran 3 tests across 2 files. [9.00ms]'].join('\n');
+
+        expect(bunSummaryLines(output)).toEqual(['1 pass', ...Array.from({ length: 7 }, (_, i) => `line ${i}`), '2 fail', 'Ran 3 tests across 2 files. [9.00ms]']);
+    });
+
     it('shows a later attempt\'s summary, cut before its Ran line, rather than an earlier complete one', () => {
         const output = [' 3 pass', ' 0 fail', 'Ran 3 tests across 1 file. [9.00ms]', 'tests/b.test.ts:', ' 0 pass', ' 1 fail'].join('\n');
 
         expect(bunSummaryLines(output)).toEqual(['0 pass', '1 fail']);
     });
 
-    it('shows no summary when a later attempt started after the earlier complete one and printed none', () => {
-        const output = [' 3 pass', ' 0 fail', 'Ran 3 tests across 1 file. [9.00ms]', 'bun test v1.4.5 (a7733435c)', 'tests/b.test.ts:', '(fail) b [1.00ms]'].join('\n');
+    it.each(['bun test v1.4.5 (a7733435c)', '  bun test v1.4.5 (a7733435c)'])('shows no summary when a later attempt started (%p) after the earlier complete one and printed none', (banner) => {
+        const output = [' 3 pass', ' 0 fail', 'Ran 3 tests across 1 file. [9.00ms]', banner, 'tests/b.test.ts:', '(fail) b [1.00ms]'].join('\n');
 
         expect(bunSummaryLines(output)).toEqual([]);
+    });
+
+    it('still shows the summary when a line after it only mentions bun\'s banner', () => {
+        expect(bunSummaryLines(' 3 pass\n 0 fail\nRan 3 tests across 1 file. [9.00ms]\nran with bun test v1.4.5\n')).toEqual(['3 pass', '0 fail', 'Ran 3 tests across 1 file. [9.00ms]']);
     });
 });
 

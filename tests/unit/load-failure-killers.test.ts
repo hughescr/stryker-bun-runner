@@ -261,6 +261,16 @@ describe('creditLoadFailures', () => {
         expect(creditLoadFailures({ ...run, ...change })).toEqual({ killedBy: [], files: [], refusal });
     });
 
+    it('names every file the blocks were printed under when none has a selected test', () => {
+        const both = [...block(ALPHA), ...block(BETA), ' 0 pass', ' 2 fail', ' 2 errors', 'Ran 2 tests across 2 files.'].join('\n');
+
+        expect(creditLoadFailures({ ...run, stderr: both, covering: new Set(['tests/gamma.test.ts > g1']) })).toEqual({
+            killedBy: [],
+            files:    [],
+            refusal:  `no selected test belongs to the file(s) the error blocks name (${ALPHA}, ${BETA})`,
+        });
+    });
+
     it('credits only the selected tests the run\'s pattern selects, and nothing when it selects none of them', () => {
         const covering = new Set([id(ALPHA, 'a1'), id(ALPHA, 'a2')]);
 

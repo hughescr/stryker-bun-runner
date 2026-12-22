@@ -39,6 +39,7 @@ import { BunTestRunner } from '../../src/bun-test-runner.js';
 import * as coverageCollector from '../../src/coverage/collector.js';
 import * as coverageMapper from '../../src/coverage/coverage-mapper.js';
 import * as preloadGenerator from '../../src/coverage/preload-generator.js';
+import { formatHitLimitSentinel } from '../../src/coverage/preload-logic.js';
 import * as dryRunCompleteness from '../../src/dry-run-completeness.js';
 import * as inspectorModule from '../../src/inspector/inspector-client.js';
 import type { TestInfo } from '../../src/inspector/types.js';
@@ -262,12 +263,13 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
         return initRunner();
     }
 
-    function mutantRun(runner: BunTestRunner, testFilter: string[] | undefined): Promise<MutantRunResult> {
+    function mutantRun(runner: BunTestRunner, testFilter: string[] | undefined, disableBail?: boolean): Promise<MutantRunResult> {
         return runner.mutantRun({
             // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock object
             activeMutant:    { id: '7' } as any,
             testFilter,
             sandboxFileName: 'sandbox',
+            disableBail,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test uses simplified mock data
         } as any);
     }
@@ -467,6 +469,7 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
                 profile?:         unknown
                 timeout:          number
                 signal?:          AbortSignal
+                onMemoryLimitExceeded?(rssBytes: number): void
             }
             const spawns = (): Spawn[] => (mockRunBunTests.mock.calls as [Spawn][]).map(([options]) => options);
             /** The spawns with the mutant active so far: the run's own, and its runs alone (the dry run's carry no active mutant). */
@@ -479,6 +482,7 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
             /** A run alone of a file that passes: the error came from another file of the run. Also a control run that shows the file loading. */
             const passesAlone = { exitCode: 0, stdout: 'bun test v1.4.5 (a7733435c)\n', stderr: '\n 1 pass\n 0 fail\nRan 1 test across 1 file. [3.00ms]\n', timedOut: false };
             const CONFIRMED_DEBUG = 'Mutant %s: other tests may have run, and %d test file(s) failed to load with no test run when re-run alone (%s); killedBy holds their %d selected test(s)%s';
+            const RERUN_DEBUG = 'Mutant %s: re-run alone, %s %s';
 
             /** Date.now() as the runner reads it, from `start` on, moved only by the test. */
             function fakeClock(start = 1_000_000): { now: () => number, advance: (ms: number) => void } {
@@ -544,6 +548,7 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
                 expect(control.timeout).toBe(solo.timeout);
                 expect(unattributedWarns()).toEqual([]);
                 expect(mockLogger.debug).toHaveBeenCalledWith(CONFIRMED_DEBUG, '7', 1, BETA, 1, '');
+                expect(mockLogger.debug).toHaveBeenCalledWith(RERUN_DEBUG, '7', BETA, 'failed to load and no test ran, and it loads alone without the mutant');
             });
 
             it('re-runs alone without bail when the run had none, and credits a whole suite\'s file that failed to load (the full suite ran)', async () => {
@@ -640,6 +645,82 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
                     .map(call => String((call as unknown[])[2]));
                 expect(reasons).toHaveLength(2);
                 expect(reasons[1]).toContain(`${BETA} was not run: its control run alone without the mutant, made for an earlier mutant, printed an error block right below the file's header without the mutant too`);
+                expect(mockLogger.debug).toHaveBeenCalledWith(
+                    'Mutant %s: not re-run alone, %s: %s',
+                    '7',
+                    BETA,
+                    'its control run alone without the mutant, made for an earlier mutant, printed an error block right below the file\'s header without the mutant too '
+                    + '(summary: 0 pass / 1 fail / 1 error / Ran 1 tests across 1 files. [4.00ms]), so a load failure alone would not be this mutant\'s'
+                );
+            });
+
+            it('runs the control again for a mutant run with another bail setting', async () => {
+                const runner = await dryRunWorker();
+                const confirmed = [runOutput(loadFailure(BETA), 1, 1), loadFailures(BETA), passesAlone];
+                mutantOutcomes = [...confirmed, ...confirmed];
+
+                expect(await mutantRun(runner, undefined, true)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [B1] });
+                expect(await mutantRun(runner, undefined, false)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [B1] });
+                expect(controlSpawns().map(spawn => spawn.bail)).toEqual([false, true]);
+            });
+
+            it('credits nothing when the run alone reached the hit limit, though it printed the file\'s block and counted no test', async () => {
+                const runner = await dryRunWorker();
+                mockRunBunTests.mockImplementation((options: Spawn) => {
+                    if(options.testFiles?.length !== 1) {
+                        return Promise.resolve(runOutput(loadFailure(BETA), 1, 1));
+                    }
+                    const solo = loadFailures(BETA);
+                    return Promise.resolve({ ...solo, stderr: formatHitLimitSentinel(options.hitLimitToken!, 901) + solo.stderr });
+                });
+
+                expect(await mutantRun(runner, undefined)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
+                expect(controlSpawns()).toEqual([]);
+                expect(warnedReason()).toEndWith(`${BETA} reached Stryker's hit limit (summary: 0 pass / 1 fail / 1 error / Ran 1 tests across 1 files. [4.00ms])`);
+            });
+
+            it.each([
+                ['only the failing tests, not one that passed', ['✓ b0 [1.00ms]', '(fail) b1 [1.00ms]', '(fail) b2 [1.00ms]'], 2],
+                // Shaped like a file header, but of a file that is not the one run.
+                ['a failing test whose title ends like a file header', ['(fail) reads a.test.ts:'], 1],
+            ])('credits nothing when tests of the file fail in its run alone, and counts %s', async (_label, testLines, failing) => {
+                const runner = await dryRunWorker();
+                mutantOutcomes = [runOutput(loadFailure(BETA), 1, 1), runOutput([...loadFailure(BETA), ...testLines], 1)];
+
+                expect(await mutantRun(runner, undefined)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
+                expect(warnedReason()).toContain(`no file reproduced the load failure: ${BETA} reported ${failing} failing test(s) (summary: `);
+            });
+
+            it.each([
+                [
+                    'the run alone',
+                    (options: Spawn): boolean => options.activeMutant !== undefined,
+                    ['Mutant %s: the run of %s alone exceeded maxChildRss (%d bytes observed); killing it', '7', BETA, 123_456],
+                    `: ${BETA} exceeded bun.maxChildRss and was stopped (summary: none)`,
+                ],
+                [
+                    'the control run',
+                    (options: Spawn): boolean => options.activeMutant === undefined,
+                    ['The control run of %s alone without a mutant exceeded maxChildRss (%d bytes observed); killing it', BETA, 123_456],
+                    'its control run alone without the mutant exceeded bun.maxChildRss and was stopped (summary: none), so whether it loads without the mutant is not known',
+                ],
+            ])('credits nothing when %s exceeds bun.maxChildRss, and logs the memory seen', async (_label, exceeds, logged, reason) => {
+                const runner = await dryRunWorker();
+                mockRunBunTests.mockImplementation((options: Spawn) => {
+                    if(options.testFiles?.length !== 1) {
+                        return Promise.resolve(runOutput(loadFailure(BETA), 1, 1));
+                    }
+                    if(!exceeds(options)) {
+                        return Promise.resolve(loadFailures(BETA));
+                    }
+                    options.onMemoryLimitExceeded?.(123_456);
+                    return Promise.resolve({ exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '', timedOut: true, memoryLimitExceeded: true });
+                });
+
+                // The mutant run itself stayed within the limit, so it is still a kill.
+                expect(await mutantRun(runner, undefined)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
+                expect(mockLogger.debug).toHaveBeenCalledWith(...logged);
+                expect(warnedReason()).toEndWith(reason);
             });
 
             it('keeps an empty killedBy when the file passes alone (the error came from another file), and warns with what the run alone showed', async () => {
@@ -653,6 +734,8 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
                     'bun\'s summary does not show that no other test ran (summary: 1 pass / 1 fail / 1 error / Ran 2 tests across 2 files. [4.00ms]), '
                     + `and re-run alone with the mutant, no file reproduced the load failure: ${BETA} exited 0 (summary: 1 pass / 0 fail / Ran 1 test across 1 file. [3.00ms])`
                 );
+                expect(mockLogger.debug).toHaveBeenCalledWith(RERUN_DEBUG, '7', BETA, 'exited 0 (summary: 1 pass / 0 fail / Ran 1 test across 1 file. [3.00ms])');
+                expect((mockLogger.debug as ReturnType<typeof mock>).mock.calls.map(call => call[0])).not.toContain(CONFIRMED_DEBUG);
                 const [format] = unattributedWarns()[0] as unknown[];
                 expect(format).toBe(
                     'Mutant %s: no killing test identifiable — emitting empty killedBy (%s); this mutant will re-run on every incremental run\n'
@@ -898,6 +981,13 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
 
                 expect(await pending).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
                 expect(controlSpawns()).toEqual([]);
+                expect(mockLogger.debug).toHaveBeenCalledWith(
+                    RERUN_DEBUG,
+                    '7',
+                    BETA,
+                    'failed to load alone with the mutant, but its control run alone without the mutant was not run: the runner is being disposed, so whether it loads without the mutant is not known'
+                );
+                expect(mockLogger.debug).toHaveBeenCalledWith('Mutant %s: the runner is being disposed, so no file re-run alone is credited', '7');
                 expect(warnedReason()).toEndWith('and the runner was disposed while files were being re-run alone, so nothing is credited from those runs');
             });
 
@@ -912,6 +1002,26 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
                 mutantOutcomes = [runOutput(loadFailure(BETA), 1, 1), loadFailures(BETA), passesAlone];
                 mockRunBunTests.mockImplementation(() => Promise.resolve(mutantOutcomes.shift()));
                 expect(await mutantRun(runner, undefined)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [B1] });
+            });
+
+            it('ends the failure message with the summary lines when a file that failed to load is credited, since no failing test explains the kill', async () => {
+                const runner = await dryRunWorker();
+                mutantOutcomes = [runOutput([...loadFailure(BETA), 'x'.repeat(1200)], 1)];
+
+                const result = await mutantRun(runner, undefined);
+
+                expect(result).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [B1] });
+                expect(result.status === MutantRunStatus.Killed && result.failureMessage).toEndWith('x\n…\n0 pass\n1 fail\n1 error\nRan 1 tests across 1 files. [4.00ms]');
+            });
+
+            it('ends the failure message with the summary lines when the failing test is no test of the dry run', async () => {
+                const runner = await dryRunWorker();
+                mutantOutcomes = [runOutput(['', `${ALPHA}:`, '(fail) renamed [1.00ms]', 'x'.repeat(1200)], 1, 0, 0)];
+
+                const result = await mutantRun(runner, undefined);
+
+                expect(result).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [] });
+                expect(result.status === MutantRunStatus.Killed && result.failureMessage).toEndWith('x\n…\n0 pass\n1 fail\n0 errors\nRan 1 tests across 1 files. [4.00ms]');
             });
 
             it('keeps the summary lines out of the failure message of an ordinary kill, whose failing test carries no message', async () => {

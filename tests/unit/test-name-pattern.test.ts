@@ -336,6 +336,18 @@ describe('testNamePatternSelector', () => {
         // In the index, but the pattern was built from other ids.
         expect(testNamePatternSelector('^(?:other)$', index)(nested)).toBe(false);
     });
+
+    it('does not select a test bun knows by an empty name, though the name its id would be rebuilt to matches', () => {
+        const unnamed = `${FILE} > other`;
+
+        expect(testNamePatternSelector('^(?:other)$', new Map([[unnamed, '']]))(unnamed)).toBe(false);
+    });
+
+    it('does not take a name with a NUL, which no pattern can hold, for bun\'s exact name', () => {
+        const id = `${FILE} > a > b`;
+
+        expect(testNamePatternSelector('b', new Map([[id, 'a\0b']]))(id)).toBe(false);
+    });
 });
 
 // ── TEST_FILE_SUFFIX_PATTERN (shared test-file name grammar) ───────────────
