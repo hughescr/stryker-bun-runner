@@ -158,6 +158,9 @@ interface InspectorClientState {
  */
 const REQUEST_STALL_WARN_MS = 2000;
 
+/** What the inspector calls a test or describe block with no title, and what an id calls a test with an empty one. */
+const UNNAMED = '(unnamed)';
+
 /**
  * Pending request tracking
  */
@@ -717,13 +720,15 @@ export class InspectorClient {
    */
     private handleTestFound(params: TestReporterFoundEvent): void {
         this.foundCount++;
-        const { fullName, bunName } = this.buildFullName(params.id, params.name, params.parentId);
+        const name = params.name ?? '';
+        const { fullName, bunName, printed } = this.buildFullName(params.id, name, params.parentId);
 
         const testInfo: TestInfo = {
             id:       params.id,
-            name:     params.name,
+            name,
             fullName,
             bunName,
+            printed,
             type:     params.type,
             parentId: params.parentId,
             url:      params.url,
@@ -794,12 +799,14 @@ export class InspectorClient {
    *
    * Returns both the display-oriented `fullName` (' > '-joined, used for IDs and
    * console correlation) and `bunName` (raw single-space join, byte-for-byte what
-   * `bun test -t` matches against — no per-level trim, no control-char substitution).
+   * `bun test -t` matches against — no per-level trim, no control-char substitution; see
+   * hasUnnamedLevel for when it is not certain), and `printed`, the name as the console shows it: like `fullName`, without the
+   * describe blocks that have no title.
    */
-    private buildFullName(id: number, name: string, parentId?: number): { fullName: string, bunName: string } {
+    private buildFullName(id: number, name: string, parentId?: number): { fullName: string, bunName: string, printed: string } {
         // Stryker disable next-line all: early return for undefined parentId prevents unnecessary hierarchy walk, tested thoroughly
         if(parentId === undefined) {
-            return { fullName: name, bunName: name };
+            return { fullName: name === '' ? UNNAMED : name, bunName: name, printed: name };
         }
 
         const parts: string[] = [name];
@@ -827,7 +834,13 @@ export class InspectorClient {
             currentId = parent.parentId;
         }
 
-        return { fullName: parts.join(' > '), bunName: parts.join(' ') };
+        const blocks = parts.slice(0, -1);
+        return {
+            fullName: [...blocks, name === '' ? UNNAMED : name].join(' > '),
+            // Bun matches an empty title as an empty level, and a block with no title at all as no level.
+            bunName:  [...blocks.filter(block => block !== UNNAMED), name].join(' '),
+            printed:  [...blocks.filter(block => block !== UNNAMED && block !== ''), name].join(' > '),
+        };
     }
 
     /**

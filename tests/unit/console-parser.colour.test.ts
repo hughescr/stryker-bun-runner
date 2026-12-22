@@ -85,7 +85,8 @@ describe('failing tests in real bun 1.4.2 output, with and without FORCE_COLOR',
 
     it('reads the same counts from coloured and plain output', () => {
         const counts = (output: BunOutput): Record<string, unknown> => {
-            const { tests: _tests, ...rest } = parseBunTestOutput(output.stdout, output.stderr);
+            // The lines hold each run's own times.
+            const { tests: _tests, failedLines: _failedLines, ...rest } = parseBunTestOutput(output.stdout, output.stderr);
             return rest;
         };
 

@@ -1088,6 +1088,15 @@ describe('mapCoverageToInspectorIds', () => {
                 'Suite > handles %s [2]': { '30': 1 },
             });
         });
+
+        it('should skip a number that is another test\'s title in legacy key format', () => {
+            const rawCoverage: MutantCoverage = { 'static': {}, perTest: { 'test-1': { '10': 1 }, 'test-2': { '20': 1 }, 'test-3': { '30': 1 } } };
+            const testHierarchy = new Map<number, TestInfo>(['x', 'x', 'x [0]'].map((name, index) => [index + 1, { id: index + 1, name, fullName: name, type: 'test' }]));
+
+            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, [1, 2, 3], testHierarchy);
+
+            expect(result!.perTest).toEqual({ 'x [1]': { '10': 1 }, 'x [2]': { '20': 1 }, 'x [0]': { '30': 1 } });
+        });
     });
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -2022,6 +2031,22 @@ describe('orphaned-key reporting', () => {
 
 // Duplicate-suffix reconciliation between the v2 registry and the coverage mapper.
 describe('duplicate-suffix reconciliation (buildDuplicateNameIndex / resolveEachTestName)', () => {
+    it('never gives a duplicate the name of a test titled like a numbered one', () => {
+        const rawCoverage: MutantCoverage = {
+            'static': {},
+            perTest:  { 'a.test.ts@@test-1': { '100': 1 }, 'a.test.ts@@test-2': { '200': 1 }, 'a.test.ts@@test-3': { '300': 1 } },
+        };
+        const testHierarchy = new Map<number, TestInfo>(['dup', 'dup', 'dup [0]'].map((name, index) => [index + 1, { id: index + 1, name, fullName: name, type: 'test', status: 'pass' }]));
+
+        const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, [1, 2, 3], testHierarchy);
+
+        expect(result!.perTest).toEqual({
+            'a.test.ts > dup [1]': { '100': 1 },
+            'a.test.ts > dup [2]': { '200': 1 },
+            'a.test.ts > dup [0]': { '300': 1 },
+        });
+    });
+
     it('assigns [N] suffixes by SOURCE LINE even when execution order visits the later-line test first', () => {
         // Two duplicate-named tests: 'dup' at line 20 (declared/discovered SECOND) and
         // 'dup' at line 10 (declared/discovered FIRST) — but EXECUTION order (and thus the

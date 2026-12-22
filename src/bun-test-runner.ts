@@ -137,7 +137,7 @@ import { headWithSummary, parseBunTestOutput, type ParsedTestResults } from './p
 import { describeUnhandledErrors } from './parsers/unhandled-errors.js';
 import { runBunTests, STDIO_CLOSE_GRACE_MS, type BunProcessResult } from './process-runner.js';
 import { createWorkerProfiler, mutantRunScope, profileInspectorHandlers, type RunProfile, type WorkerProfiler } from './run-profile.js';
-import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, readBunfigForScan, expandTestFileEntries, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, testNamePatternSelector, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery, saveDryRunOutput, errorText, redactSecrets, cleanDiagnosticText, escapeControlCharacters, resolveAgainstProject, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
+import { type DroppedBunfigKey, assertSupportedBunArgs, splitBunConfigArg, stripRandomizeArgs, checkBunVersion, SyncServer, generateSanitizedBunfig, cleanupSanitizedBunfig, mutantRunBunfigPath, readBunfigForScan, expandTestFileEntries, normalizeTestFilePath, normalizeTestName, buildUniqueTestName, buildProjectFileTestName, buildTestNamePattern, TEST_FILE_SUFFIX_RE, discoverTestFiles, findBuildOutputTestFiles, testNamePatternSelector, buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES, buildDiscoveryOrderIndex, duplicateNumbers, sortDuplicateGroupByLineThenDiscovery, buildPrintedNames, buildPrintedTestIndex, RESULT_TIMING_RE, testsPrintedAs, type PrintedTestIndex, saveDryRunOutput, errorText, redactSecrets, cleanDiagnosticText, escapeControlCharacters, resolveAgainstProject, resolveRunTempDir, touchRunTempDir, RUN_DIR_TOUCH_INTERVAL_MS, writePrivateFile, MutantWarnAggregator, TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst, type KillerRank, type TestFileCoverageJson } from './utils/index.js';
 import { stripAnsi } from './utils/strip-ansi.js';
 
 /**
@@ -342,8 +342,13 @@ interface RegistryFileV2 {
     version:              number
     writtenAt:            number
     cachedTestNames:      string[]
-    baseNameIndex:        [string, string[]][]
     testNameIndex:        [string, string][]
+    /**
+     * What bun prints for a test, after its file, when that is not simply its id (see
+     * buildPrintedNames), so every worker can tell which test a failing test's line names. Optional
+     * and additive: without it the names are guessed from the ids.
+     */
+    printedNames?:        [string, string][]
     /**
      * The exact (absolute) test files Stryker's `testFiles` option selected for the
      * dry run, so workers that never ran dryRun keep to the same selection in their
@@ -462,6 +467,7 @@ const NO_TEST_FILES: DryRunTestFiles = { entries: undefined, expanded: undefined
 interface Publication {
     readonly tests:            RunnerTestResult[]
     readonly testNameIndex:    Map<string, string>
+    readonly printedNames:     Map<string, string>
     readonly testFileCoverage: TestFileCoverage | undefined
     /** The coverage as the preload recorded it, before mapping (for rule 3.3's lost ids). */
     readonly rawCoverage:      MutantCoverage | undefined
@@ -765,6 +771,7 @@ const MUTANT_WARN_KIND = {
     noRegistry:          'no exact-name registry available (lossy covering-test patterns)',
     registryMiss:        'testFilter ids missing from exact-name registry (lossy fallback)',
     zeroMatchRetry:      '--test-name-pattern matched 0 tests (retried with the full suite)',
+    partialMatchRetry:   'fewer tests ran than --test-name-pattern selects (retried with the full suite)',
     zeroMatchNoRetry:    '--test-name-pattern matched 0 tests with no covering tests left to retry',
     spawnError:          'could not start bun test, scoring as Error rather than Killed',
     signalError:         'bun test terminated by a signal, scoring as Error rather than Killed',
@@ -849,7 +856,6 @@ interface MutantRunContext {
     options:           MutantRunOptions
     bunfigPath:        string
     localRegistry:     Set<string>
-    localBaseIndex:    Map<string, string[]>
     /** Number of covering test ids Stryker asked for (0 for a static mutant / full-suite plan, and for a file-scoped run). */
     coveringTestCount: number
     /** Absolute Date.now() by which every spawn of this mutant run must have been killed. */
@@ -984,7 +990,8 @@ export class BunTestRunner implements TestRunner {
     /** process.ppid at the first init(): the Stryker main process that owns the run (see assertRunOwnerIsParent). */
     private runOwnerPid?:                 number;
     private cachedTestNames?:             Set<string>;
-    private baseNameIndex?:               Map<string, string[]>;
+    /** Every dry-run test by the line bun prints for it, to resolve killedBy; from this worker's dry run or the shared registry. */
+    private printedTests?:                PrintedTestIndex;
     private testNameIndex?:               Map<string, string>;
     /** The auto-discovered test files, valid for `cachedTestFilesCwd` only. Written by discovery alone, never by a selection. */
     private cachedTestFiles?:             string[];
@@ -1906,7 +1913,7 @@ export class BunTestRunner implements TestRunner {
 
     /**
    * Load the shared dryRun registry written by the one worker that ran dryRun.
-   * Populates this.cachedTestNames, this.baseNameIndex, and this.testNameIndex
+   * Populates this.cachedTestNames, this.printedTests, and this.testNameIndex
    * so that subsequent mutantRun calls on this worker can resolve killedBy names
    * and build exact --test-name-pattern alternatives, even for static-coverage
    * mutants where testFilter is empty.
@@ -1931,31 +1938,29 @@ export class BunTestRunner implements TestRunner {
                 this.mutantWarnings.warn(MUTANT_WARN_KIND.registryVersion, mutantId, 'dryRun registry file has unexpected version %s; skipping', String(parsed.version));
                 return;
             }
-            if(!Array.isArray(parsed.cachedTestNames) || !Array.isArray(parsed.baseNameIndex) || !Array.isArray(parsed.testNameIndex)) {
+            const printedNames: unknown = parsed.printedNames ?? [];
+            if(!Array.isArray(parsed.cachedTestNames) || !Array.isArray(parsed.testNameIndex) || !Array.isArray(printedNames)) {
                 // Stryker disable next-line StringLiteral: diagnostic logging message
                 this.mutantWarnings.warn(
                     MUTANT_WARN_KIND.registryMalformed,
                     mutantId,
-                    'dryRun registry file is malformed (cachedTestNames, baseNameIndex, or testNameIndex missing or not an array); treating as absent'
+                    'dryRun registry file is malformed (cachedTestNames or testNameIndex missing, or one of them or printedNames not an array); treating as absent'
                 );
                 return;
             }
-            // Per-entry validation is limited to testNameIndex: its values feed
-            // escapeRegex() on the exact-name fast path, where a non-string would
-            // throw mid-mutantRun. cachedTestNames/baseNameIndex flow only into
-            // Set/Map lookups, where malformed entries are inert, so they keep
-            // the shape-level-only guard above.
-            if(!parsed.testNameIndex.every((entry: unknown) => Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && typeof entry[1] === 'string')) {
+            // The names of both indexes are read as strings, where a non-string would
+            // throw mid-mutantRun.
+            if(![...parsed.testNameIndex, ...printedNames as unknown[]].every((entry: unknown) => Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && typeof entry[1] === 'string')) {
                 // Stryker disable next-line StringLiteral: diagnostic logging message
                 this.mutantWarnings.warn(
                     MUTANT_WARN_KIND.registryMalformed,
                     mutantId,
-                    'dryRun registry file is malformed (testNameIndex entry is not a [string, string] pair); treating as absent'
+                    'dryRun registry file is malformed (testNameIndex or printedNames entry is not a [string, string] pair); treating as absent'
                 );
                 return;
             }
             this.cachedTestNames = new Set<string>(parsed.cachedTestNames);
-            this.baseNameIndex   = new Map<string, string[]>(parsed.baseNameIndex);
+            this.printedTests    = buildPrintedTestIndex(this.cachedTestNames, new Map<string, string>(printedNames as [string, string][]));
             this.testNameIndex   = new Map<string, string>(parsed.testNameIndex);
             // The selection Stryker's testFiles option made for the dry run. The field is
             // optional and only advisory (an unusable value just means "no selection"), so it
@@ -2034,6 +2039,7 @@ export class BunTestRunner implements TestRunner {
    * for --test-name-pattern generation. Tests without a bunName — console-
    * fallback results and unknown-inspectorId placeholders — get no index entry
    * and stay on the lossy pattern reconstruction path (never worse than before).
+   * And what bun prints for them (see {@link buildPrintedNames}).
    *
    * @param inspectorIdToProjectFile - Optional mapping from inspector ID to project file path.
    *   When provided, the project file is used for TestResult.id, name, and fileName instead of
@@ -2046,7 +2052,7 @@ export class BunTestRunner implements TestRunner {
         parsed: ParsedTestResults,
         totalElapsedMs: number,
         inspectorIdToProjectFile?: Map<number, string>
-    ): { tests: RunnerTestResult[], testNameIndex: Map<string, string> } {
+    ): { tests: RunnerTestResult[], testNameIndex: Map<string, string>, printedNames: Map<string, string> } {
         if(executionOrder.length === 0) {
             // Fallback: use parsed console output when inspector didn't capture tests.
             // No TestInfo is available here, so no exact bun names either — the
@@ -2078,7 +2084,7 @@ export class BunTestRunner implements TestRunner {
                     timeSpentMs: Math.round(t.duration ?? 1),
                 } satisfies SuccessTestResult;
             });
-            return { tests: fallbackTests, testNameIndex: new Map<string, string>() };
+            return { tests: fallbackTests, testNameIndex: new Map<string, string>(), printedNames: new Map<string, string>() };
         }
 
         // Stryker disable next-line EqualityOperator, ConditionalExpression: mutating > 0 to >= 0 is equivalent here because the early return above already handles executionOrder.length === 0, so length is guaranteed > 0 at this point and the else branch is dead code; ConditionalExpression: true is equivalent for the same reason
@@ -2095,6 +2101,15 @@ export class BunTestRunner implements TestRunner {
         // Bun's exact matching names, index-aligned with executionOrder (and thus
         // with `tests` below). Unknown inspector ids yield undefined → no index entry.
         const bunNames = executionOrder.map(inspectorId => testMap.get(inspectorId)?.bunName);
+
+        const printed = executionOrder.map((inspectorId) => {
+            const testInfo = testMap.get(inspectorId);
+            if(testInfo?.printed === undefined) {
+                return undefined;
+            }
+            const file = inspectorIdToProjectFile?.get(inspectorId) ?? normalizeTestFilePath(testInfo.url);
+            return file === undefined ? testInfo.printed : `${file}${TEST_ID_FILE_SEPARATOR}${testInfo.printed}`;
+        });
 
         const tests = executionOrder.map((inspectorId) => {
             const testInfo = testMap.get(inspectorId);
@@ -2193,7 +2208,7 @@ export class BunTestRunner implements TestRunner {
                 }
             }
         }
-        for(const [, group] of nameGroups) {
+        for(const [baseName, group] of nameGroups) {
             const sorted = sortDuplicateGroupByLineThenDiscovery(
                 group,
                 // Stryker disable next-line StringLiteral: equivalent mutant — mutating 'startPosition' to '' makes the check `'' in e.test`, which is always false because test result objects never have an empty-string key; the extracted line resolves to undefined (→ Infinity in the shared sort helper) either way
@@ -2201,15 +2216,17 @@ export class BunTestRunner implements TestRunner {
                 e => e.inspectorId,
                 discoveryOrderIndex
             );
+            // Never a number that gives a test the name of another one, titled like that itself.
+            const numbers = duplicateNumbers(baseName, sorted.length, nameCounts);
             for(const [i, { test }] of sorted.entries()) {
-                const uniqueName = `${test.name} [${i}]`;
+                const uniqueName = `${baseName} [${numbers[i]}]`;
                 test.id = uniqueName;
                 test.name = uniqueName;
             }
         }
 
         // Zip by index AFTER the dedup loop above — see buildTestNameIndex.
-        return { tests, testNameIndex: buildTestNameIndex(tests, bunNames) };
+        return { tests, testNameIndex: buildTestNameIndex(tests, bunNames), printedNames: buildPrintedNames(tests.map(test => test.id), printed) };
     }
 
     /**
@@ -2956,7 +2973,7 @@ export class BunTestRunner implements TestRunner {
         if(publication === undefined) {
             return launch.result;
         }
-        const { tests, testNameIndex, testFileCoverage, processResult, parsed, totalElapsedMs } = publication;
+        const { tests, testNameIndex, printedNames, testFileCoverage, processResult, parsed, totalElapsedMs } = publication;
         const correction = timeoutCorrection(ctx.extraMs, performance.now() - ctx.startedAt, tests.map(test => test.timeSpentMs));
         ctx.profile?.at('coverageChecked');
         // A result with failing tests starts no campaign (Stryker stops on it): its registry is the one
@@ -2966,7 +2983,7 @@ export class BunTestRunner implements TestRunner {
         // Each test gets the every-test credits only where Stryker reads them: with ignoreStatic (never with 'all').
         const handed = creditHandedCoverage(launch.result, this.handedCreditsOf(ctx, tests), file => shownPath(file, ctx.cwd), this.ignoreStatic && ctx.coverageAnalysis !== 'all');
         const campaign = isGreen(launch.result) ? { timeoutCorrectionMs: correction, watched, matched: ctx.matched, handed: handed.files } : undefined;
-        const unpublished = await this.buildAndPersistTestRegistry(tests, testNameIndex, testFileCoverage, campaign);
+        const unpublished = await this.buildAndPersistTestRegistry(tests, testNameIndex, printedNames, testFileCoverage, campaign);
         ctx.profile?.at('registryWritten');
         if(unpublished !== undefined) {
             this.logger.error('%s', unpublished);
@@ -3438,7 +3455,7 @@ export class BunTestRunner implements TestRunner {
         // 14. Build test results from inspector data: one result per test. A retried
         // test is started once per attempt, so its id repeats in executionOrder; its
         // coverage keys are already merged into one entry under its one name.
-        const { tests, testNameIndex } = this.buildTestsFromInspector(testHierarchy, [...new Set(executionOrder)], parsed, totalElapsedMs, inspectorIdToProjectFile);
+        const { tests, testNameIndex, printedNames } = this.buildTestsFromInspector(testHierarchy, [...new Set(executionOrder)], parsed, totalElapsedMs, inspectorIdToProjectFile);
 
         // Sort tests by name to ensure consistent order across runs
         // This is critical for Stryker's incremental mode - test IDs are assigned
@@ -3487,6 +3504,7 @@ export class BunTestRunner implements TestRunner {
             publication: {
                 tests,
                 testNameIndex,
+                printedNames,
                 testFileCoverage: off ? undefined : testFileCoverage,
                 rawCoverage,
                 testNames:        counterKeyToTestName,
@@ -3599,7 +3617,7 @@ export class BunTestRunner implements TestRunner {
     }
 
     /**
-   * Build the in-memory test name cache and base-name index, then atomically
+   * Build the in-memory test name cache and printed-name index, then atomically
    * persist them — together with the exact-name testNameIndex from
    * buildTestsFromInspector — to a well-known file so other worker processes
    * can lazy-load them when handling static-coverage mutants (testFilter is
@@ -3627,6 +3645,7 @@ export class BunTestRunner implements TestRunner {
     private async buildAndPersistTestRegistry(
         tests: RunnerTestResult[],
         testNameIndex: Map<string, string>,
+        printedNames: Map<string, string>,
         testFileCoverage: TestFileCoverage | undefined,
         campaignInput: CampaignInput | undefined
     ): Promise<string | undefined> {
@@ -3650,25 +3669,7 @@ export class BunTestRunner implements TestRunner {
         }
         // Stryker restore all
 
-        // Build base-name index: maps the unsuffixed name to all registry IDs that share it.
-        // This resolves the format drift where mutantRun (console parser) emits "foo > bar"
-        // but dryRun (inspector) registered "foo > bar [0]" and "foo > bar [1]".
-        // Regex anchored at end: / \[\d+\]$/ matches the " [N]" dedup suffix only.
-        this.baseNameIndex = new Map<string, string[]>();
-        // Stryker disable next-line Regex: suffix regex is anchored and defensive
-        const suffixRe = / \[\d+\]$/;
-        for(const id of this.cachedTestNames) {
-            const base = suffixRe.test(id) ? id.replace(suffixRe, '') : id;
-            const bucket = this.baseNameIndex.get(base);
-            if(bucket) {
-                bucket.push(id);
-            } else {
-                this.baseNameIndex.set(base, [id]);
-            }
-            // No identity entry for an already-suffixed id: resolveKilledBy tests
-            // cachedTestNames.has(name) before it consults this index, and every id is in
-            // cachedTestNames, so a suffixed name can never reach a lookup here.
-        }
+        this.printedTests = buildPrintedTestIndex(this.cachedTestNames, printedNames);
         // Stryker disable next-line StringLiteral: diagnostic logging message
         this.logger.debug('Cached %d test names from dry run for killedBy resolution', this.cachedTestNames.size);
 
@@ -3687,7 +3688,7 @@ export class BunTestRunner implements TestRunner {
         // No witness, on this worker either, until the files it needs are written.
         this.campaign = undefined;
         try {
-            const indexes = { cachedTestNames: this.cachedTestNames, baseNameIndex: this.baseNameIndex, testNameIndex, testFileDurations: this.testFileDurations, testIdsByFile: this.testIdsByFile };
+            const indexes = { cachedTestNames: this.cachedTestNames, printedNames, testNameIndex, testFileDurations: this.testFileDurations, testIdsByFile: this.testIdsByFile };
             await this.writeRegistry(indexes, testFileCoverage, campaignInput);
             return undefined;
         } catch (error) {
@@ -3731,7 +3732,7 @@ export class BunTestRunner implements TestRunner {
     private async writeRegistry(
         indexes: {
             readonly cachedTestNames:   ReadonlySet<string>
-            readonly baseNameIndex:     ReadonlyMap<string, string[]>
+            readonly printedNames:      ReadonlyMap<string, string>
             readonly testNameIndex:     ReadonlyMap<string, string>
             readonly testFileDurations: ReadonlyMap<string, number>
             readonly testIdsByFile:     ReadonlyMap<string, string[]>
@@ -3751,7 +3752,7 @@ export class BunTestRunner implements TestRunner {
             writtenAt:           Date.now(),
             // Stryker disable next-line ArrayDeclaration: equivalent mutant — prepending "Stryker was here" leaves all real test names in place; killedBy resolution is unaffected
             cachedTestNames:     [...indexes.cachedTestNames],
-            baseNameIndex:       [...indexes.baseNameIndex.entries()],
+            printedNames:        [...indexes.printedNames.entries()],
             testNameIndex:       [...indexes.testNameIndex.entries()],
             // Omitted (JSON drops undefined) when Stryker selected no files.
             testFiles:           this.selectedTestFilesFor(process.cwd()),
@@ -3924,9 +3925,8 @@ export class BunTestRunner implements TestRunner {
         // The preload script skips coverage collection when __STRYKER_ACTIVE_MUTANT__ is set
         const testNamePattern = buildTestNamePattern(filterIds, this.testNameIndex);
 
-        // Build a LOCAL index from options.testFilter so that every worker — not just
-        // the one that ran dryRun — can resolve rawFailedNames into killedBy IDs.
-        const { localRegistry, localBaseIndex } = this.buildLocalTestFilterIndex(filterIds);
+        // The covering tests, preferred when a failing test's line names several tests.
+        const localRegistry = new Set(filterIds);
 
         // Use cached bunfig path synchronously when available (pre-warmed by init()).
         const mutantCwd = process.cwd();
@@ -3965,7 +3965,6 @@ export class BunTestRunner implements TestRunner {
             options,
             bunfigPath,
             localRegistry,
-            localBaseIndex,
             coveringTestCount: filterIds.length,
             deadline:          startedAt + limitMs,
             strykerTimeoutMs,
@@ -4135,7 +4134,7 @@ export class BunTestRunner implements TestRunner {
    * Spawn bun for a mutant run and interpret the result. Extracted from
    * mutantRun so that a --test-name-pattern which matched 0 tests can retry
    * once with the full suite (testNamePattern undefined) while reusing the
-   * SAME localRegistry/localBaseIndex built from the original testFilter for
+   * SAME localRegistry built from the original testFilter for
    * killedBy resolution — avoiding both a false Killed and redundant setup.
    * The retry always recurses with testNamePattern undefined, so the retry
    * gate's first conjunct is false on that call: recursion is bounded to
@@ -4147,7 +4146,7 @@ export class BunTestRunner implements TestRunner {
         testNamePattern:    string | undefined,
         coveringTestFiles?: string[]
     ): Promise<MutantRunResult> {
-        const { options, localRegistry, localBaseIndex } = ctx;
+        const { options, localRegistry } = ctx;
         this.countFullSuiteFallback(testNamePattern, ctx.coveringTestCount);
         // Per spawn, so neither a retry nor a later run can accept another child's report.
         const hitLimitToken = newHitLimitToken();
@@ -4240,12 +4239,15 @@ export class BunTestRunner implements TestRunner {
                 );
                 return this.executeMutantRun(ctx, undefined);
             }
-            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, testFiles, options.activeMutant.id, loadFailures);
+            return this.buildMutantKilledResult(result, parsed, localRegistry, testFiles, options.activeMutant.id, loadFailures);
         }
 
         // Exit code 0 means every selected test passed, provided bun got as far as its summary.
         if(!parsed.summaryPrinted) {
-            return this.classifyEarlyCleanExit(result, parsed, localRegistry, localBaseIndex, testFiles, options.activeMutant.id, loadFailures);
+            return this.classifyEarlyCleanExit(result, parsed, localRegistry, testFiles, options.activeMutant.id, loadFailures);
+        }
+        if(this.missedSelectedTests(testNamePattern, parsed, ctx, testFiles, coveringTestFiles)) {
+            return this.executeMutantRun(ctx, undefined);
         }
         return {
             status:    MutantRunStatus.Survived,
@@ -4478,9 +4480,8 @@ export class BunTestRunner implements TestRunner {
    */
     private async buildMutantKilledResult(
         result:         { exitCode: number | null, signal?: NodeJS.Signals | null, stdout: string, stderr: string },
-        parsed:         Pick<ParsedTestResults, 'tests' | 'totalTests' | 'failed' | 'summaryErrors'>,
+        parsed:         Pick<ParsedTestResults, 'tests' | 'failedLines' | 'totalTests' | 'failed' | 'summaryErrors'>,
         localRegistry:  Set<string>,
-        localBaseIndex: Map<string, string[]>,
         /** The test files the run handed bun (undefined: none, bun found them itself); see creditFilesThatFailedToLoad. */
         testFiles:      readonly string[] | undefined,
         mutantId:       string,
@@ -4512,7 +4513,7 @@ export class BunTestRunner implements TestRunner {
             }
         }
 
-        const { killedBy, refusal } = await this.killersOf(rawFailedNames, result, testFiles, localRegistry, localBaseIndex, mutantId, loadFailures);
+        const { killedBy, refusal } = await this.killersOf(rawFailedNames, parsed.failedLines, result, testFiles, localRegistry, mutantId, loadFailures);
 
         // Signal death with failing tests reported, but none attributable: still no evidence the
         // mutant (rather than the crash) caused it. Error, not an unattributable Killed.
@@ -4706,22 +4707,20 @@ export class BunTestRunner implements TestRunner {
    * (without bail, bun still exits 0 after one), and otherwise Error, since
    * no test is known to have failed.
    *
-   * The signal is the summary's absence, not its count: a `-t` pattern counts
-   * only the tests it matched (a partial miss is legitimate), and skipped,
-   * pending, retried and `.only`-filtered tests change the count on healthy
-   * runs, so a count lower than the selected tests proves nothing.
+   * The signal is the summary's absence, not its count: a count lower than the
+   * selected tests can also come from a mutant that changed a test's title or
+   * made a test skip itself, which gets a retry (see missedSelectedTests).
    */
     private async classifyEarlyCleanExit(
         result:         { exitCode: number | null, signal?: NodeJS.Signals | null, stdout: string, stderr: string, outputIncomplete?: true },
-        parsed:         Pick<ParsedTestResults, 'tests' | 'totalTests' | 'failed' | 'summaryErrors'>,
+        parsed:         Pick<ParsedTestResults, 'tests' | 'failedLines' | 'totalTests' | 'failed' | 'summaryErrors'>,
         localRegistry:  Set<string>,
-        localBaseIndex: Map<string, string[]>,
         testFiles:      readonly string[] | undefined,
         mutantId:       string,
         loadFailures:   LoadFailureSpawn
     ): Promise<MutantRunResult> {
         if(parsed.tests.some(test => test.status === 'failed')) {
-            return this.buildMutantKilledResult(result, parsed, localRegistry, localBaseIndex, testFiles, mutantId, loadFailures, true);
+            return this.buildMutantKilledResult(result, parsed, localRegistry, testFiles, mutantId, loadFailures, true);
         }
         return this.buildEarlyExitErrorResult(result, mutantId, 'no test reported a failure');
     }
@@ -5187,50 +5186,44 @@ export class BunTestRunner implements TestRunner {
     }
 
     /**
-   * Build local index structures from testFilter for killedBy resolution.
-   *
-   * testFilter carries the full registry IDs Stryker wants us to run, including
-   * any " [N]" dedup suffixes. Building the index here means all workers behave
-   * identically on the first shot, eliminating incremental drift caused by workers
-   * that never ran dryRun falling through to raw names.
-   */
-    private buildLocalTestFilterIndex(testFilter: string[]): {
-        localRegistry:  Set<string>
-        localBaseIndex: Map<string, string[]>
-    } {
-        const localRegistry = new Set<string>(testFilter);
-        // Stryker disable next-line Regex: suffix regex is anchored and defensive
-        const localSuffixRe = / \[\d+\]$/;
-        const localBaseIndex = new Map<string, string[]>();
-        for(const id of localRegistry) {
-            const base = localSuffixRe.test(id) ? id.replace(localSuffixRe, '') : id;
-            const bucket = localBaseIndex.get(base);
-            if(bucket) {
-                bucket.push(id);
-            } else {
-                localBaseIndex.set(base, [id]);
-            }
-            // Also add identity entry for already-suffixed names (mirrors dryRun logic).
-            if(base !== id) {
-                localBaseIndex.set(id, [id]);
+     * Whether fewer tests ran than a targeted run selects: then a selected test's name is not the one
+     * it had in the dry run (the mutant changed its title), so it did not run, and the run says nothing
+     * about it. The tests selected are the covering tests and those of the run's files with the same name.
+     * Only passed tests are counted: bun counts a skipped test that has a selected test's name too, but the
+     * dry run knows none that is skipped. So a mutant that skips a covering test gets the full suite as well.
+     * A count cannot show a missing test when the mutant also makes another test of a selected name run
+     * (one that the dry run skipped, say).
+     * Warns when it is so: the caller retries.
+     */
+    private missedSelectedTests(testNamePattern: string | undefined, parsed: ParsedTestResults, ctx: MutantRunContext, testFiles: readonly string[] | undefined, coveringTestFiles: readonly string[] | undefined): boolean {
+        if(testNamePattern === undefined) {
+            return false;
+        }
+        const covering = ctx.localRegistry;
+        const nameIndex = this.testNameIndex ?? new Map<string, string>();
+        const names = new Set([...covering].map(id => nameIndex.get(id)));
+        // Without a file list (it can be too long to pass on) bun runs the tests of every file it finds.
+        const files = testFiles && coveringTestFiles && new Set(coveringTestFiles.map(file => normalizeTestFilePath(file)));
+        let selected = covering.size;
+        for(const [id, name] of nameIndex) {
+            if(names.has(name) && !covering.has(id) && (files?.has(id.split(TEST_ID_FILE_SEPARATOR, 1)[0]) ?? true)) {
+                selected++;
             }
         }
-        return { localRegistry, localBaseIndex };
+        if(parsed.summaryPassed >= selected) {
+            return false;
+        }
+        const mutantId = ctx.options.activeMutant.id;
+        // Stryker disable next-line StringLiteral: diagnostic logging message
+        this.mutantWarnings.warn(MUTANT_WARN_KIND.partialMatchRetry, mutantId, 'Mutant %s: fewer tests ran than --test-name-pattern selects — usually a mutant that changed a test title; retrying once with the full suite', mutantId);
+        return true;
     }
 
     /**
-   * Resolve raw failed test names from console output against the test registry.
+   * The dry-run tests that a run's failing tests' lines name (see testsPrintedAs): of several tests
+   * with the very same name the covering ones, or all of them when none is covering.
    *
-   * Console-parser output lacks the [N] dedup suffix that dryRun appends when
-   * multiple tests share the same base name (e.g. it.each with %s).
-   *
-   * Fallback chain — stops at the FIRST successful resolution for each name:
-   *   1. Exact match in localRegistry (built from testFilter)
-   *   2. Base-name match in localBaseIndex (built from testFilter)
-   *   3. Exact match in this.cachedTestNames (instance registry from dryRun)
-   *   4. Base-name match in this.baseNameIndex (instance registry from dryRun)
-   *
-   * Names resolving through none of these are DROPPED with a single WARN — never
+   * A line that names no test for certain is DROPPED with a single WARN — never
    * emitted raw. Every entry in a Killed result's killedBy must be exactly a
    * dry-run TestResult.id: Stryker core's remapTestId (`id => testIdMap.get(id)
    * ?? id`) writes anything else verbatim into the incremental report, where it
@@ -5243,58 +5236,23 @@ export class BunTestRunner implements TestRunner {
    * means the killer may not even be a testFilter member, so any inference
    * risks crediting the wrong test and enabling stale cache reuse.
    */
-    private resolveKilledBy(
-        rawFailedNames:  string[],
-        localRegistry:   Set<string>,
-        localBaseIndex:  Map<string, string[]>,
-        mutantId:        string
-    ): string[] {
-        const killedBySet = new Set<string>();
+    private resolveKilledBy(failedLines: readonly string[], localRegistry: ReadonlySet<string>, mutantId: string): string[] {
+        // Without a registry the covering tests are the only ones known.
+        const printedTests = this.printedTests ?? buildPrintedTestIndex(localRegistry, new Map());
+        const killedBy = new Set<string>();
         const unresolved = new Set<string>();
-        for(const name of rawFailedNames) {
-            if(localRegistry.has(name)) {
-                killedBySet.add(name);
-                continue;
+        for(const line of failedLines) {
+            const ids = testsPrintedAs(line, printedTests);
+            const covering = ids.filter(id => localRegistry.has(id));
+            for(const id of covering.length > 0 ? covering : ids) {
+                killedBy.add(id);
             }
-
-            const localBucket = localBaseIndex.get(name);
-            if(localBucket) {
-                // Stryker disable next-line StringLiteral: diagnostic logging message
-                this.logger.debug(
-                    'Expanded killedBy base name "%s" → %d local registry IDs for mutant %s',
-                    name, localBucket.length, mutantId
-                );
-                for(const id of localBucket) {
-                    killedBySet.add(id);
-                }
-                continue;
+            if(ids.length === 0) {
+                unresolved.add(normalizeTestName(line.replace(RESULT_TIMING_RE, '')));
             }
-
-            if(this.cachedTestNames?.has(name)) {
-                killedBySet.add(name);
-                continue;
-            }
-
-            const instanceBucket = this.baseNameIndex?.get(name);
-            if(instanceBucket) {
-                // Stryker disable next-line StringLiteral: diagnostic logging message
-                this.logger.debug(
-                    'Expanded killedBy base name "%s" → %d instance registry IDs for mutant %s',
-                    name, instanceBucket.length, mutantId
-                );
-                for(const id of instanceBucket) {
-                    killedBySet.add(id);
-                }
-                continue;
-            }
-
-            // Nothing matched — the name is outside the dry-run id space and is
-            // dropped (see the contract note in this method's doc comment).
-            unresolved.add(name);
         }
-
         this.warnUnresolvedKilledBy(unresolved, mutantId);
-        return [...killedBySet];
+        return [...killedBy];
     }
 
     /**
@@ -5306,10 +5264,10 @@ export class BunTestRunner implements TestRunner {
    */
     private async killersOf(
         rawFailedNames: string[],
+        failedLines:    readonly string[],
         result:         { stdout: string, stderr: string },
         testFiles:      readonly string[] | undefined,
         localRegistry:  Set<string>,
-        localBaseIndex: Map<string, string[]>,
         mutantId:       string,
         loadFailures:   LoadFailureSpawn
     ): Promise<Killers> {
@@ -5317,8 +5275,8 @@ export class BunTestRunner implements TestRunner {
             return this.creditFilesThatFailedToLoad(result, testFiles, localRegistry, mutantId, loadFailures);
         }
         return {
-            killedBy: this.resolveKilledBy(rawFailedNames, localRegistry, localBaseIndex, mutantId),
-            refusal:  `none of the ${rawFailedNames.length} failing test name(s) matched a dry-run test id`,
+            killedBy: this.resolveKilledBy(failedLines, localRegistry, mutantId),
+            refusal:  `none of the ${rawFailedNames.length} failing test name(s) matched a dry-run test id for certain`,
         };
     }
 

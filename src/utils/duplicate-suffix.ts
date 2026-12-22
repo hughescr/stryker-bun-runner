@@ -34,6 +34,21 @@ export function buildDiscoveryOrderIndex(discoveryOrderedIds: Iterable<number>):
 }
 
 /**
+ * The numbers for `count` tests that share `baseName`, in order: 0, 1, … without those that would
+ * give a test the name of another one, titled `baseName [N]` itself. Tests with different base names
+ * can only collide that way, so ids are unique when `baseNames` holds the base name of every test.
+ */
+export function duplicateNumbers(baseName: string, count: number, baseNames: { has: (name: string) => boolean }): number[] {
+    const numbers: number[] = [];
+    for(let n = 0; numbers.length < count; n++) {
+        if(!baseNames.has(`${baseName} [${n}]`)) {
+            numbers.push(n);
+        }
+    }
+    return numbers;
+}
+
+/**
  * Sort a group of duplicate-named-test entries into the canonical duplicate-
  * suffix order: source line ascending (entries with no line sort last), tie-
  * broken by discovery order ascending (entries with no resolvable inspector

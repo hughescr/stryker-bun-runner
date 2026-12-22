@@ -56,8 +56,8 @@ export interface UnhandledErrorBlock {
 
 // Bun's framing, measured on a real bun 1.4 run: the marker alone on a line at column zero, then a rule of 31 dashes
 // right below it, and the same rule closing the block.
-const BLOCK_MARKER = '# Unhandled error between tests';
-const BLOCK_RULE = '-'.repeat(31);
+export const BLOCK_MARKER = '# Unhandled error between tests';
+export const BLOCK_RULE = '-'.repeat(31);
 // Bun's own late-call error line, at column zero: a source-snippet line that quotes the text does not count.
 const LATE_CALL_RE = /^error: Cannot call ([\w$.]+)\(\) after the test run has completed\.?$/;
 // Like console-parser's fileHeaderRe, plus an optional Windows drive letter, whose colon that pattern's [^:]+ rejects.

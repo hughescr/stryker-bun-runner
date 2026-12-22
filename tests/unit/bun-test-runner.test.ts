@@ -6048,7 +6048,6 @@ tests/example.test.ts:
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: ['tests/alpha.test.ts > Suite > kills it'],
-                    baseNameIndex:   [['tests/alpha.test.ts > Suite > kills it', ['tests/alpha.test.ts > Suite > kills it']]],
                     testNameIndex:   [['tests/alpha.test.ts > Suite > kills it', 'Suite kills it']],
                 }));
                 try {
@@ -6076,7 +6075,6 @@ tests/example.test.ts:
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: [alphaFile],
-                    baseNameIndex:   [[alphaFile, [alphaFile]]],
                     testNameIndex:   [[alphaFile, 'weird title']],
                 }));
                 try {
@@ -7549,7 +7547,7 @@ tests/example.test.ts:
         });
 
         // ── killedBy resolution tests (Fix 1) ─────────────────────────────────
-        // These tests run a dryRun first to populate cachedTestNames / baseNameIndex,
+        // These tests run a dryRun first to populate cachedTestNames / printedTests,
         // then call mutantRun and assert on the resolved killedBy entries.
 
         /**
@@ -7758,6 +7756,14 @@ tests/example.test.ts:
                 'tests/e.test.ts > totally unknown test name',
                 ''
             );
+            expect(mockLogger.warn).toHaveBeenCalledWith(
+                expect.stringContaining('no killing test identifiable'),
+                '5',
+                'none of the 1 failing test name(s) matched a dry-run test id for certain',
+                expect.anything(),
+                expect.anything(),
+                expect.anything()
+            );
         });
 
         // ── Local index tests (Fix: use testFilter on every worker) ───────────
@@ -7765,7 +7771,7 @@ tests/example.test.ts:
         // (f) mutantRun-only worker: no dryRun, testFilter has suffixed IDs, raw output
         //     has bare name → local index resolves to the suffixed registry ID.
         it('resolves killedBy via local index built from options.testFilter', async () => {
-            // Simulate a mutantRun-only worker: cachedTestNames/baseNameIndex are NOT set.
+            // Simulate a mutantRun-only worker: cachedTestNames/printedTests are NOT set.
             // testFilter carries the suffixed registry ID Stryker recorded from dryRun.
             // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
             mockRunBunTests.mockImplementation((options: any) => {
@@ -7784,7 +7790,7 @@ tests/example.test.ts:
                 });
             });
 
-            // Do NOT call dryRun — this runner has no instance baseNameIndex
+            // Do NOT call dryRun — this runner has no instance printedTests
             const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
             await runner.init();
 
@@ -7807,10 +7813,10 @@ tests/example.test.ts:
             }
         });
 
-        // (g) testFilter is empty; instance baseNameIndex IS populated (dryRun worker).
+        // (g) testFilter is empty; instance printedTests IS populated (dryRun worker).
         //     Verifies the fallback path still works after the local-index change.
-        it('falls back to instance baseNameIndex when testFilter is empty', async () => {
-            // Use setupDryRunThenMutantRun so cachedTestNames/baseNameIndex are populated,
+        it('falls back to instance printedTests when testFilter is empty', async () => {
+            // Use setupDryRunThenMutantRun so cachedTestNames/printedTests are populated,
             // then call mutantRun with an empty testFilter (simulating the dryRun worker).
             setupDryRunThenMutantRun(
                 [
@@ -7823,7 +7829,7 @@ tests/example.test.ts:
 
             const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
             await runner.init();
-            await runner.dryRun();  // populates cachedTestNames and baseNameIndex
+            await runner.dryRun();  // populates cachedTestNames and printedTests
 
             const result = await runner.mutantRun({
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock object
@@ -7835,7 +7841,7 @@ tests/example.test.ts:
 
             expect(result.status).toBe(MutantRunStatus.Killed);
             if(result.status === MutantRunStatus.Killed) {
-                // Instance baseNameIndex expands "should do Y" → [0] and [1]
+                // Instance printedTests expands "should do Y" → [0] and [1]
                 expect(result.killedBy).toHaveLength(2);
                 expect(result.killedBy).toContain('tests/bar.test.ts > should do Y [0]');
                 expect(result.killedBy).toContain('tests/bar.test.ts > should do Y [1]');
@@ -7846,7 +7852,7 @@ tests/example.test.ts:
         //     The test leaks through Bun's hierarchy regex and kills the mutant.
         //     Its name is absent from localRegistry but present in cachedTestNames (step 3).
         it('(h) killedBy resolution: leaked test (not in testFilter) resolved via instance cachedTestNames', async () => {
-            // Run a dryRun so cachedTestNames/baseNameIndex are populated with "leak test"
+            // Run a dryRun so cachedTestNames/printedTests are populated with "leak test"
             setupDryRunThenMutantRun(
                 [{ id: 1, name: 'leak test', fullName: 'leak test', type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/leak.test.ts', status: 'pass' }],
                 [1],
@@ -7884,8 +7890,8 @@ tests/example.test.ts:
         });
 
         // (i) Leaked test with base-name collision: failing test not in testFilter but
-        //     present only in instance baseNameIndex (step 4).
-        it('(i) killedBy resolution: leaked test with base-name collision resolved via instance baseNameIndex', async () => {
+        //     present only in instance printedTests (step 4).
+        it('(i) killedBy resolution: leaked test with base-name collision resolved via instance printedTests', async () => {
             // Run a dryRun with two tests sharing the same base name
             setupDryRunThenMutantRun(
                 [
@@ -7912,7 +7918,7 @@ tests/example.test.ts:
 
             expect(result.status).toBe(MutantRunStatus.Killed);
             if(result.status === MutantRunStatus.Killed) {
-                // "shared name" not in localRegistry/localBaseIndex; instance baseNameIndex
+                // "shared name" not in localRegistry; instance printedTests
                 // expands it to both suffixed IDs (step 4)
                 expect(result.killedBy).toHaveLength(2);
                 expect(result.killedBy).toContain('tests/shared.test.ts > shared name [0]');
@@ -8116,8 +8122,11 @@ tests/example.test.ts:
         //     registry ids — i.e. survives Stryker core's testIdMap remap.
         it('(o) killedBy invariant: every emitted entry survives core testIdMap remap', async () => {
             setupDryRunThenMutantRun(
-                [{ id: 1, name: 'B', fullName: 'B', type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/bar.test.ts', status: 'pass' }],
-                [1],
+                [
+                    { id: 1, name: 'B', fullName: 'B', type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/bar.test.ts', status: 'pass' },
+                    { id: 2, name: 'A', fullName: 'A', type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/foo.test.ts', status: 'pass' },
+                ],
+                [1, 2],
                 // Mix: testFilter-resolvable (A), garbage, registry-resolvable leak (B)
                 'tests/foo.test.ts:\n✗ A [1ms]\n  error: a\n✗ some garbage name [1ms]\n  error: g\ntests/bar.test.ts:\n✗ B [1ms]\n  error: b\n\n 0 pass\n 3 fail\n'
             );
@@ -8275,11 +8284,11 @@ tests/example.test.ts:
             });
 
             it('writes registry JSON with expected shape after dryRun completes', async () => {
-                // Two tests: one unique, one duplicate (so baseNameIndex has both entries)
+                // Two tests: one unique, one duplicate (so printedNames has its entries)
                 mockInspectorClient.getTests.mockReturnValue([
                     { id: 1, name: 'unique test',   fullName: 'unique test',   type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/reg.test.ts', status: 'pass' },
-                    { id: 2, name: 'dup test',       fullName: 'dup test',       type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/reg.test.ts', status: 'pass' },
-                    { id: 3, name: 'dup test',       fullName: 'dup test',       type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/reg.test.ts', status: 'pass' },
+                    { id: 2, name: 'dup test',       fullName: 'dup test',       printed: 'dup test', type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/reg.test.ts', status: 'pass' },
+                    { id: 3, name: 'dup test',       fullName: 'dup test',       printed: 'dup test', type: 'test' as const, url: 'file:///proj/.stryker-tmp/sandbox-ABC/tests/reg.test.ts', status: 'pass' },
                 ]);
                 mockInspectorClient.getExecutionOrder.mockReturnValue([1, 2, 3]);
                 mockCollectCoverage.mockResolvedValue(undefined);
@@ -8320,20 +8329,10 @@ tests/example.test.ts:
                 expect(written.cachedTestNames).toContain('tests/reg.test.ts > dup test [0]');
 
                 expect(written.cachedTestNames).toContain('tests/reg.test.ts > dup test [1]');
-                // baseNameIndex is serialised as entries array — every element must be a [string, string[]] pair
-                // (Kills ArrayDeclaration mutant 293: prepending "Stryker was here" would break this structure)
-                expect(written.baseNameIndex).toBeArray();
-                for(const entry of written.baseNameIndex) {
-                    expect(Array.isArray(entry)).toBe(true);
-                    expect(typeof entry[0]).toBe('string');
-                    expect(Array.isArray(entry[1])).toBe(true);
-                    for(const name of entry[1]) {
-                        expect(typeof name).toBe('string');
-                    }
-                }
-                // Verify the structure can be reconstructed as a Map (as loadRegistryFile does)
-                const reconstructed = new Map<string, string[]>(written.baseNameIndex);
-                expect(reconstructed.size).toBeGreaterThan(0);
+                expect(written.printedNames).toEqual([
+                    ['tests/reg.test.ts > dup test [0]', 'tests/reg.test.ts > dup test'],
+                    ['tests/reg.test.ts > dup test [1]', 'tests/reg.test.ts > dup test'],
+                ]);
                 // Version-2 registries carry the exact-name index, serialised as
                 // [id, bunName] entry pairs. Empty here: these hand-built TestInfo
                 // fixtures carry no bunName, so no entries are emitted.
@@ -8839,11 +8838,6 @@ tests/example.test.ts:
                         'tests/static.test.ts > static test [0]',
                         'tests/static.test.ts > static test [1]',
                     ],
-                    baseNameIndex: [
-                        ['tests/static.test.ts > static test', ['tests/static.test.ts > static test [0]', 'tests/static.test.ts > static test [1]']],
-                        ['tests/static.test.ts > static test [0]', ['tests/static.test.ts > static test [0]']],
-                        ['tests/static.test.ts > static test [1]', ['tests/static.test.ts > static test [1]']],
-                    ],
                     testNameIndex: [],
                 });
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
@@ -8899,11 +8893,7 @@ tests/example.test.ts:
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: ['tests/foo.test.ts > should work [0]'],
-                    baseNameIndex:   [
-                        ['tests/foo.test.ts > should work', ['tests/foo.test.ts > should work [0]']],
-                        ['tests/foo.test.ts > should work [0]', ['tests/foo.test.ts > should work [0]']],
-                    ],
-                    testNameIndex: [],
+                    testNameIndex:   [],
                 });
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
                 readFileSpy.mockResolvedValue(registryJson as any);
@@ -9044,10 +9034,7 @@ tests/example.test.ts:
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: ['tests/cache.test.ts > cached test'],
-                    baseNameIndex:   [
-                        ['tests/cache.test.ts > cached test', ['tests/cache.test.ts > cached test']],
-                    ],
-                    testNameIndex: [],
+                    testNameIndex:   [],
                 });
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
                 readFileSpy.mockResolvedValue(registryJson as any);
@@ -9099,7 +9086,6 @@ tests/example.test.ts:
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: 'not-an-array',
-                    baseNameIndex:   [],
                     testNameIndex:   [],
                 });
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
@@ -9149,7 +9135,7 @@ tests/example.test.ts:
             });
 
             it('rejects registry file where cachedTestNames is missing', async () => {
-                // Registry has version:2 but both cachedTestNames AND baseNameIndex are absent.
+                // Registry has version:2 but both cachedTestNames AND testNameIndex are absent.
                 const missingJson = JSON.stringify({ version: 2 });
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
                 readFileSpy.mockResolvedValue(missingJson as any);
@@ -9207,10 +9193,7 @@ tests/example.test.ts:
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: ['tests/ctx.test.ts > Suite > works when unread > 0'],
-                    baseNameIndex:   [
-                        ['tests/ctx.test.ts > Suite > works when unread > 0', ['tests/ctx.test.ts > Suite > works when unread > 0']],
-                    ],
-                    testNameIndex: [
+                    testNameIndex:   [
                         ['tests/ctx.test.ts > Suite > works when unread > 0', 'Suite works when unread > 0'],
                     ],
                 });
@@ -9251,12 +9234,6 @@ tests/example.test.ts:
                         'tests/static.test.ts > static test [0]',
                         'tests/static.test.ts > static test [1]',
                         'tests/ctx.test.ts > Suite > works when unread > 0',
-                    ],
-                    baseNameIndex: [
-                        ['tests/static.test.ts > static test', ['tests/static.test.ts > static test [0]', 'tests/static.test.ts > static test [1]']],
-                        ['tests/static.test.ts > static test [0]', ['tests/static.test.ts > static test [0]']],
-                        ['tests/static.test.ts > static test [1]', ['tests/static.test.ts > static test [1]']],
-                        ['tests/ctx.test.ts > Suite > works when unread > 0', ['tests/ctx.test.ts > Suite > works when unread > 0']],
                     ],
                     testNameIndex: [
                         ['tests/ctx.test.ts > Suite > works when unread > 0', 'Suite works when unread > 0'],
@@ -9300,7 +9277,7 @@ tests/example.test.ts:
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test uses simplified mock data
                 } as any);
 
-                // baseNameIndex loaded → base name expands to both suffixed ids
+                // printedTests loaded → base name expands to both suffixed ids
 
                 expect(result.status).toBe(MutantRunStatus.Killed);
                 if(result.status === MutantRunStatus.Killed) {
@@ -9324,9 +9301,6 @@ tests/example.test.ts:
                     cachedTestNames: [
                         'tests/static.test.ts > static test [0]',
                         'tests/static.test.ts > static test [1]',
-                    ],
-                    baseNameIndex: [
-                        ['tests/static.test.ts > static test', ['tests/static.test.ts > static test [0]', 'tests/static.test.ts > static test [1]']],
                     ],
                 });
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
@@ -9355,7 +9329,7 @@ tests/example.test.ts:
                 expect(mockLogger.warn).toHaveBeenCalledWith('dryRun registry file has unexpected version %s; skipping', '1');
 
                 // Nothing loaded → the base name is NOT expanded via the stale v1
-                // baseNameIndex; with no registry it cannot resolve at all and is
+                // printedTests; with no registry it cannot resolve at all and is
                 // dropped (never emitted raw)
 
                 expect(result.status).toBe(MutantRunStatus.Killed);
@@ -9372,17 +9346,14 @@ tests/example.test.ts:
             });
 
             it('treats a version-2 registry with a non-array testNameIndex as malformed and rejects it all-or-nothing', async () => {
-                // cachedTestNames and baseNameIndex are VALID here — only
+                // cachedTestNames and printedTests are VALID here — only
                 // testNameIndex is malformed. The loader must reject the whole
                 // file (all-or-nothing), never half-initialise.
                 const malformedV2 = JSON.stringify({
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: ['tests/static.test.ts > static test [0]'],
-                    baseNameIndex:   [
-                        ['tests/static.test.ts > static test', ['tests/static.test.ts > static test [0]']],
-                    ],
-                    testNameIndex: 'not-an-array',
+                    testNameIndex:   'not-an-array',
                 });
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
                 readFileSpy.mockResolvedValue(malformedV2 as any);
@@ -9409,7 +9380,7 @@ tests/example.test.ts:
                     expect.stringContaining('malformed')
                 );
 
-                // All-or-nothing: the (valid) baseNameIndex must NOT have been
+                // All-or-nothing: the (valid) printedTests must NOT have been
                 // half-loaded — the base name stays unexpanded, cannot resolve,
                 // and is dropped (never emitted raw)
 
@@ -9439,7 +9410,7 @@ tests/example.test.ts:
             });
 
             // Per-entry testNameIndex validation: each file below is a version-2
-            // registry whose cachedTestNames/baseNameIndex are VALID and whose
+            // registry whose cachedTestNames/printedTests are VALID and whose
             // testNameIndex holds one valid entry plus ONE malformed entry. The
             // loader must reject the whole file (all-or-nothing) — a half-accepted
             // index would later throw inside the exact-name fast path (escapeRegex
@@ -9456,13 +9427,10 @@ tests/example.test.ts:
                         version:         2,
                         writtenAt:       Date.now(),
                         cachedTestNames: ['tests/static.test.ts > static test [0]'],
-                        baseNameIndex:   [
-                            ['tests/static.test.ts > static test', ['tests/static.test.ts > static test [0]']],
-                        ],
                         // One VALID entry ahead of the malformed one: a loader that
                         // accepts the file when ANY entry is well-formed (every →
                         // some) must still reject it.
-                        testNameIndex: [
+                        testNameIndex:   [
                             ['tests/static.test.ts > static test [0]', 'static test'],
                             badEntry,
                         ],
@@ -9491,10 +9459,10 @@ tests/example.test.ts:
                     // The per-entry guard (not the shape guard) must fire
 
                     expect(mockLogger.warn).toHaveBeenCalledWith(
-                        expect.stringContaining('testNameIndex entry')
+                        expect.stringContaining('printedNames entry')
                     );
 
-                    // All-or-nothing: the (valid) baseNameIndex must NOT have been
+                    // All-or-nothing: the (valid) printedTests must NOT have been
                     // half-loaded — the base name stays unexpanded, cannot resolve,
                     // and is dropped (never emitted raw)
 
@@ -9542,10 +9510,7 @@ tests/example.test.ts:
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: ['tests/foo.test.ts > Suite > present test'],
-                    baseNameIndex:   [
-                        ['tests/foo.test.ts > Suite > present test', ['tests/foo.test.ts > Suite > present test']],
-                    ],
-                    testNameIndex: [
+                    testNameIndex:   [
                         ['tests/foo.test.ts > Suite > present test', 'Suite present test'],
                     ],
                 });
@@ -9585,10 +9550,6 @@ tests/example.test.ts:
                     cachedTestNames: [
                         'tests/ctx.test.ts > Suite > works when unread > 0',
                         'tests/ctx.test.ts > Suite > plain test',
-                    ],
-                    baseNameIndex: [
-                        ['tests/ctx.test.ts > Suite > works when unread > 0', ['tests/ctx.test.ts > Suite > works when unread > 0']],
-                        ['tests/ctx.test.ts > Suite > plain test', ['tests/ctx.test.ts > Suite > plain test']],
                     ],
                     testNameIndex: [
                         ['tests/ctx.test.ts > Suite > works when unread > 0', 'Suite works when unread > 0'],
@@ -10258,7 +10219,7 @@ tests/example.test.ts:
         it('never loads the registry from a directory that is no longer private: the lazy load re-resolves past it', async () => {
             const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
             await runner.init();
-            await fsPromises.writeFile(registryFile(), JSON.stringify({ version: 2, writtenAt: 0, cachedTestNames: [], baseNameIndex: [], testNameIndex: [] }));
+            await fsPromises.writeFile(registryFile(), JSON.stringify({ version: 2, writtenAt: 0, cachedTestNames: [], testNameIndex: [] }));
             // ast-grep-ignore: file-permissions -- deliberately unsafe: the directory stops being private
             await fsPromises.chmod(runDir(), 0o755);
             mockRunBunTests.mockImplementation(() => Promise.resolve({ exitCode: 0, stdout: ' 1 pass\n', stderr: '', timedOut: false }));
@@ -13125,7 +13086,6 @@ error: Third failure message
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: [],
-                    baseNameIndex:   [],
                     testNameIndex:   [],
                     testFiles:       bogus,
                 });
@@ -13344,7 +13304,6 @@ error: Third failure message
                     version:         2,
                     writtenAt:       Date.now(),
                     cachedTestNames: ['tests/foo.test.ts > Suite > present test'],
-                    baseNameIndex:   [['tests/foo.test.ts > Suite > present test', ['tests/foo.test.ts > Suite > present test']]],
                     testNameIndex:   [['tests/foo.test.ts > Suite > present test', 'Suite present test']],
                 });
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
@@ -13384,7 +13343,6 @@ error: Third failure message
                 version:         2,
                 writtenAt:       Date.now(),
                 cachedTestNames: ['tests/foo.test.ts > Suite > present test'],
-                baseNameIndex:   [['tests/foo.test.ts > Suite > present test', ['tests/foo.test.ts > Suite > present test']]],
                 testNameIndex:   [['tests/foo.test.ts > Suite > present test', 'Suite present test']],
             });
 
@@ -13417,6 +13375,13 @@ error: Third failure message
                     marker: 'retrying once with the full suite',
                     filter: ['tests/example.test.ts > handles alpha'],
                     child:  options => (options.testNamePattern === undefined ? survivedRun : zeroMatchRun),
+                },
+                {
+                    name:   'fewer tests ran than selected, retried with the full suite',
+                    kind:   'fewer tests ran than --test-name-pattern selects (retried with the full suite)',
+                    marker: 'fewer tests ran than --test-name-pattern selects',
+                    filter: ['tests/example.test.ts > handles alpha'],
+                    child:  () => ({ exitCode: 0, stdout: ' 0 pass\n 0 fail\n', stderr: '', timedOut: false }),
                 },
                 {
                     name:   '--test-name-pattern matched 0 tests with nothing left to retry',
@@ -13475,18 +13440,18 @@ error: Third failure message
                 {
                     name:        'registry file missing a field',
                     kind:        'dryRun registry file is malformed (treated as absent)',
-                    marker:      'dryRun registry file is malformed (cachedTestNames, baseNameIndex, or testNameIndex missing or not an array); treating as absent',
+                    marker:      'dryRun registry file is malformed (cachedTestNames or testNameIndex missing, or one of them or printedNames not an array); treating as absent',
                     namesMutant: false,
-                    registry:    JSON.stringify({ version: 2, cachedTestNames: 'nope', baseNameIndex: [], testNameIndex: [] }),
+                    registry:    JSON.stringify({ version: 2, cachedTestNames: 'nope', testNameIndex: [] }),
                     filter:      [],
                     child:       () => survivedRun,
                 },
                 {
                     name:        'registry file with a bad testNameIndex entry',
                     kind:        'dryRun registry file is malformed (treated as absent)',
-                    marker:      'dryRun registry file is malformed (testNameIndex entry is not a [string, string] pair); treating as absent',
+                    marker:      'dryRun registry file is malformed (testNameIndex or printedNames entry is not a [string, string] pair); treating as absent',
                     namesMutant: false,
-                    registry:    JSON.stringify({ version: 2, cachedTestNames: [], baseNameIndex: [], testNameIndex: [['only-one']] }),
+                    registry:    JSON.stringify({ version: 2, cachedTestNames: [], testNameIndex: [['only-one']] }),
                     filter:      [],
                     child:       () => survivedRun,
                 },
@@ -13593,18 +13558,18 @@ error: Third failure message
                 const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
                 await runner.init();
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
-                readFileSpy.mockResolvedValueOnce(JSON.stringify({ version: 2, cachedTestNames: 'nope', baseNameIndex: [], testNameIndex: [] }) as any);
+                readFileSpy.mockResolvedValueOnce(JSON.stringify({ version: 2, cachedTestNames: 'nope', testNameIndex: [] }) as any);
                 mockRunBunTests.mockResolvedValue(survivedRun);
                 await mutantRunFor(runner, 'm-a');
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- mock returns string
-                readFileSpy.mockResolvedValueOnce(JSON.stringify({ version: 2, cachedTestNames: [], baseNameIndex: [], testNameIndex: [['only-one']] }) as any);
+                readFileSpy.mockResolvedValueOnce(JSON.stringify({ version: 2, cachedTestNames: [], testNameIndex: [['only-one']] }) as any);
                 await mutantRunFor(runner, 'm-b');
                 const warnedBefore = logged(mockLogger.warn).filter(line => line.includes('is malformed'));
 
                 await runner.dispose();
 
-                expect(warnedBefore).toEqual(['dryRun registry file is malformed (cachedTestNames, baseNameIndex, or testNameIndex missing or not an array); treating as absent']);
-                expect(logged(mockLogger.debug)).toContain('dryRun registry file is malformed (testNameIndex entry is not a [string, string] pair); treating as absent');
+                expect(warnedBefore).toEqual(['dryRun registry file is malformed (cachedTestNames or testNameIndex missing, or one of them or printedNames not an array); treating as absent']);
+                expect(logged(mockLogger.debug)).toContain('dryRun registry file is malformed (testNameIndex or printedNames entry is not a [string, string] pair); treating as absent');
                 expect(logged(mockLogger.warn)).toContain('dryRun registry file is malformed (treated as absent): 2 mutants affected (first: m-a, m-b); see debug log for details');
             });
 
@@ -13633,7 +13598,7 @@ error: Third failure message
             });
 
             it('logs the summaries before cleaning up, so a failing cleanup cannot swallow them', async () => {
-                const runner = await runScenario(scenarios[5], ['m-a', 'm-b']);
+                const runner = await runScenario(scenarios[6], ['m-a', 'm-b']);
                 mockCleanupPreloadScript.mockRejectedValue(new Error('cleanup failed'));
 
                 await expect(runner.dispose()).rejects.toThrow('cleanup failed');
@@ -14008,7 +13973,7 @@ describe('mutantRun testFilter integration', () => {
     it('collapses duplicate-name filter entries to one alternative in testNamePattern', async () => {
         mockRunBunTests.mockResolvedValue({
             exitCode: 0,
-            stdout:   '1 pass',
+            stdout:   '2 pass',
             stderr:   '',
             timedOut: false,
         });

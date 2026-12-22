@@ -6,7 +6,7 @@
 import type { MutantCoverage } from '@stryker-mutator/api/core';
 import type { Logger } from '@stryker-mutator/api/logging';
 import type { TestInfo } from '../inspector/types.js';
-import { buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery } from '../utils/duplicate-suffix.js';
+import { buildDiscoveryOrderIndex, duplicateNumbers, sortDuplicateGroupByLineThenDiscovery } from '../utils/duplicate-suffix.js';
 import { buildProjectFileTestName, buildUniqueTestName, normalizeTestFilePath } from '../utils/test-name.js';
 
 /**
@@ -455,7 +455,7 @@ function buildNameInspectorIds(resolved: ResolvedCounterKey[]): Map<string, Set<
  * for why this specific key is what makes the two call sites agree
  * regardless of bun's per-run execution-order shuffle.
  *
- * @returns Map from `"${inspectorId}/${baseName}"` to its 0-based suffix index.
+ * @returns Map from `"${inspectorId}/${baseName}"` to its suffix number (see {@link duplicateNumbers}).
  */
 function buildDuplicateNameIndex(
     nameInspectorIds: Map<string, Set<number | undefined>>,
@@ -485,8 +485,9 @@ function buildDuplicateNameIndex(
             id => id,
             discoveryOrderIndex
         );
+        const numbers = duplicateNumbers(baseName, sorted.length, nameInspectorIds);
         for(const [i, id] of sorted.entries()) {
-            indexByKey.set(`${id}/${baseName}`, i);
+            indexByKey.set(`${id}/${baseName}`, numbers[i]);
         }
     }
 
@@ -903,7 +904,7 @@ function mapLegacyCounterKeys(
 
         if(count > 1) {
             const index = nameIndexes.get(baseName) ?? 0;
-            finalName = `${baseName} [${index}]`;
+            finalName = `${baseName} [${duplicateNumbers(baseName, count, nameCounts)[index]}]`;
             nameIndexes.set(baseName, index + 1);
         }
 

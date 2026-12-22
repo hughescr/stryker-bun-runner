@@ -1,7 +1,7 @@
 /**
  * Unit tests for BunTestRunner's dry-run diagnostics and killedBy resolution helpers
  * (warnOnUnidentifiedDryRunFailure, checkCompletenessGate, emitCoverageBleedWarnings,
- * buildLocalTestFilterIndex, resolveKilledBy, dispose).
+ * resolveKilledBy, dispose).
  *
  * These exercise the private helpers directly with synthetic inputs: the dryRun() pipeline
  * in front of them (checkDryRunProcessResult, the gate's own precondition) makes many of
@@ -20,6 +20,7 @@ import type { DryRunCompletenessFacts } from '../../src/dry-run-completeness.js'
 import type { InspectorCloseInfo } from '../../src/inspector/index.js';
 import type { TestInfo } from '../../src/inspector/types.js';
 import * as bunfigSanitizer from '../../src/utils/bunfig-sanitizer.js';
+import { buildPrintedTestIndex, type PrintedTestIndex } from '../../src/utils/printed-test-names.js';
 
 interface CloseInfoShape {
     code:                   number | undefined
@@ -50,12 +51,10 @@ interface Internals {
         outputLine:            string
     ): { status: DryRunStatus, errorMessage?: string }
     emitCoverageBleedWarnings(lateHits: { testId: string, mutantIds: string[] }[], counterKeyToTestName: Map<string, string>): void
-    buildLocalTestFilterIndex(testFilter: string[]): { localRegistry: Set<string>, localBaseIndex: Map<string, string[]> }
-    resolveKilledBy(raw: string[], localRegistry: Set<string>, localBaseIndex: Map<string, string[]>, mutantId: string): string[]
+    resolveKilledBy(failedLines: readonly string[], localRegistry: ReadonlySet<string>, mutantId: string): string[]
     warnLossyPatternAlternatives(filterIds: readonly string[], mutantId: string): void
     testNameIndex?:       Map<string, string>
-    cachedTestNames?:     Set<string>
-    baseNameIndex?:       Map<string, string[]>
+    printedTests?:        PrintedTestIndex
     sanitizedBunfigPath?: string
 }
 
@@ -612,61 +611,24 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
         });
     });
 
-    describe('buildLocalTestFilterIndex', () => {
-        it('indexes base names to every suffixed id and gives each suffixed id an identity entry', () => {
-            const { localRegistry, localBaseIndex } = internals.buildLocalTestFilterIndex(['a [1]', 'a [2]', 'b']);
-
-            expect([...localRegistry]).toEqual(['a [1]', 'a [2]', 'b']);
-            expect(localBaseIndex.get('a')).toEqual(['a [1]', 'a [2]']);
-            expect(localBaseIndex.get('a [1]')).toEqual(['a [1]']);
-            expect(localBaseIndex.get('a [2]')).toEqual(['a [2]']);
-            expect(localBaseIndex.get('b')).toEqual(['b']);
-            expect(localBaseIndex.size).toBe(4);
-        });
-
-        it('keeps the unsuffixed id AND its suffixed siblings under the base name, whatever the order', () => {
-            const suffixedFirst = internals.buildLocalTestFilterIndex(['x [1]', 'x']).localBaseIndex;
-            const plainFirst = internals.buildLocalTestFilterIndex(['x', 'x [1]']).localBaseIndex;
-
-            expect(suffixedFirst.get('x')).toEqual(['x [1]', 'x']);
-            expect(plainFirst.get('x')).toEqual(['x', 'x [1]']);
-            expect(plainFirst.get('x [1]')).toEqual(['x [1]']);
-        });
-    });
-
     describe('resolveKilledBy', () => {
-        function resolve(raw: string[], filter: string[]): string[] {
-            const { localRegistry, localBaseIndex } = internals.buildLocalTestFilterIndex(filter);
-            return internals.resolveKilledBy(raw, localRegistry, localBaseIndex, 'm1');
-        }
+        const resolve = (lines: string[], filter: string[]): string[] => internals.resolveKilledBy(lines, new Set(filter), 'm1');
 
-        it('an exact registry id resolves to exactly itself, not to its suffixed siblings', () => {
-            expect(resolve(['x'], ['x', 'x [1]'])).toEqual(['x']);
-            expect(mockLogger.debug).not.toHaveBeenCalled();
+        it('knows only the covering tests without a registry', () => {
+            expect(resolve(['x [1ms]', 'y'], ['x [0]', 'x [1]'])).toEqual(['x [0]', 'x [1]']);
         });
 
-        it('a base name expands to every local registry id, and says so', () => {
+        it('credits, of the tests with one name, the covering ones', () => {
+            internals.printedTests = buildPrintedTestIndex(new Set(['x [0]', 'x [1]', 'x [2]']), new Map());
+
             expect(resolve(['x'], ['x [1]', 'x [2]'])).toEqual(['x [1]', 'x [2]']);
-
-            expect(mockLogger.debug).toHaveBeenCalledTimes(1);
-            expect(rendered(mockLogger.debug)[0]).toBe('Expanded killedBy base name "x" → 2 local registry IDs for mutant m1');
         });
 
-        it('an exact name known only to the instance registry resolves to exactly itself', () => {
-            internals.cachedTestNames = new Set(['y']);
-            internals.baseNameIndex = new Map([['y', ['y', 'y [1]']]]);
+        it('credits every test with the name when none is covering', () => {
+            internals.printedTests = buildPrintedTestIndex(new Set(['x [0]', 'x [1]', 'y']), new Map());
 
-            expect(resolve(['y'], ['other'])).toEqual(['y']);
-            expect(mockLogger.debug).not.toHaveBeenCalled();
-        });
-
-        it('a base name known only to the instance registry expands, and says so', () => {
-            internals.cachedTestNames = new Set(['z [1]', 'z [2]']);
-            internals.baseNameIndex = new Map([['z', ['z [1]', 'z [2]']]]);
-
-            expect(resolve(['z'], ['other'])).toEqual(['z [1]', 'z [2]']);
-
-            expect(rendered(mockLogger.debug)).toEqual(['Expanded killedBy base name "z" → 2 instance registry IDs for mutant m1']);
+            expect(resolve(['x', 'y', 'x'], ['other'])).toEqual(['x [0]', 'x [1]', 'y']);
+            expect(mockLogger.warn).not.toHaveBeenCalled();
         });
 
         it('drops names no registry knows, with one warning', () => {

@@ -10,7 +10,8 @@ export { discoverTestFiles, expandTestFileEntries, findBuildOutputTestFiles } fr
 export { buildTestFileArgs, MAX_TEST_FILE_ARGS_BYTES } from './test-file-args.js';
 export type { TestFileArgs } from './test-file-args.js';
 export { getProcessRssBytes, parseVmRss, parsePsRssOutput } from './process-rss.js';
-export { buildDiscoveryOrderIndex, sortDuplicateGroupByLineThenDiscovery } from './duplicate-suffix.js';
+export { buildDiscoveryOrderIndex, duplicateNumbers, sortDuplicateGroupByLineThenDiscovery } from './duplicate-suffix.js';
+export { buildPrintedNames, buildPrintedTestIndex, RESULT_TIMING_RE, testsPrintedAs, type PrintedTestIndex } from './printed-test-names.js';
 export { MutantWarnAggregator } from './mutant-warn-aggregator.js';
 export { TestFileCoverage, namedAfter, mutantIdsInInstrumentedSource, orderLikelyKillersFirst } from './likely-killer-order.js';
 export type { KillerRank, TestFileCoverageJson } from './likely-killer-order.js';

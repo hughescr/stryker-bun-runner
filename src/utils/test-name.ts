@@ -39,6 +39,18 @@ export function normalizeTestFilePath(url: string | undefined, cwd: string = pro
     return url;
 }
 
+/** A level called what the inspector calls a test or describe block with no title. */
+const UNNAMED_LEVEL_RE = /(?:^| > )\(unnamed\)(?: > | \[\d+\]$|$)/;
+
+/**
+ * Whether a level of a test's id is '(unnamed)'. The inspector does not tell a missing title from
+ * one that really is '(unnamed)', and bun leaves only a missing one of a describe block out of the
+ * test's name, so what bun calls such a test is not certain.
+ */
+export function hasUnnamedLevel(id: string): boolean {
+    return UNNAMED_LEVEL_RE.test(id);
+}
+
 /**
  * Normalize test names by replacing ASCII control characters with underscores.
  * Printable characters — including unicode (em-dash `—`, arrows, etc. that users

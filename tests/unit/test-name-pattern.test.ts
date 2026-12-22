@@ -257,18 +257,29 @@ describe('buildTestNamePattern — testNameIndex fast path', () => {
         expect(result).toBe('^(?:Suite same title)$');
     });
 
-    it('falls through to lossy reconstruction when the indexed bunName is an empty string', () => {
+    it('gives no pattern when a test\'s bunName is an empty string, which no pattern selects', () => {
         const testFilter = ['tests/foo.test.ts > Suite > adds 1'];
         const index = new Map([['tests/foo.test.ts > Suite > adds 1', '']]);
-        const result = buildTestNamePattern(testFilter, index);
-        expect(result).toBe('^(?:Suite adds 1)$');
+        expect(buildTestNamePattern(['tests/foo.test.ts > other', ...testFilter], index)).toBeUndefined();
     });
 
-    it('falls through to lossy reconstruction when the indexed bunName contains a NUL byte', () => {
+    it.each([
+        ['a.test.ts > (unnamed) > x', undefined],
+        ['a.test.ts > (unnamed)', undefined],
+        ['a.test.ts > (unnamed) [12]', undefined],
+        ['(unnamed)', undefined],
+        ['a.test.ts > is (unnamed)', '^(?:name)$'],
+        ['a.test.ts > (unnamed) block', '^(?:name)$'],
+        ['a.test.ts > (unnamed) [1] x', '^(?:name)$'],
+    ])('gives no pattern for a test with a missing title: %s', (id, pattern) => {
+        const actual = buildTestNamePattern([id], new Map([[id, 'name']]));
+        expect(actual?.replaceAll('\\', '')).toBe(pattern);
+    });
+
+    it('gives no pattern when a test\'s bunName contains a NUL byte, which no argument can hold', () => {
         const testFilter = ['tests/foo.test.ts > Suite > adds 1'];
         const index = new Map([['tests/foo.test.ts > Suite > adds 1', 'Suite\u0000 adds 1']]);
-        const result = buildTestNamePattern(testFilter, index);
-        expect(result).toBe('^(?:Suite adds 1)$');
+        expect(buildTestNamePattern(['tests/foo.test.ts > other', ...testFilter], index)).toBeUndefined();
     });
 
     it('still returns undefined when an exact-hit bunName from the index pushes the pattern over the byte cap', () => {

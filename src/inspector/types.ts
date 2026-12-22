@@ -56,8 +56,8 @@ export interface InspectorMessage {
 export interface TestReporterFoundEvent {
     /** Unique identifier for this test entity */
     id:        number
-    /** Display name of the test or describe block */
-    name:      string
+    /** Display name of the test or describe block; bun leaves an empty one out */
+    name?:     string
     /** Type of entity (test or describe block) */
     type:      TestEntityType
     /** Parent describe block ID (undefined for top-level entities) */
@@ -110,6 +110,8 @@ export interface TestInfo {
      *  space. NOT trimmed, control chars NOT substituted — byte-for-byte what
      *  `bun test -t` matches against (verified empirically, bun 1.3.14). */
     bunName?:  string
+    /** The full name as bun's console prints it: per-level titles joined with ' > ', raw, without unnamed describe blocks. */
+    printed?:  string
     /** Type of entity (test or describe block) */
     type:      TestEntityType
     /** Parent describe block ID (undefined for top-level entities) */

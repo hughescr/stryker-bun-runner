@@ -208,12 +208,20 @@ first failing test, so which test it names depends on the order too.
 **Zero-match retry.** A `--test-name-pattern` can match no test at all, usually because the mutant
 changed a value interpolated into an `it.each` title. Bun then exits with an error. The runner
 retries once with the full suite rather than scoring a false kill. If the retry also matches
-nothing, or there was no pattern to retry, the mutant is scored Error. A partial miss (some
-alternatives match, others do not) exits 0 with no message from bun; the `no exact-name registry
-available` and `missing from exact-name registry` warnings are the only sign that one was possible.
+nothing, or there was no pattern to retry, the mutant is scored Error.
+
+**Partial-match retry.** When some selected tests match and others do not, bun exits 0 with no
+message about it. So before a targeted run is scored Survived, the runner compares the number of
+tests that passed with the number the pattern selects: the covering tests, and the other tests of
+the files run that have the same name as one. When fewer passed, it retries once with the full
+suite. A mutant that makes a covering test skip itself gets the retry too. The count cannot show a
+missing test when the same mutant makes another test of a selected name pass that the dry run did
+not run, or that had another title.
 
 **Full-suite fallbacks.** A mutant that had covering tests but ran the whole suite (pattern too
-long, or the zero-match retry) is a full-suite fallback. The end-of-run summary counts them.
+long, a covering test that no pattern can select because its title, or that of a
+`describe` block around it, is missing, or its whole name is empty or holds a NUL character, or
+either retry) is a full-suite fallback. The end-of-run summary counts them.
 
 **Stryker's `testFiles` option.** With it set, Stryker gives static and no-coverage mutants a
 list of test file paths (inside the sandbox) instead of test ids, and sizes their timeout for
@@ -343,6 +351,21 @@ then colours its output even when piped, printing `✗ name` for `(fail) name` w
 around both. The runner removes colour codes from each line before reading it, so failing tests,
 file headers and the summary read the same with or without colour, and so do `killedBy`, the
 reason below, and every result above.
+
+**The tests credited with a kill.** The runner compares each `(fail)` line with what bun prints for
+each test of the dry run, not with its id: an id has control characters replaced, its ends trimmed
+and sometimes a number. It allows for what bun adds to a name: the time, `(attempt N)` for a
+retried test and `(run N)` for a repeated one. A wrong credit is worse than none, because
+Stryker's incremental mode reuses it, so a line credits nobody when:
+
+- tests with different names can print it (a retried `x`, and a test titled `x (attempt 2)`);
+- it can be the start of a title that spans several lines, which the runner never credits;
+- an error's text also holds lines that look like `(fail)` lines, and bun ran without bail. With
+  bail, the runner takes the last such line for the real one.
+
+Tests with the very same name are all credited (only the covering ones, if any are), since nothing
+in the output tells them apart. For the same reason, a mutant that gives a test exactly the title
+of another test in the file (or that title and `(attempt 2)`) can credit that other test.
 
 **The reason given for a kill.** A Killed mutant's reason (`statusReason` in Stryker's reports, shown
 for the mutant in the HTML report) is the report bun printed for each failing test: the code frame,
@@ -1697,6 +1720,7 @@ affected more than one mutant:
 | Kind (as the summary names it) | First warn |
 |---|---|
 | `--test-name-pattern matched 0 tests (retried with the full suite)` | `Mutant <id>: --test-name-pattern matched 0 tests — ... retrying once with the full suite` |
+| `fewer tests ran than --test-name-pattern selects (retried with the full suite)` | `Mutant <id>: fewer tests ran than --test-name-pattern selects — ... retrying once with the full suite` |
 | `--test-name-pattern matched 0 tests with no covering tests left to retry` | `Mutant <id>: --test-name-pattern matched 0 tests with no covering tests left to retry — not a kill` |
 | `no exact-name registry available (lossy covering-test patterns)` | `Mutant <id>: no exact-name registry available — ...` |
 | `testFilter ids missing from exact-name registry (lossy fallback)` | `Mutant <id>: <N> of <M> testFilter ids missing from exact-name registry ...` |
@@ -1991,7 +2015,9 @@ export default {
   the project. Tests are sorted by id, so Stryker's incremental mode sees the same ids on every run.
 - **Duplicate titles** (two `it('same name')` calls in one `describe`, say) get a ` [N]` suffix.
   The suffix is assigned by source line, then by bun's discovery order, never by execution order,
-  so it does not change with `--randomize` or `--seed`.
+  so it does not change with `--randomize` or `--seed`. A number that would make the id of another
+  test (one titled `same name [0]`) is skipped.
+- **Empty titles.** A test with an empty title is `(unnamed)` in its id.
 - **Eager imports.** In the dry run, the preload imports the mutated files the tests load
   ([which ones](#which-mutated-files-are-imported-first)) before any test file runs, so module-level
   code runs outside any test and its mutants are recorded as static, the same on every run. A file

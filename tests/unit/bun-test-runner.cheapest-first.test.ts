@@ -259,7 +259,6 @@ describe('BunTestRunner cheapest-first file order and fixed test order in mutant
         version:         2,
         writtenAt:       0,
         cachedTestNames: [id(ALPHA, 'a1'), id(BETA, 'b1'), id(GAMMA, 'g1')],
-        baseNameIndex:   [],
         testNameIndex:   [],
     };
 
@@ -359,6 +358,25 @@ describe('BunTestRunner cheapest-first file order and fixed test order in mutant
             expect(spawns[1].testFiles).toEqual([BETA, GAMMA, ALPHA]);
         });
 
+        it.each([
+            ['every selected test passed', [id(ALPHA, 'x [0]')], 2, false],
+            ['more tests passed', [id(ALPHA, 'x [0]')], 3, false],
+            ['a test with a covering test\'s name is missing', [id(ALPHA, 'x [0]')], 1, true],
+            ['both of them are covering, and one is missing', [id(ALPHA, 'x [0]'), id(ALPHA, 'x [1]')], 1, true],
+            ['the only other test with the name is in a file that does not run', [id(BETA, 'x')], 1, false],
+            ['a covering test has no file, so every file runs', ['bare', id(BETA, 'x')], 3, true],
+        ])('retries a targeted run with the full suite only when a selected test is missing: %s', async (_what, filter, passed, retries) => {
+            const names = [[id(ALPHA, 'x [0]'), 'x'], [id(ALPHA, 'x [1]'), 'x'], [id(BETA, 'x'), 'x'], [id(ALPHA, 'other'), 'other'], ['bare', 'bare']];
+            const runner = await registryWorker({ ...baseRegistry, cachedTestNames: names.map(([testId]) => testId), testNameIndex: names });
+            mutantOutcome = { exitCode: 0, stdout: ` ${passed} pass\n`, stderr: '', timedOut: false };
+            mockRunBunTests.mockClear();
+
+            const result = await mutantRun(runner, filter);
+
+            expect(result.status).toBe(MutantRunStatus.Survived);
+            expect((mockRunBunTests.mock.calls as [{ testNamePattern?: string }][]).map(([options]) => options.testNamePattern === undefined)).toEqual(retries ? [false, true] : [false]);
+        });
+
         it('orders a run scoped to Stryker\'s testFiles selection (absolute sandbox paths)', async () => {
             standardSuite();
             const cwd = process.cwd();
@@ -453,6 +471,7 @@ describe('BunTestRunner cheapest-first file order and fixed test order in mutant
 
         it('keeps the alphabetical order for a registry written without durations', async () => {
             const runner = await registryWorker(baseRegistry);
+            mutantOutcome = { exitCode: 0, stdout: ' 2 pass\n', stderr: '', timedOut: false };
 
             await mutantRun(runner, [id(GAMMA, 'g1'), id(ALPHA, 'a1')]);
 
@@ -990,6 +1009,7 @@ describe('BunTestRunner cheapest-first file order and fixed test order in mutant
                 discoverTestFilesSpy.mockResolvedValue([ALPHA, BETA, ...files]);
                 standardSuite();
                 const runner = await dryRunWorker();
+                mutantOutcome = { exitCode: 0, stdout: ` ${files.length + 1} pass\n`, stderr: '', timedOut: false };
 
                 await mutantRun(runner, [...files.map(file => id(file, 'a1')), id(ALPHA, 'a1')]);
 
@@ -997,6 +1017,20 @@ describe('BunTestRunner cheapest-first file order and fixed test order in mutant
                 // Only the covering tests run, in every file bun finds.
                 expect(lastMutantSpawn().testNamePattern).toContain('a1');
                 expect(infoCalls('no file list')).toHaveLength(1);
+            });
+
+            it('counts the tests of every file bun finds among those such a run selects', async () => {
+                const files = overRelative();
+                discoverTestFilesSpy.mockResolvedValue([ALPHA, BETA, ...files]);
+                const covering = files.map(file => id(file, 'same'));
+                const all = [...covering, id(BETA, 'same')];
+                const runner = await registryWorker({ ...baseRegistry, cachedTestNames: all, testNameIndex: all.map(testId => [testId, 'same']) });
+                mutantOutcome = { exitCode: 0, stdout: ` ${covering.length} pass\n`, stderr: '', timedOut: false };
+
+                await mutantRun(runner, covering);
+
+                // BETA's test is one of those that passed, so a covering one did not.
+                expect(lastMutantSpawn().testNamePattern).toBeUndefined();
             });
 
             it('says so once, at info, with the figures', async () => {

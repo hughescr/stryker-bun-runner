@@ -3,6 +3,7 @@
  */
 
 import { CODE_EXTENSION_PATTERN } from './code-files.js';
+import { hasUnnamedLevel } from './test-name.js';
 
 /**
  * Upper bound in UTF-8 BYTES for the generated --test-name-pattern string.
@@ -136,14 +137,15 @@ export function testNamePatternSelector(pattern: string, testNameIndex?: Readonl
  * InspectorClient.buildFullName) — is used verbatim (regex-escaped) instead
  * of the lossy reconstruction above, so titles that legitimately contain
  * " > " are matched correctly. The index must be keyed by the FULL id,
- * dedup suffix included; an id absent from the index (or mapped to an empty
- * or NUL-containing value) falls through to the lossy path unchanged.
+ * dedup suffix included; an id absent from the index falls through to the lossy
+ * path unchanged, and one mapped to an empty or NUL-containing name, or with a
+ * missing title, which no pattern is sure to select, gives no pattern at all.
  *
  * @param testFilter - Array of test IDs from Stryker's dryRun
  * @param testNameIndex - Optional map from the full Stryker test id (dedup
  *          suffix included) to Bun's exact internal matching name
  * @returns A regex string suitable for --test-name-pattern, or undefined when
- *          the filter is empty, yields no usable alternatives, or would produce
+ *          the filter is empty, holds a test that no pattern can select, yields no usable alternatives, or would produce
  *          a pattern whose UTF-8 byte length exceeds MAX_TEST_NAME_PATTERN_LENGTH
  *          (caller falls back to the full suite)
  */
@@ -155,6 +157,11 @@ export function buildTestNamePattern(testFilter: readonly string[], testNameInde
 
     const alternatives = new Set<string>();
     for(const id of testFilter) {
+        // An empty name cannot be asked for, an argument cannot hold a NUL, and bun's name for a test with a missing title is not certain: only the whole suite is sure to run that test.
+        const exact = testNameIndex?.get(id);
+        if(exact === '' || exact?.includes('\0') || hasUnnamedLevel(id)) {
+            return undefined;
+        }
         // Escape regex metacharacters so the name is matched literally.
         const name = escapeRegex(patternNameOf(id, testNameIndex).name);
         if(name.length > 0) {

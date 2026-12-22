@@ -6,6 +6,7 @@
 import path from 'node:path';
 import { stripAnsi } from '../utils/strip-ansi.js';
 import { TEST_FILE_SUFFIX_PATTERN } from '../utils/test-name-pattern.js';
+import { BLOCK_MARKER, BLOCK_RULE } from './unhandled-errors.js';
 
 export interface TestResult {
     name:            string
@@ -18,6 +19,13 @@ export interface TestResult {
 
 export interface ParsedTestResults {
     tests:          TestResult[]
+    /**
+     * Each failing test's result line, in order: the text after its mark exactly as printed (without
+     * colour codes), timing included, after its file as in {@link TestResult.name}. An error's text can
+     * hold such a line too, so when bun stopped at its first failure (`--bail`) only the last one is
+     * kept, and when there are more lines than bun counted failures none is: which are real is unknown.
+     */
+    failedLines:    string[]
     totalTests:     number
     passed:         number
     failed:         number
@@ -189,7 +197,7 @@ function parseTestLine(line: string, currentFile: string | undefined): TestLineP
     // Match failed tests: ✗ test name [0.05ms] (timing is optional)
 
     // Stryker disable next-line Regex: anchors and character classes are defensive; input is line-by-line parsed
-    const failMatch = /^✗ +(\S.*?)(?: \[([0-9.]+)ms\])?$/.exec(line);
+    const failMatch = /^✗ (.*?)(?: \[([0-9.]+)ms\])?$/s.exec(line);
     if(failMatch) {
         return {
             test: {
@@ -204,7 +212,7 @@ function parseTestLine(line: string, currentFile: string | undefined): TestLineP
     // Match failed tests in bail mode: (fail) test name [0.05ms] (timing is optional)
 
     // Stryker disable next-line Regex: anchors and character classes are defensive; input is line-by-line parsed
-    const bailFailMatch = /^\(fail\) +(\S.*?)(?: \[([0-9.]+)ms\])?$/.exec(line);
+    const bailFailMatch = /^\(fail\) (.*?)(?: \[([0-9.]+)ms\])?$/s.exec(line);
     if(bailFailMatch) {
         return {
             test: {
@@ -319,6 +327,7 @@ interface LineReader {
     readonly isHeaderFile: (file: string) => boolean
     readonly tests:        TestResult[]
     readonly counters:     TestCounters
+    readonly failedLines:  string[]
     currentFile:           string | undefined
     /**
      * Where the output a failing test's error report can be in starts: the line after the last
@@ -347,6 +356,8 @@ function recordTest(reader: LineReader, test: TestResult, index: number): void {
         const block = readFailureBlock(reader.lines.slice(reader.blockStart, index));
         setFailureMessage(test, block, []);
         reader.lastFailed = { test, block, notes: [] };
+        const line = reader.lines[index];
+        reader.failedLines.push(buildTestName(line.slice(line.indexOf(' ') + 1), reader.currentFile));
     }
     reader.tests.push(test);
     reader.counters[test.status]++;
@@ -396,6 +407,7 @@ interface SummaryCounts {
     errors:        number
     /** Whether bun got as far as printing its summary — see {@link ParsedTestResults.summaryPrinted}. */
     printed:       boolean
+    bailed:        boolean
     /**
    * `passed`/`failed` as populated ONLY by genuine ' N pass' / ' N fail' (and
    * 'Bailed out after N failures') summary lines — never by the 'Ran N tests'
@@ -655,7 +667,28 @@ function parseSummaryLines(output: string): SummaryCounts {
         }
     }
 
-    return { ...counts, todo: bun.todo, errors: bun.error, printed: bun.printed, genuinePassed, genuineFailed };
+    return { ...counts, todo: bun.todo, errors: bun.error, printed: bun.printed, bailed: bun.bailed !== undefined, genuinePassed, genuineFailed };
+}
+
+/**
+ * The index of the closing rule of the "# Unhandled error between tests" block that starts at `index`,
+ * or undefined when none does or bun was cut off in it. The block's own lines are an error's text: what
+ * looks like a test's line or a file header there is neither.
+ */
+function endOfUnhandledError(lines: readonly string[], index: number): number | undefined {
+    if(lines[index] !== BLOCK_MARKER || lines[index + 1] !== BLOCK_RULE) {
+        return undefined;
+    }
+    const end = lines.findIndex((line, i) => i > index + 1 && line === BLOCK_RULE);
+    return end === -1 ? undefined : end;
+}
+
+/** The failing tests' lines among those that look like one: see {@link ParsedTestResults.failedLines}. */
+function realFailedLines(lines: string[], summary: SummaryCounts): string[] {
+    if(!summary.printed || lines.length <= summary.genuineFailed) {
+        return lines;
+    }
+    return summary.bailed && summary.genuineFailed === 1 ? lines.slice(-1) : [];
 }
 
 /**
@@ -705,11 +738,14 @@ export function parseBunTestOutput(stdout: string, stderr: string, testFiles?: r
         isHeaderFile: headerFilter(lines, testFiles),
         tests,
         counters,
+        failedLines:  [],
         currentFile:  undefined,
         blockStart:   0,
         lastFailed:   undefined,
     };
-    for(const index of lines.keys()) {
+    // Stryker disable next-line EqualityOperator: equivalent — one more line, undefined, matches no pattern
+    for(let index = 0; index < lines.length; index++) {
+        index = endOfUnhandledError(lines, index) ?? index;
         readLine(reader, index);
     }
 
@@ -722,6 +758,7 @@ export function parseBunTestOutput(stdout: string, stderr: string, testFiles?: r
 
     return {
         tests,
+        failedLines:    realFailedLines(reader.failedLines, summaryCounts),
         totalTests:     counters.passed + counters.failed + counters.skipped,
         passed:         counters.passed,
         failed:         counters.failed,

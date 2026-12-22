@@ -3582,3 +3582,42 @@ tests/example.test.ts:
         });
     });
 });
+
+describe('failedLines', () => {
+    const lines = (stderr: string): string[] => parseBunTestOutput('', stderr).failedLines;
+
+    it('holds each failing test\'s line as printed, after its file', () => {
+        expect(lines('a.test.ts:\n(fail)  x\t [0.03ms]\n✗ y\rz\n(fail)  [1ms]\n(fail) \n 0 pass\n 4 fail\nRan 4 tests across 1 file. [1ms]\n'))
+            .toEqual(['a.test.ts >  x\t [0.03ms]', 'a.test.ts > y\rz', 'a.test.ts >  [1ms]', 'a.test.ts > ']);
+    });
+
+    it('is only the last line that looks like one when bun stopped at its first failure', () => {
+        expect(lines('error: oops\n(fail) o\n(fail) p [0.09ms]\n(fail) q [0.05ms]\nRan 2 tests across 1 file. [1ms]\nBailed out after 1 failure\n')).toEqual(['q [0.05ms]']);
+    });
+
+    it('is empty when more lines look like one than bun counted failures', () => {
+        expect(lines('error: oops\n(fail) p [0.09ms]\n(fail) q [0.05ms]\n 1 pass\n 1 fail\nRan 2 tests across 1 file. [1ms]\n')).toEqual([]);
+        expect(lines('(fail) p\n(fail) q\n(fail) r\nRan 3 tests across 1 file. [1ms]\nBailed out after 2 failures\n')).toEqual([]);
+    });
+
+    const RULE = '-------------------------------';
+
+    it('holds no line of an error raised outside the tests, nor takes a file header from one', () => {
+        const output = `a.test.ts:\n\n# Unhandled error between tests\n${RULE}\nerror: oops\n(fail) p [0.09ms]\nb.test.ts:\n${RULE}\n\n(fail) q\n 0 pass\n 2 fail\n 1 error\nRan 2 tests across 1 file. [1ms]\n`;
+        expect(lines(output)).toEqual(['a.test.ts > q']);
+        expect(parseBunTestOutput('', output).tests.map(({ name }) => name)).toEqual(['a.test.ts > q']);
+    });
+
+    it.each([
+        ['a block bun was cut off in', `# Unhandled error between tests\n${RULE}\n(fail) q\n`],
+        ['a marker with no rule below it', `# Unhandled error between tests\n(fail) q\n${RULE}\n`],
+        ['a marker that ends the output', '(fail) q\n# Unhandled error between tests'],
+        ['a rule with no marker', `x\n${RULE}\n(fail) q\n${RULE}\n`],
+    ])('keeps the lines around %s', (_what, output) => {
+        expect(lines(output)).toEqual(['q']);
+    });
+
+    it('is every line when bun printed no summary to count them by', () => {
+        expect(lines('(fail) p\n(fail) q\n')).toEqual(['p', 'q']);
+    });
+});

@@ -1553,7 +1553,7 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
 
         it('uses Stryker\'s timeout unchanged, saying so once at debug, without a usable correction', async () => {
             mockReadFile.mockImplementation(((file: string) => (file === REGISTRY
-                ? Promise.resolve(JSON.stringify({ version: 2, writtenAt: 1, cachedTestNames: [], baseNameIndex: [], testNameIndex: [], timeoutCorrectionMs: 20_000 }))
+                ? Promise.resolve(JSON.stringify({ version: 2, writtenAt: 1, cachedTestNames: [], testNameIndex: [], timeoutCorrectionMs: 20_000 }))
                 : Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })))) as never);
             const other = await runner();
 
@@ -1622,7 +1622,7 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
 
             expect(result.status).toBe(DryRunStatus.Complete);
             const stored = registry()!;
-            expect(Object.keys(stored).toSorted((a, b) => a.localeCompare(b))).toEqual(['baseNameIndex', 'cachedTestNames', 'mutantTestFiles', 'testFileDurations', 'testIdsByFile', 'testNameIndex', 'version', 'writtenAt']);
+            expect(Object.keys(stored).toSorted((a, b) => a.localeCompare(b))).toEqual(['cachedTestNames', 'mutantTestFiles', 'printedNames', 'testFileDurations', 'testIdsByFile', 'testNameIndex', 'version', 'writtenAt']);
             expect([...written.keys()].filter(file => file.includes('watch-list'))).toEqual([]);
             expect(removeSpy).not.toHaveBeenCalledWith(path.join(RUN_DIR, 'abort-marker.json'));
         });

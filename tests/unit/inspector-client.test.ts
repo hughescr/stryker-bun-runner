@@ -480,6 +480,7 @@ describe('InspectorClient', () => {
                 name:     'test1',
                 fullName: 'test1',
                 bunName:  'test1',
+                printed:  'test1',
                 type:     'test',
                 url:      '/path/to/test.ts',
                 line:     10,
@@ -526,6 +527,7 @@ describe('InspectorClient', () => {
                 name:     'test1',
                 fullName: 'test1',
                 bunName:  'test1',
+                printed:  'test1',
                 type:     'test',
             });
         });
@@ -1256,6 +1258,36 @@ describe('InspectorClient', () => {
             const test = client.getTest(2);
             expect(test?.bunName).toBe('Suite has\ttab');
             expect(test?.fullName).toBe('Suite > has\ttab');
+        });
+
+        it.each([
+            ['a title', 'Suite', { fullName: 'Suite > t', bunName: 'Suite t', printed: 'Suite > t' }],
+            ['an empty title', undefined, { fullName: ' > t', bunName: ' t', printed: 't' }],
+            ['no title', '(unnamed)', { fullName: '(unnamed) > t', bunName: 't', printed: 't' }],
+        ])('names a test in a describe block with %s as bun matches and prints it', async (_what, name, names) => {
+            const client = new InspectorClient({ url: 'ws://localhost:6499', handlers: {}, WebSocketClass: MockWebSocketConstructor });
+            const connectPromise = client.connect();
+            mockWs.simulateOpen();
+            await connectPromise;
+            mockWs.simulateMessage(JSON.stringify({ method: 'TestReporter.found', params: { id: 1, name, type: 'describe' } }));
+            mockWs.simulateMessage(JSON.stringify({ method: 'TestReporter.found', params: { id: 2, name: 't', type: 'test', parentId: 1 } }));
+
+            expect(client.getTests().find(({ id }) => id === 2)).toMatchObject(names);
+        });
+
+        it.each([
+            ['at the top level', undefined, { fullName: '(unnamed)', bunName: '', printed: '' }, undefined],
+            ['in a describe block', 1, { fullName: 'Suite > (unnamed)', bunName: 'Suite ', printed: 'Suite > ' }, undefined],
+            ['that is missing', undefined, { fullName: '(unnamed)', bunName: '(unnamed)', printed: '(unnamed)' }, '(unnamed)'],
+        ])('names a test with an empty title %s', async (_where, parentId, names, name) => {
+            const client = new InspectorClient({ url: 'ws://localhost:6499', handlers: {}, WebSocketClass: MockWebSocketConstructor });
+            const connectPromise = client.connect();
+            mockWs.simulateOpen();
+            await connectPromise;
+            mockWs.simulateMessage(JSON.stringify({ method: 'TestReporter.found', params: { id: 1, name: 'Suite', type: 'describe' } }));
+            mockWs.simulateMessage(JSON.stringify({ method: 'TestReporter.found', params: { id: 2, name, type: 'test', parentId } }));
+
+            expect(client.getTests().find(({ id }) => id === 2)).toMatchObject({ name: name ?? '', ...names });
         });
 
         it('should set bunName equal to name (verbatim) for a root-level test', async () => {

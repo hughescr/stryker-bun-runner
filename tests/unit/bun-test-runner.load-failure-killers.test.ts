@@ -284,7 +284,6 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
         version:         2,
         writtenAt:       0,
         cachedTestNames: [A1, A2, B1, G1],
-        baseNameIndex:   [],
         testNameIndex:   [],
     };
 
