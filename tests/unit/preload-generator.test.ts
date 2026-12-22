@@ -145,8 +145,7 @@ describe('generatePreloadScript', () => {
             expect(mockReadFile).toHaveBeenCalled();
 
             const [templatePath, encoding] = mockReadFile.mock.calls[0];
-            expect(templatePath).toContain('templates');
-            expect(templatePath).toContain('coverage-preload.ts');
+            expect(templatePath).toContain('templates/coverage-preload.ts');
             expect(encoding).toBe('utf8');
         });
 
@@ -169,22 +168,6 @@ describe('generatePreloadScript', () => {
             const result = await generatePreloadScript({ tempDir, coverageFile });
 
             expect(result).toBe(path.join(tempDir, `stryker-coverage-preload-${process.pid}.ts`));
-        });
-    });
-
-    describe('path resolution', () => {
-        it('should resolve template path relative to module location', async () => {
-            await generatePreloadScript({ tempDir, coverageFile });
-
-            const [templatePath] = mockReadFile.mock.calls[0];
-            // Should reference templates/coverage-preload.ts
-            expect(templatePath).toContain('templates/coverage-preload.ts');
-        });
-
-        it('should generate unique preload script name', async () => {
-            const result = await generatePreloadScript({ tempDir, coverageFile });
-
-            expect(result).toContain(`stryker-coverage-preload-${process.pid}.ts`);
         });
     });
 
@@ -789,20 +772,6 @@ describe('eager-import determinism guard', () => {
         expect(templateSource).toContain('await import(modPath);');
         // Read once: nothing outside that block touches the list.
         expect(templateSource.match(/\bplan\.eager\b/g)).toHaveLength(1);
-    });
-
-    it('template stops before any test when the plan cannot be read, with the M-plan line', async () => {
-        const templateSource = await Bun.file(new URL('../../src/templates/coverage-preload.ts', import.meta.url)).text();
-        // The catch of the plan read prints the line and exits, with nothing but comments in between.
-        const start = templateSource.indexOf('plan = readDryRunPlan(planFile);');
-        const end = templateSource.indexOf('process.exit(1);', start);
-        expect(start).toBeGreaterThan(-1);
-        expect(end).toBeGreaterThan(start);
-        const statements = templateSource.slice(start, end).split('\n').map(text => text.trim()).filter(text => text !== '' && !text.startsWith('//'));
-        expect(statements).toHaveLength(3);
-        expect(statements.slice(0, 2)).toEqual(['plan = readDryRunPlan(planFile);', '} catch (error) {']);
-        expect(statements[2]).toStartWith('preloadFs.writeSync(2, `');
-        expect(statements[2]).toContain('formatDryRunPlanMessage(planFile, error instanceof Error ? error.message : String(error))');
     });
 });
 

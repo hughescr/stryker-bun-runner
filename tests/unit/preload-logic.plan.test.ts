@@ -457,10 +457,11 @@ describe('writePrivateFileAtomically (real fs)', () => {
         expect(left.toSorted((a, b) => a.localeCompare(b))).toEqual(['record.json', 'victim']);
     });
 
-    it('throws when the directory does not exist, and leaves nothing behind', () => {
+    it('throws when the directory does not exist, and leaves nothing behind', async () => {
         expect(() => {
             writePrivateFileAtomically(path.join(dir, 'missing', 'record.json'), 'x');
-        }).toThrow();
+        }).toThrow('ENOENT');
+        expect(await readdir(dir)).toEqual([]);
     });
 
     it('still throws the rename\'s error when the temporary file cannot be removed either', () => {

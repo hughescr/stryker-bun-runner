@@ -185,21 +185,6 @@ describe('Inspector Type Guards', () => {
             expect(isTestReporterEndEvent(message)).toBe(true);
         });
 
-        it('should return true for different test statuses', () => {
-            const statuses: ('pass' | 'fail' | 'skip' | 'todo')[] = ['pass', 'fail', 'skip', 'todo'];
-            for(const status of statuses) {
-                const message: InspectorMessage = {
-                    method: 'TestReporter.end',
-                    params: {
-                        id:      1,
-                        status,
-                        elapsed: 100
-                    }
-                };
-                expect(isTestReporterEndEvent(message)).toBe(true);
-            }
-        });
-
         it('should return false when method is wrong', () => {
             const message: InspectorMessage = {
                 method: 'TestReporter.start',

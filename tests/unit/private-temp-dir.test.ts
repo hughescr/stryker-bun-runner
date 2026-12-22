@@ -16,7 +16,7 @@
 
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmodSync, chownSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, lstatSync, lutimesSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import * as os from 'node:os';
 import { tmpdir } from 'node:os';
@@ -834,8 +834,11 @@ describe('private-temp-dir', () => {
             const target = path.join(root, 'target');
             mkdirSync(target, { mode: 0o700 });
             writeFileSync(path.join(target, 'precious'), 'keep');
+            // Link and target are both past the age gate, so only the link's being a link can save them.
+            age(target);
             const link = `${runTempDirPrefix({ baseDir: root, cwd: '/sandbox/one', ppid: DEAD, uid })}-0`;
             symlinkSync(target, link);
+            lutimesSync(link, new Date(0), new Date(0));
 
             expect(removeFinishedRunTempDirs({ baseDir: root, isAlive })).toEqual([]);
 
@@ -877,7 +880,8 @@ describe('private-temp-dir', () => {
         it('leaves entries that are not this user\'s run directories: another uid, a file, older names without an owner pid, and other names', () => {
             const otherUid = runDir(DEAD, { uid: uid + 1 });
             const file = `${runTempDirPrefix({ baseDir: root, cwd: '/sandbox/file', ppid: DEAD, uid })}-0`;
-            writeFileSync(file, 'not a directory');
+            // Owner-only, like a run directory, so only its being a file can save it.
+            writeFileSync(file, 'not a directory', { mode: 0o600 });
             // The name format of runner versions that did not record the owner: nothing says whose run it was.
             const legacy = path.join(root, `stryker-bun-runner-${uid}-${hash16('/sandbox/one:1')}-0`);
             mkdirSync(legacy, { mode: 0o700 });
@@ -885,12 +889,16 @@ describe('private-temp-dir', () => {
             const untaggedHash = hash16(`/sandbox/one:${DEAD}`);
             const untagged = path.join(root, `stryker-bun-runner-${uid}-${DEAD}-${untaggedHash}-0`);
             mkdirSync(untagged, { mode: 0o700 });
-            const unrelated = ['stryker-bun-runner-bench.lock', `stryker-bun-runner-${uid}-${DEAD}-nothex-0`, `x-stryker-bun-runner-${uid}-${DEAD}-${hash16('a')}-0`]
+            const unrelated = ['stryker-bun-runner-bench.lock', `stryker-bun-runner-${uid}-${pidSpace().tag}-${DEAD}-nothex-0`, `x-stryker-bun-runner-${uid}-${pidSpace().tag}-${DEAD}-${hash16('a')}-0`]
                 .map((name) => {
                     const p = path.join(root, name);
                     mkdirSync(p, { mode: 0o700 });
                     return p;
                 });
+            // Past the age gate, so it is what they are, not their age, that saves them.
+            for(const p of [file, legacy, untagged, ...unrelated]) {
+                age(p);
+            }
 
             expect(removeFinishedRunTempDirs({ baseDir: root, isAlive })).toEqual([]);
 
@@ -1012,7 +1020,10 @@ describe('private-temp-dir', () => {
 
         it('asks about the owner of this user\'s run directories only', () => {
             runDir(LIVE, { uid: uid + 1 });
-            mkdirSync(path.join(root, `stryker-bun-runner-${uid}-${hash16('/sandbox/one:1')}-0`), { mode: 0o700 });
+            const legacy = path.join(root, `stryker-bun-runner-${uid}-${hash16('/sandbox/one:1')}-0`);
+            mkdirSync(legacy, { mode: 0o700 });
+            // Past the age gate, which would otherwise keep its owner from being asked about.
+            age(legacy);
             const asked: number[] = [];
 
             removeFinishedRunTempDirs({ baseDir: root, isAlive: (pid) => {
@@ -1120,6 +1131,24 @@ describe('private-temp-dir', () => {
         describe('cap', () => {
             it('examines at most MAX_RUN_DIRS_EXAMINED (1000) directories by default', () => {
                 expect(MAX_RUN_DIRS_EXAMINED).toBe(1000);
+                const prefix = path.basename(runTempDirPrefix({ baseDir: root, cwd: '/sandbox/one', ppid: DEAD, uid }));
+                const names = Array.from({ length: 1001 }, (_, n) => `${prefix}-${n}`);
+                // The listed directories do not exist: lstat describes each as a finished run's, and nothing is really removed.
+                const finished: RunDirStat = { uid, mode: 0o700, mtimeMs: 0, isDirectory: () => true, isSymbolicLink: () => false };
+                const removed: string[] = [];
+
+                const reported = removeFinishedRunTempDirs({
+                    baseDir: root,
+                    isAlive,
+                    readdir: () => names,
+                    lstat:   p => (path.basename(p).startsWith(prefix) ? finished : lstatSync(p)),
+                    remove:  (dir) => {
+                        removed.push(dir);
+                    },
+                });
+
+                expect(reported).toEqual(names.slice(0, 1000).map(name => path.join(root, name)));
+                expect(removed).toEqual(reported);
             });
 
             it('examines at most maxExamined directories, the exiting process\'s own first', () => {

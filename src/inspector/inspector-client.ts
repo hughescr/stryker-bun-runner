@@ -445,7 +445,6 @@ export class InspectorClient {
         this.pendingRequests.clear();
 
         // Close WebSocket
-        // Stryker disable next-line ConditionalExpression: must check readyState to avoid closing already-closed WebSocket, tested exhaustively
         if(this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
             this.ws.close();
         }

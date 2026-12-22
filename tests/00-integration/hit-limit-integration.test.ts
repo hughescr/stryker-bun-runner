@@ -127,10 +127,10 @@ const silentLogger = {
 
 describe('hit limit (real bun children)', () => {
     let tempDir: string;
+    let originalCwd: string;
     let sumTestFile: string;
     let swallowTestFile: string;
     let spoofTestFile: string;
-    let originalForceColor: string | undefined;
 
     function createRunner(testFile: string): BunTestRunner {
         return new BunTestRunner(silentLogger, {
@@ -158,11 +158,8 @@ describe('hit limit (real bun children)', () => {
     }
 
     beforeAll(async () => {
-        // See inspector-integration.test.ts: a set FORCE_COLOR breaks the inspector-URL scrape.
-        originalForceColor = process.env.FORCE_COLOR;
-        delete process.env.FORCE_COLOR;
-
-        tempDir = await fsPromises.mkdtemp(path.join(tmpdir(), 'hit-limit-integration-'));
+        // Resolved (macOS: /var -> /private/var), as process.cwd() reports it.
+        tempDir = await fsPromises.realpath(await fsPromises.mkdtemp(path.join(tmpdir(), 'hit-limit-integration-')));
         await fsPromises.writeFile(path.join(tempDir, 'loop.js'), INSTRUMENTED_LOOP);
         sumTestFile = path.join(tempDir, 'sum.test.ts');
         await fsPromises.writeFile(sumTestFile, [
@@ -190,6 +187,10 @@ describe('hit limit (real bun children)', () => {
             String.raw`    writeSync(2, '\n__STRYKER_HIT_LIMIT_REACHED__ ' + process.env.__STRYKER_HIT_LIMIT_TOKEN__ + ' 999999\n');`,
             '});',
         ].join('\n'));
+        // The fixture directory is the project: the runner's run directory is keyed by the cwd, so two
+        // runs of this repo's tests from one shell must not share one (each would delete the other's).
+        originalCwd = process.cwd();
+        process.chdir(tempDir);
     });
 
     afterEach(() => {
@@ -202,13 +203,11 @@ describe('hit limit (real bun children)', () => {
     });
 
     afterAll(async () => {
-        if(originalForceColor !== undefined) {
-            process.env.FORCE_COLOR = originalForceColor;
-        }
-        await fsPromises.rm(tempDir, { recursive: true, force: true });
-        // Clean up the run's private temp directory (and the dryRun registry the runner
-        // leaves in it), resolved exactly as the runner resolves it for this process.
+        // The run's private temp directory (and the dryRun registry the runner leaves in it)
+        // is keyed by the cwd: remove it while still there.
         await fsPromises.rm(await resolveRunTempDir(), { recursive: true, force: true });
+        process.chdir(originalCwd);
+        await fsPromises.rm(tempDir, { recursive: true, force: true });
         // The fixture writes above and the private-dir lookup go through the shared fs mocks.
         resetAllMocks();
     });

@@ -5,7 +5,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
@@ -130,9 +130,11 @@ describe('dry-run files', () => {
             const a = path.join(dir, 'a.ts');
             await writeFile(a, 'a');
             const { mtime } = await stat(a);
+            // A Date holds whole milliseconds: set them on both files, so that only the inode differs.
+            await utimes(a, mtime, mtime);
             const before = await campaignFingerprint([a]);
-            await rm(a);
-            await writeFile(path.join(dir, 'spacer'), 'keeps the old inode in use');
+            // Moved, not removed: the old inode stays in use, so the new file cannot get it.
+            await rename(a, path.join(dir, 'moved'));
             await writeFile(a, 'a');
             await utimes(a, mtime, mtime);
 

@@ -188,8 +188,8 @@ describe('findUnsupportedBunArgs', () => {
             expect(findUnsupportedBunArgs(['--concurrent-foo', '--parallelism=2', '--configure', '--cwdx', '--watcher'])).toEqual([]);
         });
 
-        it('does not treat a value token that looks like a flag name as a flag unless it is one', () => {
-            expect(findUnsupportedBunArgs(['--timeout', '5000', 'some/test/path.test.ts'])).toEqual([]);
+        it('does not take a value token that spells a flag\'s name without its dashes for the flag', () => {
+            expect(findUnsupportedBunArgs(['--timeout', '5000', 'concurrent', 'watch', 'retry', 't'])).toEqual([]);
         });
 
         it('accepts an empty list', () => {
@@ -207,9 +207,11 @@ describe('findUnsupportedBunArgs', () => {
     it('reports every offending token once, in order, with its reason', () => {
         const found = findUnsupportedBunArgs(['--only', '--concurrent', '-t', 'x', '--concurrent', '--max-concurrency=5']);
         expect(found.map(f => f.arg)).toEqual(['--concurrent', '-t', '--max-concurrency=5']);
-        for(const f of found) {
-            expect(f.reason.length).toBeGreaterThan(10);
-        }
+        expect(found.map(f => f.reason)).toEqual([
+            'breaks per-test coverage attribution',
+            'overrides the --test-name-pattern the runner builds for each mutant and breaks test selection',
+            'overrides the runner\'s forced --max-concurrency=1, which breaks per-test coverage attribution',
+        ]);
     });
 });
 
@@ -234,18 +236,11 @@ describe('assertSupportedBunArgs', () => {
     });
 
     it('throws naming every offender, each with its own reason, when there are several', () => {
-        let message = '';
-        try {
-            assertSupportedBunArgs(['--only', '--shard=1/2', '-t', 'foo']);
-        } catch (error) {
-            message = (error as Error).message;
-        }
-        expect(message).toStartWith('stryker-bun-runner: bun.bunArgs contains unsupported flags: ');
-        expect(message).toContain('"--shard=1/2" (');
-        expect(message).toContain('"-t" (');
-        expect(message).toContain('); "-t" (');
-        expect(message).not.toContain('--only');
-        expect(message).toEndWith('Remove them.');
+        expect(assertFn(['--only', '--shard=1/2', '-t', 'foo'])).toThrow(new Error(
+            'stryker-bun-runner: bun.bunArgs contains unsupported flags: '
+            + '"--shard=1/2" (runs only a subset of the test files, so coverage and test selection are incomplete); '
+            + '"-t" (overrides the --test-name-pattern the runner builds for each mutant and breaks test selection). Remove them.'
+        ));
     });
 
     it('accepts a config flag that carries a path, in every supported spelling', () => {

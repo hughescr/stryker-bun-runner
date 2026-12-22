@@ -146,8 +146,8 @@ describe('leak guard in a bun test run', () => {
         await writeFile(path.join(fixture, 'leaks.test.ts'), LEAKS);
         await writeFile(path.join(fixture, 'file-leak.test.ts'), FILE_LEAK);
         await writeFile(path.join(fixture, 'file-clean.test.ts'), FILE_CLEAN);
-        // A plain run: no colours, and none of a surrounding Stryker run's settings.
-        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'FORCE_COLOR' && !key.startsWith('__STRYKER')));
+        // None of a surrounding Stryker run's settings.
+        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('__STRYKER')));
         const report = path.join(fixture, 'report.xml');
         const child = Bun.spawn(
             [

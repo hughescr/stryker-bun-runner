@@ -8,11 +8,12 @@
 /* eslint-disable n/no-sync -- the fixtures below are small synchronous reads and writes around the code under test */
 /* eslint-disable no-bitwise -- these tests read mode bitmasks */
 
+import * as crypto from 'node:crypto';
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import {
     errorText,
     formatDryRunOutputLog,
@@ -253,7 +254,7 @@ describe('saveDryRunOutput', () => {
             }
         });
 
-        it('creates the temporary file beside the target with mode 0600, exclusively', async () => {
+        it('creates the temporary file beside the target with mode 0600', async () => {
             const file = path.join(root, 'out.log');
             const modes: number[] = [];
             const names: string[] = [];
@@ -272,35 +273,20 @@ describe('saveDryRunOutput', () => {
             expect(names[0]).toMatch(/^\.stryker-bun-runner-output-[0-9a-f-]{36}\.tmp$/);
         });
 
-        it('reports a directory at the target path as an error, and leaves no temporary file', async () => {
-            const dir = path.join(root, 'a-directory');
-            mkdirSync(dir);
+        it('creates the temporary file exclusively: a file already under its name fails the save, and is left as it was', async () => {
+            const id = '00000000-0000-4000-8000-000000000000';
+            const taken = `.stryker-bun-runner-output-${id}.tmp`;
+            writeFileSync(path.join(root, taken), 'not ours');
+            const randomUUID = spyOn(crypto, 'randomUUID').mockReturnValue(id);
+            try {
+                const result = await save(path.join(root, 'out.log'));
 
-            expect(await save(dir)).toEqual({ error: `${dir} exists and is not a regular file` });
-            expect(readdirSync(root)).toEqual(['a-directory']);
-        });
-
-        it('does not replace a symbolic link at the target path either: the link and its target stay, and no temporary file is left', async () => {
-            const target = path.join(root, 'precious.txt');
-            const link = path.join(root, 'out.log');
-            writeFileSync(target, 'precious');
-            symlinkSync(target, link);
-
-            const result = await save(link);
-
-            expect(result).toEqual({ error: `refusing to write through a symbolic link at ${link}` });
-            expect(lstatSync(link).isSymbolicLink()).toBe(true);
-            expect(readdirSync(root).toSorted((a, b) => a.localeCompare(b))).toEqual(['out.log', 'precious.txt']);
-        });
-
-        it('follows a symbolic link in a parent directory, which the user wrote into the path', async () => {
-            const real = path.join(root, 'real');
-            mkdirSync(real);
-            symlinkSync(real, path.join(root, 'linked'));
-
-            await save(path.join(root, 'linked', 'out.log'));
-
-            expect(readdirSync(real)).toEqual(['out.log']);
+                expect(result).toEqual({ error: expect.stringMatching(/^EEXIST/) as unknown as string });
+                expect(readFileSync(path.join(root, taken), 'utf8')).toBe('not ours');
+                expect(readdirSync(root)).toEqual([taken]);
+            } finally {
+                randomUUID.mockRestore();
+            }
         });
 
         describe('a save that is abandoned (item 3)', () => {
@@ -336,25 +322,40 @@ describe('saveDryRunOutput', () => {
 
             it('never rejects, however it ends: a late failure of an abandoned save comes back as a value nobody has to handle', async () => {
                 const abandon = new AbortController();
+                let writing: () => void = () => undefined;
+                const started = new Promise<void>((resolve) => {
+                    writing = resolve;
+                });
                 const slow = save(path.join(root, 'out.log'), output(), {
                     signal: abandon.signal,
                     write:  async () => {
+                        writing();
                         await nextMacrotask();
                         throw new Error('failed after it was abandoned');
                     },
                 });
+                await started;
                 abandon.abort();
 
-                await expect(slow).resolves.toEqual({ error: 'saving was abandoned' });
+                await expect(slow).resolves.toEqual({ error: 'failed after it was abandoned' });
                 expect(readdirSync(root)).toEqual([]);
             });
 
-            it('does nothing at all when the signal fired before it began', async () => {
+            it('writes nothing, and leaves no file, when the signal fired before it began', async () => {
                 const abandon = new AbortController();
                 abandon.abort();
+                let writes = 0;
 
-                expect(await save(path.join(root, 'sub', 'out.log'), output(), { signal: abandon.signal })).toEqual({ error: 'saving was abandoned' });
-                expect(readdirSync(root).filter(name => name !== 'sub')).toEqual([]);
+                const result = await save(path.join(root, 'out.log'), output(), {
+                    signal: abandon.signal,
+                    write:  async () => {
+                        writes++;
+                    },
+                });
+
+                expect(result).toEqual({ error: 'saving was abandoned' });
+                expect(writes).toBe(0);
+                expect(readdirSync(root)).toEqual([]);
             });
         });
     });
@@ -409,7 +410,7 @@ describe('saveDryRunOutput', () => {
     });
 
     describe('never writes through a symbolic link at the final path component', () => {
-        it('refuses a link to an existing file, and leaves both the link and its target untouched', async () => {
+        it('refuses a link to an existing file, and leaves both the link and its target untouched and no temporary file', async () => {
             const target = path.join(root, 'precious.txt');
             const link = path.join(root, 'out.log');
             writeFileSync(target, 'precious');
@@ -420,6 +421,7 @@ describe('saveDryRunOutput', () => {
             expect(result).toEqual({ error: `refusing to write through a symbolic link at ${link}` });
             expect(readFileSync(target, 'utf8')).toBe('precious');
             expect(lstatSync(link).isSymbolicLink()).toBe(true);
+            expect(readdirSync(root).toSorted((a, b) => a.localeCompare(b))).toEqual(['out.log', 'precious.txt']);
         });
 
         it('refuses a dangling link, and does not create what it points at', async () => {
@@ -442,17 +444,18 @@ describe('saveDryRunOutput', () => {
             const result = await save(path.join(root, 'linked', 'out.log'));
 
             expect(result).toEqual({ path: path.join(root, 'linked', 'out.log') });
-            expect(existsSync(path.join(real, 'out.log'))).toBe(true);
+            expect(readdirSync(real)).toEqual(['out.log']);
         });
     });
 
     describe('when the file cannot be saved, it says why in one line and never throws', () => {
-        it('reports a path that is a directory, and leaves it', async () => {
+        it('reports a path that is a directory, and leaves it and no temporary file', async () => {
             const dir = path.join(root, 'a-directory');
             mkdirSync(dir);
 
             expect(await save(dir)).toEqual({ error: `${dir} exists and is not a regular file` });
             expect(lstatSync(dir).isDirectory()).toBe(true);
+            expect(readdirSync(root)).toEqual(['a-directory']);
         });
 
         it('reports a target it cannot examine for any reason but that it does not exist, and writes nothing', async () => {

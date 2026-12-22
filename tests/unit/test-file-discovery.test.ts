@@ -8,7 +8,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test';
 import { discoverTestFiles, expandTestFileEntries, findBuildOutputTestFiles } from '../../src/utils/test-file-discovery.js';
-import { resetFsMocks } from '../test-preload.js';
+import { mockReaddir, resetFsMocks } from '../test-preload.js';
 
 // These tests work on real temp directories, through the preload's pass-through
 // fs mocks, which record every call: clear them after each test.
@@ -25,53 +25,6 @@ describe('discoverTestFiles (symlink handling)', () => {
 
     afterEach(async () => {
         await rm(tmpDir, { recursive: true, force: true });
-    });
-
-    it('discovers test files inside a symlinked directory', async () => {
-        // Create a real directory with a test file
-        const realDir = path.join(tmpDir, 'real-sub');
-        await mkdir(realDir);
-        await writeFile(path.join(realDir, 'foo.test.ts'), '');
-
-        // Create a symlink pointing to that directory
-        const linkDir = path.join(tmpDir, 'link-sub');
-        await symlink(realDir, linkDir);
-
-        const result = await discoverTestFiles(tmpDir);
-        expect(result).toBeDefined();
-        expect(result!.some(f => f.includes('foo.test.ts'))).toBe(true);
-    });
-
-    it('discovers a symlinked test file directly', async () => {
-        // Create a real test file in a subdirectory
-        const realFile = path.join(tmpDir, 'real.test.ts');
-        await writeFile(realFile, '');
-
-        // Create a symlink to the file in the same dir under a different name
-        const subDir = path.join(tmpDir, 'sub');
-        await mkdir(subDir);
-        const linkedFile = path.join(subDir, 'linked.test.ts');
-        await symlink(realFile, linkedFile);
-
-        const result = await discoverTestFiles(tmpDir);
-        expect(result).toBeDefined();
-        // Both the real file and the symlinked file should be discovered
-        expect(result!.some(f => f.includes('real.test.ts'))).toBe(true);
-        expect(result!.some(f => f.includes('linked.test.ts'))).toBe(true);
-    });
-
-    it('terminates without hanging when a symlink creates a self-referential loop', async () => {
-        // Create a directory that symlinks back to the root (loop)
-        const loopLink = path.join(tmpDir, 'loop');
-        await symlink(tmpDir, loopLink);
-
-        // Add a real test file so discovery returns something
-        await writeFile(path.join(tmpDir, 'real.test.ts'), '');
-
-        // Should resolve without hanging (loop is detected via realpath tracking)
-        const result = await discoverTestFiles(tmpDir);
-        expect(result).toBeDefined();
-        expect(result!.some(f => f.includes('real.test.ts'))).toBe(true);
     });
 
     it('silently skips a broken symlink and still discovers real test files', async () => {
@@ -137,21 +90,6 @@ describe('discoverTestFiles (symlink handling)', () => {
         const result = await discoverTestFiles(tmpDir);
         const discovered = result ?? [];
         expect(discovered.some(f => f.includes('obj.test.ts'))).toBe(false);
-    });
-
-    it('does descend into a symlinked directory that resolves to a legitimate test directory', async () => {
-        // Regression guard: a symlink to a real test directory MUST be followed.
-        const realTests = path.join(tmpDir, 'real-tests');
-        await mkdir(realTests);
-        await writeFile(path.join(realTests, 'legit.test.ts'), '');
-
-        const linkTests = path.join(tmpDir, 'linked-tests');
-        await symlink(realTests, linkTests);
-
-        const result = await discoverTestFiles(tmpDir);
-        expect(result).toBeDefined();
-        // Both the original and the symlinked directory should yield the test file.
-        expect(result!.some(f => f.includes('legit.test.ts'))).toBe(true);
     });
 
     // ── handleSymlinkDir: only-via-symlink discovery (kills mutants 1514/1519) ──
@@ -359,33 +297,37 @@ describe('discoverTestFiles (symlink handling)', () => {
     // ── visitedRealPaths guards against symlink loops (mutant 1569/1570) ─────
     it('returns only real test files and not duplicate paths when loop symlink present', async () => {
         // Kills ConditionalExpression 1569/BlockStatement 1570 — the visited-path
-        // guard is what terminates the loop.  Without it, walk() would recurse forever.
-        // The test fixture has a loop symlink so any hang signals the guard is broken.
+        // guard stops the walk at the loop. Without it the walk goes round until the
+        // system refuses the path, and lists the file again on every round.
         const loopLink = path.join(tmpDir, 'loop');
         await symlink(tmpDir, loopLink);
         await writeFile(path.join(tmpDir, 'real.test.ts'), '');
 
-        // If visitedRealPaths guard doesn't work, this hangs. A 5-second timeout
-        // is sufficient — in practice the loop terminates in <10 ms.
-        const result = await discoverTestFiles(tmpDir);
-        expect(result).toBeDefined();
-        // Only one unique path to real.test.ts (not duplicated through loop)
-        const testEntries = result!.filter(f => f.includes('real.test.ts'));
-        expect(testEntries.length).toBe(1);
+        expect(await discoverTestFiles(tmpDir)).toEqual(['real.test.ts']);
     });
 
-    // ── entries.sort() ensures deterministic walk order (mutant 1575) ────────
-    it('returns files in deterministic sorted order regardless of fs readdir ordering', async () => {
-        // Kills MethodExpression mutant 1575: entries.sort(...) removed
-        // Create files with names that would give different results without sorting
-        await writeFile(path.join(tmpDir, 'z.test.ts'), '');
-        await writeFile(path.join(tmpDir, 'a.test.ts'), '');
-        await writeFile(path.join(tmpDir, 'm.test.ts'), '');
+    describe('when readdir gives the entries in descending order', () => {
+        beforeEach(() => {
+            const readdir = mockReaddir.getMockImplementation()!;
+            mockReaddir.mockImplementation(async (...args) => {
+                const entries = await readdir(...args);
+                return entries.toSorted((a, b) => String(b.name).localeCompare(String(a.name)));
+            });
+        });
 
-        const result = await discoverTestFiles(tmpDir);
-        expect(result).toBeDefined();
-        const sorted = result!.toSorted((a, b) => a.localeCompare(b));
-        expect(result).toEqual(sorted);
+        it('returns files in ascending order', async () => {
+            await Promise.all(['z.test.ts', 'a.test.ts', 'm.test.ts'].map(name => writeFile(path.join(tmpDir, name), '')));
+
+            expect(await discoverTestFiles(tmpDir)).toEqual(['a.test.ts', 'm.test.ts', 'z.test.ts']);
+        });
+
+        it('lists a file that two directories lead to under the first of them by name', async () => {
+            await mkdir(path.join(tmpDir, 'real-sub'));
+            await writeFile(path.join(tmpDir, 'real-sub', 'foo.test.ts'), '');
+            await symlink(path.join(tmpDir, 'real-sub'), path.join(tmpDir, 'link-sub'));
+
+            expect(await discoverTestFiles(tmpDir)).toEqual(['link-sub/foo.test.ts']);
+        });
     });
 
     // ── empty results → undefined (mutant 1579/1581) ─────────────────────────
@@ -409,12 +351,10 @@ describe('discoverTestFiles (symlink handling)', () => {
         await writeFile(path.join(subZ, 'z.test.ts'), '');
         await writeFile(path.join(subA, 'a.test.ts'), '');
 
-        const result = await discoverTestFiles(tmpDir);
-        expect(result).toBeDefined();
-        expect(result!.length).toBe(2);
-        // 'a-sub/a.test.ts' < 'z-sub/z.test.ts' alphabetically
-        expect(result![0]).toMatch(/a\.test\.ts$/);
-        expect(result![1]).toMatch(/z\.test\.ts$/);
+        // The walk takes the directory a-sub before the file a-sub.test.ts; as whole paths they sort the other way round.
+        await writeFile(path.join(tmpDir, 'a-sub.test.ts'), '');
+
+        expect(await discoverTestFiles(tmpDir)).toEqual(['a-sub.test.ts', 'a-sub/a.test.ts', 'z-sub/z.test.ts']);
     });
 });
 

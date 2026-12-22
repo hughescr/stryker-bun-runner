@@ -72,7 +72,7 @@ describe('the dry run under --isolate (real bun children)', () => {
         }
 
         // The runner forwards the bunfig's [test] timeout to the child's sanitized bunfig, but bun
-        // 1.4.5 did not apply it to tests or hooks when measured; the case stays in case a release does.
+        // 1.5.0 did not apply it to tests or hooks when measured; the case stays in case a release does.
         it.each([
             ['bun\'s --timeout', { bunArgs: ['--isolate', '--timeout=200'] }, undefined],
             ['the bunfig\'s [test] timeout', { bunArgs: ['--isolate'] }, '[test]\ntimeout = 200\n'],

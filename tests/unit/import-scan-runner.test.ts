@@ -811,7 +811,7 @@ describe('runImportScan', () => {
         expect(child.kill.mock.calls).toEqual([['SIGKILL']]);
     });
 
-    it('takes another time limit when given one, and clears its timer when the helper ends in time', async () => {
+    it('clears the timer of a given time limit when the helper ends in time', async () => {
         jest.useFakeTimers();
         const report = runImportScan(input, { bunPath: 'bun', workDir, scriptPath: '/x.js', timeoutMs: 50 });
         await spawned;
@@ -820,16 +820,6 @@ describe('runImportScan', () => {
 
         jest.advanceTimersByTime(IMPORT_SCAN_TIMEOUT_MS);
         expect(child.kill).not.toHaveBeenCalled();
-    });
-
-    it('applies a given time limit', async () => {
-        jest.useFakeTimers();
-        const report = runImportScan(input, { bunPath: 'bun', workDir, scriptPath: '/x.js', timeoutMs: 50 });
-        await spawned;
-        jest.advanceTimersByTime(50);
-        child.finish({ code: null, signal: 'SIGKILL' });
-
-        expect(await failureOf(report)).toBe('the scan helper did not finish within 50 ms');
     });
 
     it('is dynamic, without starting bun, when the work directory is not private', async () => {

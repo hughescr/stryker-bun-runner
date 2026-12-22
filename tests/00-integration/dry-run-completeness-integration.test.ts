@@ -94,8 +94,8 @@ interface InspectorEventHandlers {
 
 describe('dry-run completeness gate (real bun children)', () => {
     let tempDir: string;
+    let originalCwd: string;
     let suiteFile: string;
-    let originalForceColor: string | undefined;
     const spies: { mockRestore: () => void }[] = [];
 
     async function dryRun(testFiles: string[], logger: Logger = silentLogger, bunOptions: Record<string, unknown> = {}): Promise<DryRunResult> {
@@ -134,15 +134,16 @@ describe('dry-run completeness gate (real bun children)', () => {
     }
 
     beforeAll(async () => {
-        // See inspector-integration.test.ts: a set FORCE_COLOR breaks the inspector-URL scrape.
-        originalForceColor = process.env.FORCE_COLOR;
-        delete process.env.FORCE_COLOR;
-
-        tempDir = await fsPromises.mkdtemp(path.join(tmpdir(), 'dry-run-completeness-integration-'));
+        // Resolved (macOS: /var -> /private/var), as process.cwd() reports it.
+        tempDir = await fsPromises.realpath(await fsPromises.mkdtemp(path.join(tmpdir(), 'dry-run-completeness-integration-')));
         await fsPromises.writeFile(path.join(tempDir, 'cover.js'), COVER_MODULE);
         await fsPromises.writeFile(path.join(tempDir, 'shared.js'), SHARED_HELPER);
         suiteFile = path.join(tempDir, 'suite.test.ts');
         await fsPromises.writeFile(suiteFile, SUITE_FILE);
+        // The fixture directory is the project: the runner's run directory is keyed by the cwd, so two
+        // runs of this repo's tests from one shell must not share one (each would delete the other's).
+        originalCwd = process.cwd();
+        process.chdir(tempDir);
     });
 
     afterEach(() => {
@@ -158,11 +159,11 @@ describe('dry-run completeness gate (real bun children)', () => {
     });
 
     afterAll(async () => {
-        if(originalForceColor !== undefined) {
-            process.env.FORCE_COLOR = originalForceColor;
-        }
-        await fsPromises.rm(tempDir, { recursive: true, force: true });
+        // The run's private temp directory (and the dryRun registry the runner leaves in it)
+        // is keyed by the cwd: remove it while still there.
         await fsPromises.rm(await resolveRunTempDir(), { recursive: true, force: true });
+        process.chdir(originalCwd);
+        await fsPromises.rm(tempDir, { recursive: true, force: true });
         // The fixture writes above and the private-dir lookup go through the shared fs mocks.
         resetAllMocks();
     });
@@ -352,7 +353,7 @@ describe('dry-run completeness gate (real bun children)', () => {
     }, 60_000);
 
     test('fails the dry run when a single TestReporter.start event is lost', async () => {
-        // A test that runs once: bun's --randomize (from this repo's bunfig) may start any test first.
+        // A named test that runs once, so that the counts below do not depend on which test starts first.
         dropFirstEvent('handleTestStart', (_params, name) => name === 'plain');
 
         const result = await dryRun([suiteFile]);
@@ -363,7 +364,7 @@ describe('dry-run completeness gate (real bun children)', () => {
         expect(message).toContain('the coverage preload recorded 14 per-test coverage key(s), one per test run (retries included), but the Bun inspector reported 13 test start(s)');
     }, 60_000);
 
-    test('ends the message with the hint about bun.dryRunOutputFile, and writes no file, when the option is not set', async () => {
+    test('ends the message with the hint about bun.dryRunOutputFile when the option is not set', async () => {
         dropFirstEvent('handleTestStart', (_params, name) => name === 'plain');
 
         const result = await dryRun([suiteFile]);

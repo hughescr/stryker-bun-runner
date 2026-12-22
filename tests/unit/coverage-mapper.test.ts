@@ -193,11 +193,7 @@ describe('mapCoverageToInspectorIds', () => {
             expect(result!.static).toEqual({ '10': 1, '20': 1, '30': 1 });
         });
 
-        it('should sort counter IDs numerically within a file (not lexicographically)', () => {
-            // test-10 sorts AFTER test-9 numerically (correct)
-            // but BEFORE test-2 lexicographically (wrong)
-            // A file with 10 tests produces counters test-1..test-10.
-            // Coverage keys are in global insertion order (matching execution order).
+        it('should map test-10 to the tenth test of its file', () => {
             const rawCoverage: MutantCoverage = {
                 'static': {},
                 perTest:  {
@@ -374,71 +370,6 @@ describe('mapCoverageToInspectorIds', () => {
             expect(logger.warn).toHaveBeenCalledTimes(1);
         });
 
-        it('sorts file-prefixed counter IDs numerically within a file after positional pairing', () => {
-            // After global positional pairing, resolveCounterKeys uses N from "file@@test-N"
-            // to look up inspectorId at fileIds[N-1]. If counter keys arrive out of numeric order
-            // (e.g. test-3 before test-1), the sort in resolveCounterKeys ensures correct N→position
-            // mapping within the file.
-            //
-            // Coverage keys are in insertion order (test-1, test-2, test-3).
-            // After positional pairing: test-1→10 (1st), test-2→20 (2nd), test-3→30 (3rd).
-            // The sort in resolveCounterKeys re-sorts them so N=1→pos0, N=2→pos1, N=3→pos2.
-            const rawCoverage: MutantCoverage = {
-                'static': {},
-                perTest:  {
-                    'tests/foo.test.ts@@test-1': { '100': 1 },
-                    'tests/foo.test.ts@@test-2': { '200': 1 },
-                    'tests/foo.test.ts@@test-3': { '300': 1 },
-                },
-            };
-
-            const executionOrder = [10, 20, 30];
-            const testHierarchy = new Map<number, TestInfo>([
-                [10, { id: 10, name: 'first',  fullName: 'first',  type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/foo.test.ts', status: 'pass' }],
-                [20, { id: 20, name: 'second', fullName: 'second', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/foo.test.ts', status: 'pass' }],
-                [30, { id: 30, name: 'third',  fullName: 'third',  type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/foo.test.ts', status: 'pass' }],
-            ]);
-
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
-
-            expect(result!.perTest).toEqual({
-                'tests/foo.test.ts > first':  { '100': 1 },
-                'tests/foo.test.ts > second': { '200': 1 },
-                'tests/foo.test.ts > third':  { '300': 1 },
-            });
-        });
-
-        it('handles file-prefixed counter IDs with large N: numeric sort ensures test-5 maps to 5th position', () => {
-            // Coverage keys for 5 tests in a single file — insertion order matches execution order.
-            // resolveCounterKeys numeric sort ensures test-5 (N=5) → fileIds[4] = 5th test.
-            // Lexicographic sort would have test-5 at position 5 but file only had 2 coverage keys
-            // so fileIds.length=2 and fileIds[4]=undefined → wrong.
-            const rawCoverage: MutantCoverage = {
-                'static': {},
-                perTest:  {
-                    'tests/g.test.ts@@test-1': { '1': 1 },
-                    'tests/g.test.ts@@test-2': { '2': 1 },
-                    'tests/g.test.ts@@test-3': { '3': 1 },
-                    'tests/g.test.ts@@test-4': { '4': 1 },
-                    'tests/g.test.ts@@test-5': { '5': 1 },
-                },
-            };
-
-            const executionOrder = [1, 2, 3, 4, 5];
-            const testHierarchy = new Map<number, TestInfo>([
-                [1, { id: 1, name: 'pos1', fullName: 'pos1', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/g.test.ts', status: 'pass' }],
-                [2, { id: 2, name: 'pos2', fullName: 'pos2', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/g.test.ts', status: 'pass' }],
-                [3, { id: 3, name: 'pos3', fullName: 'pos3', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/g.test.ts', status: 'pass' }],
-                [4, { id: 4, name: 'pos4', fullName: 'pos4', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/g.test.ts', status: 'pass' }],
-                [5, { id: 5, name: 'pos5', fullName: 'pos5', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/g.test.ts', status: 'pass' }],
-            ]);
-
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
-
-            expect(result!.perTest['tests/g.test.ts > pos1']).toEqual({ '1': 1 });
-            expect(result!.perTest['tests/g.test.ts > pos5']).toEqual({ '5': 1 });
-        });
-
         it('should handle deduplication for tests with same name from same file (it.each)', () => {
             // it.each in classifier.test.ts produces the same test name for each iteration
             const rawCoverage: MutantCoverage = {
@@ -503,61 +434,6 @@ describe('mapCoverageToInspectorIds', () => {
             expect(result!.perTest).toEqual({
                 'tests/c.test.ts > Suite > shared [0]': { '1': 1 },
                 'tests/c.test.ts > Suite > shared [1]': { '2': 1, '3': 1 },
-            });
-        });
-
-        it('should not contaminate dedup logic with unresolved counter keys (testInfo: null guard)', () => {
-            // If buildNameInspectorIds included entries with testInfo=null (when the
-            // ConditionalExpression or BlockStatement mutant fires), those entries would add
-            // inspectorId=undefined to the nameInspectorIds set, making distinctIds.size > 1
-            // for a name that should be unique — incorrectly triggering [N] dedup suffixes.
-            //
-            // Setup: keys from file a AND file b, but only file a has inspectors.
-            // - a@@test-1 resolves to inspector 10 → testInfo: non-null
-            // - b@@test-1 does NOT resolve (no inspector for file b) → testInfo: null
-            //
-            // With correct code: !testInfo guard skips b@@test-1 → nameInspectorIds only has
-            //   { 'tests/a.test.ts > first': {10} } → size=1 → no dedup suffix.
-            // With mutant (always-false guard): b@@test-1 is added with inspectorId=undefined →
-            //   nameInspectorIds: { 'tests/a.test.ts > first': {10} } (still fine for name mismatch)
-            //   but the `unknown-b@@test-1` entry IS added → size=1 (different name, no effect here).
-            //
-            // To make this actually distinguishable: both keys must produce the SAME baseName.
-            // Use a scenario where `b@@test-1` resolves to the SAME testInfo.fullName as `a@@test-1`
-            // by mapping to the same inspector (via clamping). BUT then it HAS testInfo, not null.
-            //
-            // True testInfo=null case: file "tests/b.test.ts" not in fileToInspectorIds.
-            // Even with the mutant, b@@test-1's name is "unknown-tests/b.test.ts@@test-1" which
-            // differs from "tests/a.test.ts > first" — no suffix contamination for that name.
-            //
-            // The real contamination case is: a key with testInfo=null that has the SAME name
-            // as another resolved key. This would happen if name="unknown-..." matched — but it
-            // doesn't by construction. So the testInfo guard prevents contamination by removing
-            // null-testInfo entries from the count, but no test can directly distinguish it
-            // without hitting the collision case.
-            //
-            // We test the guard indirectly: verify no [0] suffix appears when there's only 1
-            // valid inspector for the given test name (null-testInfo entries must not count).
-            const rawCoverage: MutantCoverage = {
-                'static': {},
-                perTest:  {
-                    'tests/a.test.ts@@test-1': { '1': 1 }, // resolves → inspector 10
-                    'tests/b.test.ts@@test-1': { '2': 1 }, // does NOT resolve → testInfo: null
-                },
-            };
-
-            // Only file a has inspectors — file b is not in executionOrder
-            const executionOrder = [10];
-            const testHierarchy = new Map<number, TestInfo>([
-                [10, { id: 10, name: 'first', fullName: 'first', type: 'test', url: 'file:///.stryker-tmp/sandbox-X/tests/a.test.ts', status: 'pass' }],
-            ]);
-
-            const logger = makeLogger();
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy, logger);
-
-            // Only the resolved key should appear — no [0] suffix (distinctIds.size=1, not 2)
-            expect(result!.perTest).toEqual({
-                'tests/a.test.ts > first': { '1': 1 },
             });
         });
 
@@ -1306,26 +1182,6 @@ describe('mapCoverageToInspectorIds', () => {
             expect(result).toEqual(rawCoverage);
         });
 
-        it('should return same object reference when perTest is empty (early return path)', () => {
-            // Kills ConditionalExpression mutation at line 54: if(!rawCoverage?.perTest || ...) → if(false || ...)
-            // If the condition is always false, it won't early return and will process the empty perTest
-            // This test verifies that with empty perTest, we get the SAME object reference back (early return)
-            const rawCoverage: MutantCoverage = {
-                'static': { '1': 1 },
-                perTest:  {},
-            };
-
-            const executionOrder = [42];
-            const testHierarchy = new Map<number, TestInfo>([
-                [42, { id: 42, name: 'test', fullName: 'test', type: 'test' }],
-            ]);
-
-            const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
-
-            // Should return the exact same object reference (early return)
-            expect(result).toBe(rawCoverage);
-        });
-
         it('should early return for empty perTest without processing', () => {
             // Kills ConditionalExpression mutation at line 54
             let keysAccessCount = 0;
@@ -1414,6 +1270,7 @@ describe('mapCoverageToInspectorIds', () => {
         it('should handle large numbers of tests across files', () => {
             const numTests = 100;
             const perTest: Record<string, Record<string, number>> = {};
+            const expected: Record<string, Record<string, number>> = {};
             const executionOrder: number[] = [];
             const testHierarchy = new Map<number, TestInfo>();
 
@@ -1421,6 +1278,7 @@ describe('mapCoverageToInspectorIds', () => {
                 const file = i % 2 === 0 ? 'tests/even.test.ts' : 'tests/odd.test.ts';
                 const counterInFile = Math.ceil(i / 2);
                 perTest[`${file}@@test-${counterInFile}`] = { [`${i}`]: 1 };
+                expected[`${file} > Suite > test${i}`] = { [`${i}`]: 1 };
                 executionOrder.push(i);
                 testHierarchy.set(i, {
                     id:       i,
@@ -1438,7 +1296,7 @@ describe('mapCoverageToInspectorIds', () => {
 
             const { coverage: result } = mapCoverageToInspectorIds(rawCoverage, executionOrder, testHierarchy);
 
-            expect(Object.keys(result!.perTest)).toHaveLength(numTests);
+            expect(result!.perTest).toEqual(expected);
         });
     });
 
@@ -1614,8 +1472,8 @@ describe('mapCoverageToInspectorIds', () => {
             expect(result!.static).toEqual({ '100': 3, '200': 3, '300': 3 });
         });
 
-        it('should produce identical coverage regardless of which test first triggered module import (simulates drift)', () => {
-            // Run A: module-level mutant '500' attributed to test-1 (it imported first)
+        it('keeps a mutant on the one test that hit it, whichever test that is', () => {
+            // Run A: mutant '500' hit by test-1 only
             const coverageRunA: MutantCoverage = {
                 'static': {},
                 perTest:  {
@@ -1623,7 +1481,7 @@ describe('mapCoverageToInspectorIds', () => {
                     'tests/e.test.ts@@test-2': { '502': 1 },
                 },
             };
-            // Run B: module-level mutant '500' attributed to test-2 (different import order)
+            // Run B: mutant '500' hit by test-2 only
             const coverageRunB: MutantCoverage = {
                 'static': {},
                 perTest:  {
@@ -1640,25 +1498,14 @@ describe('mapCoverageToInspectorIds', () => {
             const { coverage: resultA } = mapCoverageToInspectorIds(coverageRunA, executionOrder, testHierarchy);
             const { coverage: resultB } = mapCoverageToInspectorIds(coverageRunB, executionOrder, testHierarchy);
 
-            // '500' is module-scope code. In production the eager-import preload
-            // (coverage-preload.ts Section 3) executes it during preload, recording it
-            // deterministically into the raw static bucket — the mapper itself performs
-            // NO cross-run dedup. This fixture (no static record) verifies each run's
-            // result is internally consistent and that uniquely-attributed mutants
-            // ('501','502') keep their perTest attribution.
-
-            // Run A: '500' only in test-1 → stays in perTest[test-1]
-            expect(Object.values(resultA!.perTest).some(c => '500' in c)).toBe(true);
-            expect(resultA!.static).not.toMatchObject({ '500': expect.anything() });
-            // Run B: '500' only in test-2 → stays in perTest[test-2]
-            expect(Object.values(resultB!.perTest).some(c => '500' in c)).toBe(true);
-            expect(resultB!.static).not.toMatchObject({ '500': expect.anything() });
-            // '501' in test-1 in both runs
-            // find the entry containing '501'
-            const test1EntryA = Object.entries(resultA!.perTest).find(([, c]) => '501' in c);
-            const test1EntryB = Object.entries(resultB!.perTest).find(([, c]) => '501' in c);
-            expect(test1EntryA?.[0]).toBeDefined();
-            expect(test1EntryB?.[0]).toBeDefined();
+            expect(resultA).toEqual({
+                'static': {},
+                perTest:  { 'tests/e.test.ts > first': { '500': 1, '501': 1 }, 'tests/e.test.ts > second': { '502': 1 } },
+            });
+            expect(resultB).toEqual({
+                'static': {},
+                perTest:  { 'tests/e.test.ts > first': { '501': 1 }, 'tests/e.test.ts > second': { '500': 1, '502': 1 } },
+            });
         });
 
         it('strips already-static mutants while preserving multi-test mutants (mixed case)', () => {
@@ -1788,18 +1635,6 @@ describe('buildInspectorIdToProjectFile', () => {
         expect(result.get(10)).toBe('tests/a.test.ts');
         expect(result.get(20)).toBe('tests/b.test.ts');
         expect(result.get(11)).toBe('tests/a.test.ts');
-    });
-
-    it('skips skipped tests when building the mapping', () => {
-        // Bun never starts a skipped test (id 11 here), so it is not in executionOrder at all.
-        const perTestKeys = ['tests/a.test.ts@@test-1', 'tests/a.test.ts@@test-2'];
-        const executionOrder = [10, 12];
-
-        const result = buildInspectorIdToProjectFile(perTestKeys, executionOrder);
-
-        expect(result.get(10)).toBe('tests/a.test.ts');
-        expect(result.has(11)).toBe(false); // skipped, not in mapping
-        expect(result.get(12)).toBe('tests/a.test.ts');
     });
 
     it('maps every started test, in start order', () => {

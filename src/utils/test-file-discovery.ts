@@ -245,7 +245,6 @@ async function walkTestFiles(walkRoot: string, cwd: string, logger?: Pick<Logger
             return;
         }
         // Sort entries so the walk order is deterministic even inside each directory.
-        // Stryker disable next-line MethodExpression: equivalent on macOS APFS/HFS+ — readdir already returns entries in alphabetical order; sort is a no-op here but ensures portability on Linux
         entries.sort((a, b) => a.name.localeCompare(b.name));
         for(const entry of entries) {
             // eslint-disable-next-line no-await-in-loop -- sequential walk: entries must be processed one at a time to maintain ordered results
@@ -255,10 +254,7 @@ async function walkTestFiles(walkRoot: string, cwd: string, logger?: Pick<Logger
 
     await walk(walkRoot);
 
-    // Already sorted because we sorted entries inside each directory and the
-    // recursive walk visits directories in sorted order.  An explicit top-level
-    // sort ensures stability even if the walk order ever changes.
-    // Stryker disable next-line MethodExpression: equivalent on macOS APFS/HFS+ — walk order is already alphabetical; sort is a no-op here but ensures portability on Linux
+    // The walk's order is not the order of whole paths: it lists the files of `a-sub/` before `a-sub.test.ts`.
     results.sort((a, b) => a.localeCompare(b));
     return results;
 }

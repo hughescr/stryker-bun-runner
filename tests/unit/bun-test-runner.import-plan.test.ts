@@ -1491,7 +1491,17 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
             );
         });
 
-        it('does not warn while enough remains, nor before the first run', async () => {
+        it('does not warn before another run while enough remains', async () => {
+            scanReturns(scanResult('dynamic', [], [], ['r']));
+            launches.push({ kind: 'discovery', ms: 70_000 }, { kind: 'inspected' });
+
+            await dryRun(await runner(), 300_000);
+
+            expect(runBunTests).toHaveBeenCalledTimes(2);
+            expect(logged('warn').filter(line => line.startsWith('The dry run has used'))).toEqual([]);
+        });
+
+        it('does not warn before the first run, however little remains', async () => {
             scanSpy.mockImplementation(() => {
                 clock += 200_000;
                 return Promise.resolve({ result: scanResult('dynamic', [], [], ['r']), failure: null, wallMs: 200_000 });

@@ -9,9 +9,9 @@
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from 'bun:test';
 import type { ImportScanInput } from '../../src/coverage/dry-run-plan.js';
-import { analyseOutput, instrumentationHeaderSource, printedCredit, readHandOffs, readLaunches, scanImports, tokenize, type HandOff } from '../../src/coverage/import-scan.js';
+import { analyseOutput, instrumentationHeaderSource, printedCredit, readHandOffs, readLaunches, scanImports, scanInTwoParts, tokenize, type HandOff } from '../../src/coverage/import-scan.js';
 import { instrument } from '../helpers/instrumenter.js';
 import { resetFsMocks } from '../test-preload.js';
 
@@ -1116,10 +1116,16 @@ async function project(name: string, files: Record<string, string>): Promise<str
     return dir;
 }
 
-/** The scan of the project `dir` with these files of E and roots (project-relative, every root a test file unless `extra` says otherwise), and anything else of the input. */
-const scanOf = (dir: string, eager: string[], roots: string[], extra: Partial<ImportScanInput> = {}): ReturnType<typeof scanImports> => scanImports({
-    eager: eager.map(rel => path.join(dir, rel)), roots: roots.map(rel => path.join(dir, rel)), tests: roots.map(rel => path.join(dir, rel)), always: [], tsconfig: null, projectDir: dir, ...extra,
+/** A hand-off budget no scan here comes near, so that a slow machine cannot run out of it. */
+const AMPLE_BUDGET = { wallMs: 60_000, files: 1000, ids: 100_000 };
+
+/** The input of a scan of the project `dir` with these files of E and roots (project-relative, every root a test file unless `extra` says otherwise), and anything else of the input. */
+const inputOf = (dir: string, eager: string[], roots: string[], extra: Partial<ImportScanInput> = {}): ImportScanInput => ({
+    eager: eager.map(rel => path.join(dir, rel)), roots: roots.map(rel => path.join(dir, rel)), tests: roots.map(rel => path.join(dir, rel)), always: [], tsconfig: null, projectDir: dir, handOffBudget: AMPLE_BUDGET, ...extra,
 });
+
+/** The scan of {@link inputOf}. */
+const scanOf = (...args: Parameters<typeof inputOf>): ReturnType<typeof scanImports> => scanImports(inputOf(...args));
 
 describe('scanImports: files handed to a worker or a child process', () => {
     /** The answer, the sets (project-relative) and the reasons of a scan. */
@@ -1144,6 +1150,20 @@ describe('scanImports: files handed to a worker or a child process', () => {
         expect(sets(dir, scanOf(dir, ['src/h-child.js', 'src/h-worker.js'], ['a.test.js']))).toEqual({
             answer: 'static', mandatory: [], named: [], handed: ['src/h-child.js', 'src/h-worker.js'], reasons: [],
         });
+    });
+
+    it('takes handed files within its own default budget when the input sets none', async () => {
+        const dir = await project('default-budget', {
+            'src/w.js':  'postMessage("evaluated");',
+            'a.test.js': 'test("w", () => { new Worker(new URL("./src/w.js", import.meta.url).href); });',
+        });
+        // The clock stands still: a slow machine cannot use up the default budget's time.
+        const clock = spyOn(performance, 'now').mockReturnValue(0);
+        try {
+            expect(scanOf(dir, ['src/w.js'], ['a.test.js'], { handOffBudget: undefined }).handed.map(entry => path.relative(dir, entry.file))).toEqual(['src/w.js']);
+        } finally {
+            clock.mockRestore();
+        }
     });
 
     it('takes the pool shape: a worker that project code the tests import starts, with the static imports of the worker', async () => {
@@ -1896,20 +1916,30 @@ describe('scanImports: which test files start each handed file', () => {
     });
 
     it('credits every file to every test, with a note, when the attribution runs out of time; H and the answer stay', async () => {
-        // A test file names many large modules in a literal import() of a helper: the answer (full, by bun.alwaysImport) never reads them, the attribution must.
-        const modules = Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`lib/m${index}.js`, Array.from({ length: 4000 }, (_value, line) => `export const v${line} = "${'x'.repeat(30)}";`).join('\n')]));
+        // A test file names many modules in a literal import() of a helper: the answer (full, by bun.alwaysImport) never reads them, the attribution must.
+        const modules = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`lib/m${index}.js`, `export const v = ${index};`]));
         const dir = await project('attribution-time', {
             ...modules,
             'lib/lazy.js': ['export const later = () => [', Object.keys(modules).map(file => `import("./${path.basename(file)}")`).join(', '), '];'].join(''),
             'src/w.js':    '',
             'a.test.js':   'import "./lib/lazy.js";\nnew Worker("./src/w.js");',
         });
+        // Each look at the clock costs a millisecond, and the scan looks once a file: finding what the modules
+        // hand off takes about 100 ms and is within the budget, the attribution's own walk over them is not.
+        let now = 0;
+        const clock = spyOn(performance, 'now').mockImplementation(() => {
+            now += 1;
+            return now;
+        });
+        try {
+            const result = scanOf(dir, ['src/w.js'], ['a.test.js'], { always: [path.join(dir, 'src/w.js')], handOffBudget: { wallMs: 150, files: 1000, ids: 1000 } });
 
-        const result = scanOf(dir, ['src/w.js'], ['a.test.js'], { always: [path.join(dir, 'src/w.js')], handOffBudget: { wallMs: 100, files: 1000, ids: 1000 } });
-
-        expect(result.answer).toBe('full');
-        expect(starts(dir, result)).toEqual({ files: { 'src/w.js': 'every' }, notes: ['hand-offs credited to every test: reading them took more than 100 ms'] });
-    }, 60_000);
+            expect(result.answer).toBe('full');
+            expect(starts(dir, result)).toEqual({ files: { 'src/w.js': 'every' }, notes: ['hand-offs credited to every test: reading them took more than 150 ms'] });
+        } finally {
+            clock.mockRestore();
+        }
+    });
 
     it('reads no H, as before, when the hand-off work runs past its budget', async () => {
         const dir = await project('no-time', { 'src/w.js': '', 'a.test.js': 'new Worker("./src/w.js");' });
@@ -1993,7 +2023,8 @@ describe('scanImports: the mutant ids of the handed files, and the hand-off work
         });
     });
 
-    it('discards H when the ids of a handed file cannot be read, and keeps the answer', async () => {
+    // Root may read a file of any mode.
+    it.skipIf(process.getuid?.() === 0)('discards H when the ids of a handed file cannot be read, and keeps the answer', async () => {
         const { dir } = await handingProject('unreadable', true);
         // It still resolves, as a file nobody may read.
         await chmod(path.join(dir, 'src/w.js'), 0o000);
@@ -2006,21 +2037,66 @@ describe('scanImports: the mutant ids of the handed files, and the hand-off work
         expect(result.answer).toBe('static');
     });
 
-    it('counts the hand-offs read while reading the answer\'s files against the budget, and then reads no more of them', async () => {
-        // Hand-offs in the test file itself, read while the answer is read: with no time at all, none is read past the first.
-        const dir = await project('budget-roots', {
+    describe('hand-offs in the files the answer reads', () => {
+        const rootsProject = (name: string): Promise<string> => project(name, {
             'src/w.js':  'export const w = 1;',
             'src/v.js':  'export const v = 1;',
             'a.test.js': 'import "./b.js";\nnew Worker("./src/w.js");',
             'b.js':      'new Worker("./src/v.js");',
         });
+        /** The scan of `dir` on a clock that each look moves on by `whileAnswering` ms until the answer is settled, and by `after` ms from then on. */
+        const scanOnClock = (dir: string, wallMs: number, whileAnswering: number, after: number): ReturnType<typeof scanInTwoParts> => {
+            let now = 0;
+            let step = whileAnswering;
+            const clock = spyOn(performance, 'now').mockImplementation(() => {
+                now += step;
+                return now;
+            });
+            try {
+                return scanInTwoParts(inputOf(dir, ['src/v.js', 'src/w.js'], ['a.test.js'], { handOffBudget: { ...AMPLE_BUDGET, wallMs } }), () => {
+                    step = after;
+                });
+            } finally {
+                clock.mockRestore();
+            }
+        };
 
-        const ample = scanOf(dir, ['src/v.js', 'src/w.js'], ['a.test.js']);
-        const starved = scanOf(dir, ['src/v.js', 'src/w.js'], ['a.test.js'], { handOffBudget: { wallMs: 0, files: 10, ids: 10 } });
+        it('counts the time of reading them against the budget, though none passes after the answer', async () => {
+            const dir = await rootsProject('budget-roots');
 
-        expect(ample.handed.map(entry => path.relative(dir, entry.file))).toEqual(['src/v.js', 'src/w.js']);
-        expect(starved.handed).toEqual([]);
-        expect(starved.notes).toEqual(['hand-offs not read: reading them took more than 0 ms']);
-        expect(primary(starved)).toEqual(primary(ample));
+            expect(scanOnClock(dir, 1000, 10, 0).handed).toHaveLength(2);
+            expect(scanOnClock(dir, 5, 10, 0)).toMatchObject({ handed: [], notes: ['hand-offs not read: reading them took more than 5 ms'] });
+        });
+
+        it('leaves the walk after the answer only what remains of the budget', async () => {
+            const dir = await rootsProject('budget-rest');
+
+            // Two files read and two paths resolved: 400 ms of the 1000 while answering. The walk's fourth look at the
+            // clock comes 800 ms after its start: within the whole budget, past what remains of it.
+            expect(scanOnClock(dir, 1000, 0, 200).handed).toHaveLength(2);
+            expect(scanOnClock(dir, 1000, 100, 200)).toMatchObject({ handed: [], notes: ['hand-offs not read: reading them took more than 1000 ms'] });
+        });
+
+        it('reads no more of them once the budget has run out, and gives the same answer', async () => {
+            const dir = await rootsProject('budget-stop');
+            const input = inputOf(dir, ['src/v.js', 'src/w.js'], ['a.test.js']);
+            // A hand-off that is read has its path resolved.
+            const resolve = spyOn(path, 'resolve');
+            const scripts = new Set(['./src/v.js', './src/w.js']);
+            const resolved = (): string[] => resolve.mock.calls.flatMap(args => args.filter(arg => scripts.has(arg))).toSorted((a, b) => a.localeCompare(b));
+            try {
+                const ample = scanImports(input);
+                expect(resolved()).toEqual(['./src/v.js', './src/w.js']);
+
+                resolve.mockClear();
+                const starved = scanImports({ ...input, handOffBudget: { ...AMPLE_BUDGET, wallMs: 0 } });
+                expect(resolved()).toEqual([]);
+
+                expect(ample.handed.map(entry => path.relative(dir, entry.file))).toEqual(['src/v.js', 'src/w.js']);
+                expect(primary(starved)).toEqual(primary(ample));
+            } finally {
+                resolve.mockRestore();
+            }
+        });
     });
 });

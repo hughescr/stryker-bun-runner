@@ -629,7 +629,9 @@ describe('describeUnhandledErrors', () => {
         });
 
         it('does not name an eager module for a frame that is a URL', () => {
-            expect(describeUnhandledErrors(joinLines(framed('error: x', '      at ws://127.0.0.1:1/work/src/main.tsx:1:1')), ['/work/src/main.tsx'])).not.toContain('mutate');
+            const url = 'https://h.example/work/src/main.tsx';
+
+            expect(describeUnhandledErrors(joinLines(framed('error: x', `      at ${url}:1:1`)), [url, '/work/src/main.tsx'])).not.toContain('mutate');
         });
     });
 
@@ -703,9 +705,13 @@ describe('describeUnhandledErrors', () => {
             expect(message).not.toContain('for test file');
         });
 
-        it('redacts a header file name and a module name that carry a URL', () => {
-            const message = describeUnhandledErrors(joinLines(framed(...lateCallBody('test'))), [`ws://h:1/${URL_SECRET}/m.ts`]) ?? '';
+        it('redacts a module name that carries a URL', () => {
+            // The frame's escapes hide the URL from the redaction of the block; the module's name is the decoded path.
+            const stderr = joinLines(framed('error: x', `      at file:///w/ws:%2F%2Fh:1/%62${URL_SECRET.slice(1)}/m.ts:1:1`));
 
+            const message = describeUnhandledErrors(stderr, [`/w/ws://h:1/${URL_SECRET}/m.ts`]) ?? '';
+
+            expect(message).toContain('Stack frames point at /w/ws://h:1/[redacted] (block 1).');
             expect(message).not.toContain(URL_SECRET);
         });
 

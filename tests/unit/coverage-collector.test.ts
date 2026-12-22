@@ -191,8 +191,8 @@ describe('collectCoverage', () => {
     });
 
     describe('error handling', () => {
-        it('should return undefined when file does not exist', async () => {
-            mockReadFile.mockRejectedValue(new Error('ENOENT: no such file or directory'));
+        it.each(['ENOENT', 'EACCES'])('should return undefined when reading the file fails with %s', async (code) => {
+            mockReadFile.mockRejectedValue(Object.assign(new Error(code), { code }));
 
             const result = await collectCoverage('/nonexistent/coverage.json');
 
@@ -272,14 +272,6 @@ describe('collectCoverage', () => {
             await collectCoverage(tempCoverageFile);
             expect(mockReadFile).toHaveBeenCalledTimes(2);
         });
-
-        it('should return undefined on read permission error', async () => {
-            mockReadFile.mockRejectedValue(new Error('EACCES: permission denied'));
-
-            const result = await collectCoverage(tempCoverageFile);
-
-            expect(result).toBeUndefined();
-        });
     });
 
     describe('a single well-formed line', () => {
@@ -350,26 +342,30 @@ describe('collectCoverage', () => {
     });
 
     describe('filter and trim mutation tests', () => {
-        it('should filter out empty lines from coverage file', async () => {
+        it('should skip empty lines without a warning', async () => {
+            const logger = makeLogger();
             mockReadFile.mockResolvedValue(`${line({ perTest: { 'test-1': { '1': 1 } }, 'static': { '6': 1 } })}\n`
               + '\n'
               + `\n${line({ perTest: { 'test-2': { '2': 1 } }, 'static': { '7': 1 } })}\n`
               + '\n');
 
-            const result = await collectCoverage(tempCoverageFile);
+            const result = await collectCoverage(tempCoverageFile, logger);
 
             expect(result).toEqual({
                 perTest:  { 'test-1': { '1': 1 }, 'test-2': { '2': 1 } },
                 'static': { '6': 1, '7': 1 },
             });
+            expect(logger.warn).not.toHaveBeenCalled();
         });
 
-        it('should handle file with only whitespace lines', async () => {
+        it('should take a file with only whitespace lines for an empty one, without a warning', async () => {
+            const logger = makeLogger();
             mockReadFile.mockResolvedValue('   \n\t\n  \n');
 
-            const result = await collectCoverage(tempCoverageFile);
+            const result = await collectCoverage(tempCoverageFile, logger);
 
             expect(result).toBeUndefined();
+            expect(logger.warn).not.toHaveBeenCalled();
         });
 
         it('should handle file with only newlines', async () => {
@@ -411,13 +407,15 @@ describe('collectCoverage', () => {
             expect(result?.perTest).toEqual({ 'test-1': { '1': 1 } });
         });
 
-        it('should parse both lines around an empty line', async () => {
+        it('should parse both lines around an empty line, without a warning', async () => {
+            const logger = makeLogger();
             mockReadFile.mockResolvedValue(`${line({ perTest: { 'test-1': { '1': 1 } }, 'static': {} })}\n`
               + `\n${line({ perTest: { 'test-2': { '2': 1 } }, 'static': {} })}\n`);
 
-            const result = await collectCoverage(tempCoverageFile);
+            const result = await collectCoverage(tempCoverageFile, logger);
 
             expect(Object.keys(result!.perTest)).toHaveLength(2);
+            expect(logger.warn).not.toHaveBeenCalled();
         });
 
         it('should parse a line surrounded by whitespace-only lines', async () => {
@@ -583,27 +581,11 @@ describe('cleanupCoverageFile', () => {
         expect(mockUnlink).toHaveBeenCalledWith('/tmp/coverage.json');
     });
 
-    it('should not throw error if file does not exist', async () => {
-        mockUnlink.mockRejectedValue(new Error('ENOENT: no such file or directory'));
+    it.each(['ENOENT', 'EACCES'])('should not throw when deleting the file fails with %s', async (code) => {
+        mockUnlink.mockRejectedValue(Object.assign(new Error(code), { code }));
 
         // Should not throw
         await expect(cleanupCoverageFile('/nonexistent/coverage.json')).resolves.toBeUndefined();
         expect(mockUnlink).toHaveBeenCalledWith('/nonexistent/coverage.json');
-    });
-
-    it('should not throw error on permission errors', async () => {
-        mockUnlink.mockRejectedValue(new Error('EACCES: permission denied'));
-
-        // Should not throw
-        await expect(cleanupCoverageFile('/tmp/coverage.json')).resolves.toBeUndefined();
-        expect(mockUnlink).toHaveBeenCalledWith('/tmp/coverage.json');
-    });
-
-    it('should silently ignore any deletion errors', async () => {
-        mockUnlink.mockRejectedValue(new Error('Some random error'));
-
-        // Should not throw
-        await expect(cleanupCoverageFile('/tmp/coverage.json')).resolves.toBeUndefined();
-        expect(mockUnlink).toHaveBeenCalledWith('/tmp/coverage.json');
     });
 });

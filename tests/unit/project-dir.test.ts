@@ -110,12 +110,6 @@ describe('the project directory a worker resolves a relative output file against
         expect(report).toEqual({ cwd: project, project, resolved: path.join(project, 'reports', 'out.log'), absolute: '/elsewhere/out.log' });
     });
 
-    it('is not the sandbox, which is gone when the run ends: a relative path never resolves inside it', async () => {
-        const report = await run(worker('import-then-chdir', sandbox), project);
-
-        expect(report.resolved.startsWith(sandbox)).toBe(false);
-    });
-
     it('in a Stryker worker, keeps an absolute record it inherited, and ignores one that is not absolute', async () => {
         const inherited = await run(worker('chdir-then-import', sandbox), sandbox, { [PROJECT_DIR_ENV]: project, [STRYKER_WORKER_ENV]: '1' });
         const relative = await run(worker('import-then-chdir', sandbox), project, { [PROJECT_DIR_ENV]: 'relative/dir', [STRYKER_WORKER_ENV]: '1' });

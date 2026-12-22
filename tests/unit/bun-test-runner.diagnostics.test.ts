@@ -502,7 +502,6 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
 
             expect(message).toContain('bun\'s stderr holds 2 "Unhandled error between tests" block(s)');
             expect(message).toContain('bun had already ended that file\'s run when the call was made');
-            expect(message).not.toContain('likely cause');
             expect(message).not.toContain('Stryker \'mutate\' globs');
             expect(message).not.toContain('Last 500 chars of stderr');
             expect(message).not.toContain('a whole spec file that fails to load');

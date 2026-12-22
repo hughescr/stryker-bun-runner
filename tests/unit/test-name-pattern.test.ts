@@ -131,7 +131,7 @@ describe('buildTestNamePattern', () => {
         const id = `tests/meta.test.ts > ${specialCharsName}`;
         const pattern = buildTestNamePattern([id]);
 
-        expect(pattern).toBeDefined();
+        expect(pattern).toBe(String.raw`^(?:a \. \* \+ \? \^ \$ \{ \} \( \) \| \[ \] \\ \/ b)$`);
 
         // The regex constructed from the pattern must match the original unescaped name
         // when applied via new RegExp — proving the escaping is correct.

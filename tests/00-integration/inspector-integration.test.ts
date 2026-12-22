@@ -79,27 +79,16 @@ function createCapturingLogger(): { logger: Logger, logs: string[] } {
 
 describe('Inspector Integration', () => {
     let tempDir: string;
+    let originalCwd: string;
     let testFilePath: string;
     let gtTestFilePath: string;
     let gapBleedTestFilePath: string;
     let cleanTwoTestFilePath: string;
-    let originalForceColor: string | undefined;
 
     beforeAll(async () => {
-        // The real-spawn harness below inherits process.env (process-runner.ts spreads
-        // process.env into the child's env). If FORCE_COLOR is set, bun colorizes piped
-        // stderr/stdout and process-runner's inspector-URL regex (no ANSI tolerance) fails
-        // to find "Listening: ws://...", so dryRun errors out before mutantRun is ever
-        // exercised. Deletion (not override) is required: bun treats a set-but-empty
-        // FORCE_COLOR as forcing color, and NO_COLOR=1 does not override it (verified live,
-        // bun 1.3.14). Restored in afterAll so later test files in the same bun process
-        // aren't affected.
-        originalForceColor = process.env.FORCE_COLOR;
-        delete process.env.FORCE_COLOR;
-
         // Create temp directory with a simple test file
-        tempDir = path.join(tmpdir(), `inspector-test-${Date.now()}`);
-        await fsPromises.mkdir(tempDir, { recursive: true });
+        // Resolved (macOS: /var -> /private/var), as process.cwd() reports it.
+        tempDir = await fsPromises.realpath(await fsPromises.mkdtemp(path.join(tmpdir(), 'inspector-integration-')));
 
         testFilePath = path.join(tempDir, 'example.test.ts');
         await fsPromises.writeFile(testFilePath, `
@@ -186,19 +175,36 @@ describe('Inspector Integration', () => {
 
         // Companion clean fixture (no describe-level beforeAll, no async work between
         // tests) to assert the gap-window check produces NO lateHits / warning on an
-        // ordinary two-test file — i.e. no false positive.
+        // ordinary two-test file — i.e. no false positive. It records coverage at module
+        // load and in each test, so there are hits that could be misreported as bleed.
         cleanTwoTestFilePath = path.join(tempDir, 'gap-clean.test.ts');
         await fsPromises.writeFile(cleanTwoTestFilePath, `
       import { test, expect } from 'bun:test';
 
+      const ns = (globalThis as any).__stryker__;
+      const hit = (id: string) => {
+        const coverage = ns.mutantCoverage;
+        const bucket = ns.currentTestId ? (coverage.perTest[ns.currentTestId] ??= {}) : coverage.static;
+        bucket[id] = (bucket[id] ?? 0) + 1;
+      };
+      hit('999002');
+
       test('clean test one', () => {
+        hit('999003');
         expect(true).toBe(true);
       });
 
       test('clean test two', () => {
+        hit('999004');
         expect(true).toBe(true);
       });
     `);
+        // The fixture directory is the project: the runner's run directory is keyed by the cwd, so two
+        // runs of this repo's tests from one shell must not share one (each would delete the other's).
+        // It has no bunfig, so the children also run without this repo's `randomize = true`: the
+        // gap-bleed fixture needs its tests in file order.
+        originalCwd = process.cwd();
+        process.chdir(tempDir);
     });
 
     afterEach(() => {
@@ -212,17 +218,11 @@ describe('Inspector Integration', () => {
     });
 
     afterAll(async () => {
-        // Restore FORCE_COLOR so later test files running in the same bun process
-        // (bun test loads all matched files into one process) see the original env.
-        // Done before the awaits below (no shared-state race across them).
-        if(originalForceColor !== undefined) {
-            process.env.FORCE_COLOR = originalForceColor;
-        }
-
-        await fsPromises.rm(tempDir, { recursive: true, force: true });
-        // Clean up the run's private temp directory (and the dryRun registry the runner
-        // leaves in it), resolved exactly as the runner resolves it for this process.
+        // The run's private temp directory (and the dryRun registry the runner leaves in it)
+        // is keyed by the cwd: remove it while still there.
         await fsPromises.rm(await resolveRunTempDir(), { recursive: true, force: true });
+        process.chdir(originalCwd);
+        await fsPromises.rm(tempDir, { recursive: true, force: true });
         // The fixture writes in beforeAll and the private-dir lookup go through the shared fs mocks.
         resetAllMocks();
     });
@@ -261,18 +261,12 @@ describe('Inspector Integration', () => {
             throw new Error('Expected complete status');
         }
 
-        expect(result.tests).toBeDefined();
-        expect(result.tests.length).toBeGreaterThan(0);
-
-        // Check that test names are proper (not counter-based)
-        const testNames = result.tests.map((t: { name: string }) => t.name);
-
-        // Should have hierarchical names like "Math operations > addition works"
-        // NOT counter-based names like "test-1", "test-2"
-        const hasProperNames = testNames.some((name: string) =>
-            name.includes('>') || name.includes('addition') || name.includes('standalone')
-        );
-        expect(hasProperNames).toBe(true);
+        // Full hierarchical names, not counter-based ones like "test-1".
+        expect(result.tests.map(t => t.name)).toEqual([
+            'example.test.ts > Math operations > addition works',
+            'example.test.ts > Math operations > subtraction works',
+            'example.test.ts > standalone test',
+        ]);
     }, 60_000); // 60 second timeout
 
     test('runs a test whose title contains a literal " > " under mutantRun testFilter', async () => {
@@ -324,18 +318,13 @@ describe('Inspector Integration', () => {
             console.error('Logs:', logs.join('\n'));
         }
 
-        // Today (pre-fix): buildTestNamePattern collapses the literal " > " in the title
-        // to a single space, the resulting pattern matches zero tests, bun exits 1, and
-        // mutantRun misreports this as Killed with killedBy: ['unknown'] instead of
-        // Survived — see TEST-NAME-PATTERN-BUG.md defect 1 (and its defect-2 false-Killed
-        // edge, since this goes through the same exit!==0 path).
-        expect(result.status).toBe(MutantRunStatus.Survived);
-        if(result.status === MutantRunStatus.Survived) {
-            expect(result.nrOfTests).toBeGreaterThanOrEqual(1);
-        }
+        // Only the filtered test ran. A pattern that lost the title's own " > " would match no test,
+        // and the retry with the full suite would also survive, but with both tests of the file.
+        expect(result).toEqual({ status: MutantRunStatus.Survived, nrOfTests: 1 });
+        expect(logs.some(line => line.includes('matched 0 tests'))).toBe(false);
     }, 60_000);
 
-    test('never reports Killed when the pattern matches zero tests', async () => {
+    test('retries with the full suite, and reports no kill, when the pattern matches zero tests', async () => {
         const { logger: mockLogger, logs } = createCapturingLogger();
 
         const runner = new BunTestRunner(mockLogger, {
@@ -364,35 +353,17 @@ describe('Inspector Integration', () => {
 
         await runner.dispose();
 
-        if(result.status === MutantRunStatus.Killed) {
-            console.error('MutantRun unexpectedly Killed:', JSON.stringify(result, null, 2));
+        if(result.status !== MutantRunStatus.Survived) {
+            console.error('MutantRun result:', JSON.stringify(result, null, 2));
             console.error('Logs:', logs.join('\n'));
         }
 
-        // Today (pre-fix): a zero-match --test-name-pattern makes bun exit 1 with no
-        // parsed failures, and mutantRun's exitCode!==0 branch misreports this as
-        // Killed with killedBy: ['unknown'] — see TEST-NAME-PATTERN-BUG.md defect 2.
-        // Post-fix (Stage 5): the runner retries once with the full suite and this
-        // becomes a genuine Survived, with a warn log naming the zero-match retry.
-        expect(result.status).not.toBe(MutantRunStatus.Killed);
-        expect(logs.some(line => line.includes('matched 0 tests'))).toBe(true);
+        // bun exits 1 when --test-name-pattern matches no test. That is no kill: the runner
+        // retries once with the full suite, whose two tests pass, so the mutant survives.
+        expect(result).toEqual({ status: MutantRunStatus.Survived, nrOfTests: 2 });
+        expect(logs.some(line => line.includes('retrying once with the full suite'))).toBe(true);
     }, 60_000);
 
-    // Both tests below pin `bunArgs: ['--seed=0']`. This repo's own bunfig.toml sets
-    // `randomize = true`, and bunfig-sanitizer.ts's SAFE_TEST_KEYS deliberately forwards
-    // `randomize` (and `seed`, if set) from the project bunfig into the sanitized bunfig
-    // used for spawned child `bun test` processes — including the ones these two tests
-    // spawn via BunTestRunner. Verified empirically: WITHOUT pinning a seed, bun
-    // randomizes the relative execution order of the two top-level sibling items in
-    // gap-bleed.test.ts (the root `test` and the sibling `describe` block), which flips
-    // whether the describe's beforeAll lands in the gap window after the root test's
-    // afterEach (as intended) or runs first, before there's any "previous test" for the
-    // gap-window check to attribute a bleed to — making the bleed warning fire only
-    // ~50% of the time. `--seed=0` was verified (20/20 runs) to consistently order the
-    // root test first; several other fixed seeds work too, but plenty of others (e.g.
-    // 42) consistently give the opposite order instead — so a fixed seed makes the run
-    // deterministic, but does not by itself guarantee our intended order without
-    // checking. Do not remove this without re-verifying determinism (see task notes).
     test('detects a coverage-bleed hit that lands in the gap window between two tests (backlog item 2)', async () => {
         const { logger: mockLogger, logs } = createCapturingLogger();
 
@@ -403,7 +374,6 @@ describe('Inspector Integration', () => {
                 inspectorTimeout: 30_000,
                 maxSpawnDepth:    2,  // this suite legitimately drives the runner: under Stryker it is itself a depth-1 run, so its own spawns land at depth 2
                 testFiles:        [gapBleedTestFilePath],
-                bunArgs:          ['--seed=0'],
             },
             testRunner: { name: 'bun' },
         } as unknown as StrykerOptions);
@@ -440,7 +410,6 @@ describe('Inspector Integration', () => {
                 inspectorTimeout: 30_000,
                 maxSpawnDepth:    2,  // this suite legitimately drives the runner: under Stryker it is itself a depth-1 run, so its own spawns land at depth 2
                 testFiles:        [cleanTwoTestFilePath],
-                bunArgs:          ['--seed=0'],
             },
             testRunner: { name: 'bun' },
         } as unknown as StrykerOptions);
@@ -454,6 +423,14 @@ describe('Inspector Integration', () => {
             console.error('Logs:', logs.join('\n'));
         }
         expect(result.status).toBe(DryRunStatus.Complete);
+        // The fixture's coverage did arrive, and none of it was taken for bleed.
+        expect(result.status === DryRunStatus.Complete && result.mutantCoverage).toEqual({
+            'static': { '999002': 1 },
+            perTest:  {
+                'gap-clean.test.ts > clean test one': { '999003': 1 },
+                'gap-clean.test.ts > clean test two': { '999004': 1 },
+            },
+        });
         expect(logs.some(line => line.includes('mutant coverage was recorded between tests'))).toBe(false);
     }, 60_000);
 

@@ -987,7 +987,7 @@ describe('BunTestRunner killedBy for a test file that failed to load', () => {
                 expect(unattributedWarns()).toHaveLength(1);
             });
 
-            it('credits nothing for a block with no header since the block before it', async () => {
+            it('credits only the file a header names, beside a later block with no header', async () => {
                 const runner = await workerWith([ALPHA, BETA]);
                 mutantOutcomes = [runOutput([...loadFailure(BETA), ...loadFailure(undefined)], 2)];
 

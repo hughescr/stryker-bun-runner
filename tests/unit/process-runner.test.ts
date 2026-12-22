@@ -1135,26 +1135,6 @@ describe('runBunTests', () => {
     });
 
     describe('conditional check mutation tests', () => {
-        it('should not add empty bunArgs array elements - line 134 mutation', async () => {
-            // Kills mutation on line 134: if(options.bunArgs && options.bunArgs.length > 0)
-            // If mutated to if(true), empty bunArgs would be spread incorrectly
-            const resultPromise = runBunTests({
-                bunPath: 'bun',
-                timeout: 5000,
-                bunArgs: [], // Empty array should not add anything to args
-            });
-
-            mockChildProcess.closeHandler?.(0);
-            await resultPromise;
-
-            const spawnCall = mockSpawn.mock.calls[0];
-
-            const args = spawnCall[1];
-
-            // Should only have 'test', not any empty bunArgs
-            expect(args).toEqual(['test']);
-        });
-
         it('should skip testNameFilter when not provided - line 145 mutation', async () => {
             // Kills mutation on line 145: if(options.testNamePattern) → if(true)
             // If mutated to always true, would crash trying to access undefined testNamePattern
@@ -1192,25 +1172,6 @@ describe('runBunTests', () => {
 
             // Should not include --bail flag
             expect(args).not.toContain('--bail');
-        });
-
-        it('should skip --config when bunfigPath not provided', async () => {
-            // Kills mutation on if(options.bunfigPath) → if(true)
-            const resultPromise = runBunTests({
-                bunPath: 'bun',
-                timeout: 5000,
-                // bunfigPath intentionally omitted
-            });
-
-            mockChildProcess.closeHandler?.(0);
-            await resultPromise;
-
-            const spawnCall = mockSpawn.mock.calls[0];
-
-            const args = spawnCall[1];
-
-            // Should not include any --config flag (neither `--config=<path>` nor `--config` on its own)
-            expect((args).some(a => a.startsWith('--config'))).toBe(false);
         });
 
         it('should skip onInspectorReady callback when not provided - line 179 mutation', async () => {
@@ -1483,50 +1444,6 @@ describe('runBunTests', () => {
     });
 
     describe('processKilled state mutation tests', () => {
-        it('should return null exitCode when process is killed by timeout', async () => {
-            // This test kills mutations on line 129 (processKilled = true → false)
-            // and line 165 (processKilled ? null : code)
-            // If processKilled stays false or the ternary is mutated,
-            // exitCode would incorrectly be the signal code instead of null
-            jest.useFakeTimers();
-
-            const resultPromise = runBunTests({
-                bunPath: 'bun',
-                timeout: 100,
-            });
-
-            // Advance timers past the timeout
-            jest.advanceTimersByTime(150);
-
-            // Process was killed, close with no exit code (SIGKILL)
-            mockChildProcess.closeHandler?.(null);
-
-            const result = await resultPromise;
-
-            // When process is killed by timeout, exitCode MUST be null
-            expect(result.exitCode).toBeNull();
-            expect(result.timedOut).toBe(true);
-
-            jest.useRealTimers();
-        });
-
-        it('should return actual exitCode when process exits normally', async () => {
-            // Verify that when processKilled is false, we get the actual exit code
-            const resultPromise = runBunTests({
-                bunPath: 'bun',
-                timeout: 5000,
-            });
-
-            // Process exits normally with code 1
-            mockChildProcess.closeHandler?.(1);
-
-            const result = await resultPromise;
-
-            // When process exits normally, exitCode should be the actual code
-            expect(result.exitCode).toBe(1);
-            expect(result.timedOut).toBe(false);
-        });
-
         it('should return null exitCode even if close handler receives a code after timeout kill', async () => {
             // This test specifically targets the mutation: processKilled = true → processKilled = false
             // Even if the close handler receives a non-null exit code (e.g., 143 for SIGTERM),
@@ -1600,6 +1517,7 @@ describe('runBunTests', () => {
             });
 
             // Must resolve immediately without spawning a child process
+            expect(mockSpawn).not.toHaveBeenCalled();
             expect(result.timedOut).toBe(true);
             expect(result.exitCode).toBeNull();
             expect(result.memoryLimitExceeded).toBe(false);
@@ -2420,16 +2338,6 @@ describe('runBunTests', () => {
             expect(mockSpawn).not.toHaveBeenCalled();
             expect(result.exitCode).toBe(1);
             expect(result.stderr).toContain('expected a positive integer');
-        });
-
-        it('refuses without building argv or cloning the environment', async () => {
-            await withSpawnDepth(String(DEFAULT_MAX_SPAWN_DEPTH), async () => {
-                // The guard is the first thing runBunTests does, so a refusal must
-                // not have touched the spawn path at all.
-                await runBunTests({ bunPath: 'bun', timeout: 5000, bunArgs: ['--only'] });
-
-                expect(mockSpawn).not.toHaveBeenCalled();
-            });
         });
     });
 

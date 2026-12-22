@@ -255,7 +255,7 @@ describe('DrainHandshake', () => {
         });
 
         it('adds the counts of every request so far: a later file\'s starts do not stand in for this one\'s', async () => {
-            // File 1 ran two tests; file 2 runs one. Two starts are already in, but they were file 1's.
+            // File 1 ran two tests; file 2 runs two. Two starts are already in, but they were file 1's.
             harness.found(1);
             harness.found(2);
             harness.start(1);
@@ -263,12 +263,15 @@ describe('DrainHandshake', () => {
             harness.start(2);
             harness.end(2);
             await firstRequestAcknowledged(2);
-            const settled = drain.handle({ startedTests: 1 });
+            const settled = drain.handle({ startedTests: 2 });
             harness.found(3);
-            // A test found, not yet started, would already be ended if the window were all it took: it is not.
-            expect(await isPending(settled)).toBe(true);
             harness.start(3);
             harness.end(3);
+            // Three starts are in, more than this request's own two, and every test found has ended: only the sum, four, is still short.
+            expect(await isPending(settled)).toBe(true);
+            harness.found(4);
+            harness.start(4);
+            harness.end(4);
             await settled;
 
             expect(drain.settlements).toEqual(['ack', 'events']);
@@ -439,27 +442,6 @@ describe('DrainHandshake', () => {
 
             expect(reads).toBe(0);
             expect(drain.settlements).toEqual(['ack', 'events', 'silence']);
-        });
-
-        it('stops listening to the events once settled', async () => {
-            await firstRequestAcknowledged(0);
-            harness.found(1);
-            harness.end(1, 'skip');
-            await drain.handle({ startedTests: 0 });
-            const pendingWait = drain.handle({ startedTests: 1 });
-            harness.found(2);
-            harness.start(2);
-            harness.end(2);
-            await pendingWait;
-            const settlements = [...drain.settlements];
-
-            // Later events and a close change nothing.
-            harness.found(3);
-            harness.socket.close();
-            await Promise.resolve();
-
-            expect(drain.settlements).toEqual(settlements);
-            expect(settlements).toEqual(['ack', 'events', 'events']);
         });
     });
 

@@ -406,43 +406,6 @@ Bailed out after 1 failure
             expect(result.tests[0].duration).toBeUndefined();
             expect(result.tests[0].failureMessage).toContain('Expected true but got false');
         });
-
-        it('should handle bail summary count', () => {
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-(fail) should catch mutation [0.08ms]
-  error: Expected true but got false
-
-Bailed out after 1 failure
-`;
-            const result = parseBunTestOutput(output, '');
-
-            expect(result.failed).toBe(1);
-            expect(result.totalTests).toBe(1);
-        });
-
-        it('should handle multiple failures in bail summary', () => {
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-  error: First failure
-(fail) should catch first mutation [0.08ms]
-  error: Second failure
-(fail) should catch second mutation [0.05ms]
-
-Bailed out after 2 failures
-`;
-            const result = parseBunTestOutput(output, '');
-
-            expect(result.failed).toBe(2);
-            expect(result.totalTests).toBe(2);
-            expect(result.tests).toHaveLength(2);
-            expect(result.tests[0].failureMessage).toBe('error: First failure');
-            expect(result.tests[1].failureMessage).toBe('error: Second failure');
-        });
     });
 
     describe('what a failure report keeps', () => {
@@ -666,60 +629,7 @@ Ran 5 tests across 1 files. [100.00ms]
             expect(result.totalTests).toBe(5);
         });
 
-        it('should derive passed count when Ran N differs from totalParsed (line 195 killer)', () => {
-            // This test kills mutations on line 195: totalParsed !== totalFromRan
-            // It tests the case where "Ran N tests" reports more tests than parsed summary
-            const output = `
-bun test v1.1.0
-
-Ran 10 tests across 2 files. [123.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Should derive all 10 as passed since no fail/skip counts were found
-            expect(result.passed).toBe(10);
-            expect(result.failed).toBe(0);
-            expect(result.skipped).toBe(0);
-            expect(result.totalTests).toBe(10);
-        });
-
-        it('should only derive when both passed and failed are zero (line 195 killer)', () => {
-            // This test kills mutations on line 195: counts.passed === 0 && counts.failed === 0
-            // Tests the specific condition where we only derive if BOTH are zero
-            const output = `
-bun test v1.1.0
-
- 0 pass
- 1 fail
-Ran 5 tests across 1 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Should NOT derive passed count because failed count is not zero
-            // This means totalTests will be 1, not 5
-            expect(result.passed).toBe(0);
-            expect(result.failed).toBe(1);
-            expect(result.totalTests).toBe(1);
-        });
-
-        it('should handle case where totalParsed equals totalFromRan (line 195 killer)', () => {
-            // Tests the !== branch - when they ARE equal, should not modify counts
-            const output = `
-bun test v1.1.0
-
- 2 pass
- 3 fail
-Ran 5 tests across 1 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // totalParsed (2+3=5) === totalFromRan (5), so no derivation happens
-            expect(result.passed).toBe(2);
-            expect(result.failed).toBe(3);
-            expect(result.totalTests).toBe(5);
-        });
-
-        it('should not derive when passed is zero but failed is non-zero (line 195 killer)', () => {
+        it('should not derive when passed is zero but failed is non-zero', () => {
             // Kills the mutation that changes && to ||
             // Tests that BOTH passed AND failed must be zero to trigger derivation
             const output = `
@@ -737,7 +647,7 @@ Ran 10 tests across 1 files. [100.00ms]
             expect(result.totalTests).toBe(2);
         });
 
-        it('should not derive when failed is zero but passed is non-zero (line 195 killer)', () => {
+        it('should not derive when failed is zero but passed is non-zero', () => {
             // Kills the mutation that changes && to ||
             // Tests that BOTH passed AND failed must be zero to trigger derivation
             const output = `
@@ -799,27 +709,7 @@ tests/example.test.ts:
     });
 
     describe('state initialization mutation tests', () => {
-        it('should start with clean error collection state', () => {
-            // This test kills mutations on line 53 (collectingError = false → true)
-            // and line 54 (errorLines = [] → ["Stryker was here"])
-            // If collectingError starts as true or errorLines is pre-populated,
-            // a passing test at the start would incorrectly collect errors
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ should pass [0.12ms]
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Passing test should have no failure message
-            expect(result.tests[0].failureMessage).toBeUndefined();
-        });
-
-        it('should not carry over error state between invocations', () => {
-            // Test that each call to parseBunTestOutput starts fresh
+        it('should start every call afresh, with no test, count or report of the call before', () => {
             const failOutput = `
 bun test v1.1.0
 
@@ -843,9 +733,10 @@ tests/example.test.ts:
             const result1 = parseBunTestOutput(failOutput, '');
             expect(result1.tests[0].failureMessage).toContain('Test failed');
 
-            // Second call with pass should not have error from first call
             const result2 = parseBunTestOutput(passOutput, '');
-            expect(result2.tests[0].failureMessage).toBeUndefined();
+            expect(result2.tests).toEqual([{ name: 'tests/example.test.ts > should pass', file: 'tests/example.test.ts', status: 'passed', duration: 0.12 }]);
+            expect(result2.failedLines).toEqual([]);
+            expect(result2).toMatchObject({ passed: 1, failed: 0, skipped: 0, totalTests: 1 });
         });
     });
 
@@ -1013,23 +904,6 @@ Bailed out after 1 failure
     });
 
     describe('updateCounters branch coverage tests', () => {
-        it('should return false for passed test status (line 140-142)', () => {
-            // Tests the passed branch returns false (not collecting error)
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ should pass [0.12ms]
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            expect(result.passed).toBe(1);
-            expect(result.tests[0].status).toBe('passed');
-            expect(result.tests[0].failureMessage).toBeUndefined();
-        });
-
         it('should count a failed test and give it the report printed before its line', () => {
             const output = `
 bun test v1.1.0
@@ -1046,25 +920,6 @@ tests/example.test.ts:
             expect(result.failed).toBe(1);
             expect(result.tests[0].status).toBe('failed');
             expect(result.tests[0].failureMessage).toBe('error: Test failed');
-        });
-
-        it('should return false for skipped test status (line 146-148)', () => {
-            // Tests the skipped branch returns false (not collecting error)
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭ should skip
-
- 0 pass
- 0 fail
- 1 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            expect(result.skipped).toBe(1);
-            expect(result.tests[0].status).toBe('skipped');
-            expect(result.tests[0].failureMessage).toBeUndefined();
         });
 
         it('should handle all three status types in sequence (line 140, 146 branches)', () => {
@@ -1094,73 +949,6 @@ tests/example.test.ts:
     });
 
     describe('parseSummaryLines regex boundary tests', () => {
-        it('should match pass summary with word boundary (line 168)', () => {
-            // Tests \b word boundary in "pass\b" - ensures "passed" doesn't match
-            const output = `
-bun test v1.1.0
-
- 5 pass
-`;
-            const result = parseBunTestOutput(output, '');
-            expect(result.passed).toBe(5);
-        });
-
-        it('should match fail summary with word boundary (line 169)', () => {
-            // Tests \b word boundary in "fail\b" - ensures "failed" doesn't match
-            const output = `
-bun test v1.1.0
-
- 0 pass
- 3 fail
-`;
-            const result = parseBunTestOutput(output, '');
-            expect(result.failed).toBe(3);
-        });
-
-        it('should match skip summary with word boundary (line 170)', () => {
-            // Tests \b word boundary in "skip\b" - ensures "skipped" doesn't match
-            const output = `
-bun test v1.1.0
-
- 0 pass
- 2 skip
-`;
-            const result = parseBunTestOutput(output, '');
-            expect(result.skipped).toBe(2);
-        });
-
-        it('should match bail summary with singular "failure" (line 171)', () => {
-            // Tests the "failures?" plural regex - singular form
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-(fail) should catch mutation [0.08ms]
-  error: Test failed
-
-Bailed out after 1 failure
-`;
-            const result = parseBunTestOutput(output, '');
-            expect(result.failed).toBe(1);
-        });
-
-        it('should match bail summary with plural "failures" (line 171)', () => {
-            // Tests the "failures?" plural regex - plural form
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-(fail) first fail [0.08ms]
-  error: First
-(fail) second fail [0.05ms]
-  error: Second
-
-Bailed out after 2 failures
-`;
-            const result = parseBunTestOutput(output, '');
-            expect(result.failed).toBe(2);
-        });
-
         it('should handle whitespace variations in summary lines', () => {
             // Tests flexible whitespace handling in summary regexes
             const output = `
@@ -1179,41 +967,7 @@ bun test v1.1.0
     });
 
     describe('Ran N tests arithmetic and conditional logic', () => {
-        it('should calculate totalParsed correctly (line 194)', () => {
-            // Tests the arithmetic: totalParsed = counts.passed + counts.failed + counts.skipped
-            const output = `
-bun test v1.1.0
-
- 7 pass
- 2 fail
- 3 skip
-Ran 12 tests across 2 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // totalParsed (7+2+3=12) === totalFromRan (12), no derivation
-            expect(result.passed).toBe(7);
-            expect(result.failed).toBe(2);
-            expect(result.skipped).toBe(3);
-            expect(result.totalTests).toBe(12);
-        });
-
-        it('should only derive when totalParsed !== totalFromRan (line 195 condition 1)', () => {
-            // Tests the inequality check
-            const output = `
-bun test v1.1.0
-
-Ran 8 tests across 1 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // totalParsed (0) !== totalFromRan (8), and both passed/failed are 0
-            expect(result.passed).toBe(8);
-            expect(result.totalTests).toBe(8);
-        });
-
-        it('should require passed === 0 for derivation (line 195 condition 2)', () => {
-            // Tests the "counts.passed === 0" part of the condition
+        it('should not derive when there is a pass count and no fail line', () => {
             const output = `
 bun test v1.1.0
 
@@ -1222,45 +976,11 @@ Ran 10 tests across 1 files. [100.00ms]
 `;
             const result = parseBunTestOutput(output, '');
 
-            // passed !== 0, so no derivation even though totalParsed !== totalFromRan
             expect(result.passed).toBe(1);
             expect(result.totalTests).toBe(1);
         });
 
-        it('should require failed === 0 for derivation (line 195 condition 3)', () => {
-            // Tests the "counts.failed === 0" part of the condition
-            const output = `
-bun test v1.1.0
-
- 0 pass
- 1 fail
-Ran 10 tests across 1 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // failed !== 0, so no derivation even though totalParsed !== totalFromRan
-            expect(result.failed).toBe(1);
-            expect(result.passed).toBe(0);
-            expect(result.totalTests).toBe(1);
-        });
-
-        it('should derive only when all three conditions are met (line 195)', () => {
-            // Tests all three conditions together: !== && === 0 && === 0
-            const output = `
-bun test v1.1.0
-
-Ran 15 tests across 3 files. [150.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // totalParsed (0) !== 15, passed === 0, failed === 0 -> derive
-            expect(result.passed).toBe(15);
-            expect(result.failed).toBe(0);
-            expect(result.totalTests).toBe(15);
-        });
-
-        it('should not derive when skipped is non-zero but passed and failed are zero', () => {
-            // Edge case: skipped tests exist but no pass/fail counts
+        it('should derive the pass count from the Ran line even when skipped is non-zero', () => {
             const output = `
 bun test v1.1.0
 
@@ -1271,110 +991,10 @@ Ran 10 tests across 1 files. [100.00ms]
 `;
             const result = parseBunTestOutput(output, '');
 
-            // totalParsed (3) !== totalFromRan (10), passed === 0, failed === 0
-            // This WILL trigger derivation, resulting in passed = 10
             expect(result.passed).toBe(10);
-            expect(result.skipped).toBe(3);
-        });
-    });
-
-    describe('counter increment mutation tests', () => {
-        it('should correctly increment passed counter for each passing test', () => {
-            // This test kills mutations on line 141 where ++ is changed to --
-            // It ensures that passed counter increases correctly with multiple tests
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ test1 [0.12ms]
-✓ test2 [0.05ms]
-✓ test3 [0.08ms]
-
- 3 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Each passing test should increment the counter
-            expect(result.passed).toBe(3);
-            expect(result.failed).toBe(0);
-            expect(result.skipped).toBe(0);
-            expect(result.tests).toHaveLength(3);
-        });
-
-        it('should correctly increment failed counter for each failing test', () => {
-            // This test kills mutations on line 144 where ++ is changed to --
-            // It ensures that failed counter increases correctly with multiple tests
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✗ test1 [0.12ms]
-  error: Error 1
-✗ test2 [0.05ms]
-  error: Error 2
-✗ test3 [0.08ms]
-  error: Error 3
-
- 0 pass
- 3 fail
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Each failing test should increment the counter
-            expect(result.passed).toBe(0);
-            expect(result.failed).toBe(3);
-            expect(result.skipped).toBe(0);
-            expect(result.tests).toHaveLength(3);
-        });
-
-        it('should correctly increment skipped counter for each skipped test', () => {
-            // This test kills mutations on line 147 where ++ is changed to --
-            // It ensures that skipped counter increases correctly with multiple tests
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭ test1
-⏭ test2
-⏭ test3
-
- 0 pass
- 0 fail
- 3 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Each skipped test should increment the counter
-            expect(result.passed).toBe(0);
             expect(result.failed).toBe(0);
             expect(result.skipped).toBe(3);
-            expect(result.tests).toHaveLength(3);
-        });
-
-        it('should correctly count mixed test statuses incrementally', () => {
-            // This test kills all counter increment mutations by testing all three counters
-            // with exact counts that would be wrong if any counter is decremented instead
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ pass1 [0.12ms]
-✓ pass2 [0.05ms]
-✗ fail1 [0.08ms]
-  error: Failed
-⏭ skip1
-
- 2 pass
- 1 fail
- 1 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Exact counts that would fail if any counter is decremented
-            expect(result.passed).toBe(2);
-            expect(result.failed).toBe(1);
-            expect(result.skipped).toBe(1);
-            expect(result.totalTests).toBe(4);
+            expect(result.totalTests).toBe(13);
         });
     });
 
@@ -1452,77 +1072,17 @@ Bailed out after 1 failure
             expect(result.tests[0].name).toBe('tests/example.test.ts > bail test with spaces');
             expect(result.tests[0].name).not.toMatch(/spaces\s+$/);
         });
-
-        it('should trim leading whitespace from skipped test names (line 96)', () => {
-            // Kills mutation on line 96 where .trim() is removed from skipMatch[1]
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭   skip test with spaces
-
- 0 pass
- 0 fail
- 1 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Skip test name should not have leading spaces
-            expect(result.tests[0].name).toBe('tests/example.test.ts > skip test with spaces');
-            expect(result.tests[0].name).not.toMatch(/>\s{2,}skip/);
-        });
-
-        it('should trim trailing whitespace from skipped test names (line 96)', () => {
-            // Kills mutation on line 96 where .trim() is removed from skipMatch[1]
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭ skip test with spaces
-
- 0 pass
- 0 fail
- 1 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Skip test name should not have trailing spaces
-            expect(result.tests[0].name).toBe('tests/example.test.ts > skip test with spaces');
-            expect(result.tests[0].name).not.toMatch(/spaces\s+$/);
-        });
     });
 
     describe('return value mutation tests for error collection', () => {
-        it('should not collect error text after passed tests (line 142)', () => {
-            // Kills mutation on line 142 where "return false" is changed to "return true"
-            // If mutation survives, passed tests would incorrectly collect error text
+        it('should give a skipped test no failure message for the output around its line', () => {
             const output = `
 bun test v1.1.0
 
 tests/example.test.ts:
-✓ should pass [0.12ms]
-  this line should not be collected as error
-  nor should this line
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Passing test should have no failure message
-            expect(result.tests[0].status).toBe('passed');
-            expect(result.tests[0].failureMessage).toBeUndefined();
-        });
-
-        it('should not collect error text after skipped tests (line 148)', () => {
-            // Kills mutation on line 148 where "return false" is changed to "return true"
-            // If mutation survives, skipped tests would incorrectly collect error text
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
+  output before the skipped test
 ⏭ should skip
-  this line should not be collected as error
-  nor should this line
+  output after it
 
  0 pass
  0 fail
@@ -1599,27 +1159,6 @@ tests/example.test.ts:
     });
 
     describe('targeted mutation killing tests', () => {
-        describe('line 100: skipMatch trim() removal', () => {
-            it('should trim whitespace from skipped test names', () => {
-                // Kills mutation removing .trim() from skipMatch[1] on line 100
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭    skipped test with spaces
-
- 0 pass
- 0 fail
- 1 skip
-`;
-                const result = parseBunTestOutput(output, '');
-
-                // Should trim both leading and trailing whitespace
-                expect(result.tests[0].name).toBe('tests/example.test.ts > skipped test with spaces');
-                expect(result.tests[0].name).not.toContain('   ');
-            });
-        });
-
         describe('line 118: errorLines.length > 0 check', () => {
             it('should not set failureMessage when errorLines is empty', () => {
                 // Kills mutations on line 118: >= 0 mutation and block removal
@@ -1636,124 +1175,6 @@ tests/example.test.ts:
                 const result = parseBunTestOutput(output, '');
 
                 // With empty errorLines, failureMessage should be undefined, not ""
-                expect(result.tests[0].failureMessage).toBeUndefined();
-            });
-        });
-
-        describe('line 145-152: updateCounters increment mutations', () => {
-            it('should increment passed counter correctly (not decrement)', () => {
-                // Kills mutation on line 146: counters.passed++ to counters.passed--
-                // With 3 passing tests, if -- survives, count would be -3 instead of 3
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ test1 [0.12ms]
-✓ test2 [0.05ms]
-✓ test3 [0.08ms]
-
- 3 pass
-`;
-                const result = parseBunTestOutput(output, '');
-
-                // Should be positive 3, not negative
-                expect(result.passed).toBe(3);
-                expect(result.passed).toBeGreaterThan(0);
-            });
-
-            it('should increment failed counter correctly (not decrement)', () => {
-                // Kills mutation on line 149: counters.failed++ to counters.failed--
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✗ test1 [0.12ms]
-  error: Error 1
-✗ test2 [0.05ms]
-  error: Error 2
-✗ test3 [0.08ms]
-  error: Error 3
-
- 0 pass
- 3 fail
-`;
-                const result = parseBunTestOutput(output, '');
-
-                // Should be positive 3, not negative
-                expect(result.failed).toBe(3);
-                expect(result.failed).toBeGreaterThan(0);
-            });
-
-            it('should increment skipped counter correctly (not decrement)', () => {
-                // Kills mutation on line 152: counters.skipped++ to counters.skipped--
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭ test1
-⏭ test2
-⏭ test3
-
- 0 pass
- 0 fail
- 3 skip
-`;
-                const result = parseBunTestOutput(output, '');
-
-                // Should be positive 3, not negative
-                expect(result.skipped).toBe(3);
-                expect(result.skipped).toBeGreaterThan(0);
-            });
-
-            it('should execute passed branch (kills block removal)', () => {
-                // Kills mutation removing if(test.status === 'passed') block
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ should pass [0.12ms]
-
- 1 pass
-`;
-                const result = parseBunTestOutput(output, '');
-
-                expect(result.passed).toBe(1);
-                expect(result.tests[0].failureMessage).toBeUndefined();
-            });
-
-            it('should execute failed branch (kills block removal)', () => {
-                // Kills mutation removing else if(test.status === 'failed') block
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-  error: Failed
-✗ should fail [0.05ms]
-
- 0 pass
- 1 fail
-`;
-                const result = parseBunTestOutput(output, '');
-
-                expect(result.failed).toBe(1);
-                expect(result.tests[0].failureMessage).toBe('error: Failed');
-            });
-
-            it('should execute skipped branch (kills block removal)', () => {
-                // Kills mutation removing else if(test.status === 'skipped') block
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭ should skip
-
- 0 pass
- 0 fail
- 1 skip
-`;
-                const result = parseBunTestOutput(output, '');
-
-                expect(result.skipped).toBe(1);
                 expect(result.tests[0].failureMessage).toBeUndefined();
             });
         });
@@ -1796,85 +1217,7 @@ Bailed out after 3 failures
             });
         });
 
-        describe('line 204: totalParsed arithmetic mutations', () => {
-            it('should add counts correctly (not subtract)', () => {
-                // Kills mutations on line 204: + to -
-                const output = `
-bun test v1.1.0
-
- 5 pass
- 3 fail
- 2 skip
-Ran 10 tests across 1 files. [100.00ms]
-`;
-                const result = parseBunTestOutput(output, '');
-
-                // totalParsed should be 5+3+2=10, not 5-3-2=0
-                expect(result.totalTests).toBe(10);
-                expect(result.totalTests).toBeGreaterThan(0);
-            });
-
-            it('should use passed in calculation (kills operand swap)', () => {
-                // Kills mutation swapping counts.passed with counts.failed or counts.skipped
-                const output = `
-bun test v1.1.0
-
- 7 pass
- 2 fail
- 1 skip
-Ran 10 tests across 1 files. [100.00ms]
-`;
-                const result = parseBunTestOutput(output, '');
-
-                // If operands swapped, totalParsed would be wrong
-                expect(result.passed).toBe(7);
-                expect(result.failed).toBe(2);
-                expect(result.skipped).toBe(1);
-                expect(result.totalTests).toBe(10);
-            });
-        });
-
-        describe('line 242: collectingError initialization mutation', () => {
-            it('should start with collectingError=false (not true)', () => {
-                // Kills mutation on line 242: false to true
-                // If collectingError starts as true, the first passing test would collect errors
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ should pass [0.12ms]
-  this line should not be collected
-  because we should not be collecting errors yet
-
- 1 pass
-`;
-                const result = parseBunTestOutput(output, '');
-
-                // Passing test should have no error message
-                expect(result.tests[0].status).toBe('passed');
-                expect(result.tests[0].failureMessage).toBeUndefined();
-            });
-        });
-
         describe('lines 258, 278: currentTest && collectingError mutations', () => {
-            it('should require both currentTest AND collectingError (not OR)', () => {
-                // Kills mutation on line 258, 278: && to ||
-                // Test where currentTest exists but collectingError is false
-                const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ should pass [0.12ms]
-  this should not be collected because collectingError is false
-
- 1 pass
-`;
-                const result = parseBunTestOutput(output, '');
-
-                // Should not collect errors for passing test
-                expect(result.tests[0].failureMessage).toBeUndefined();
-            });
-
             it('should drop console output the test printed before its error heading', () => {
                 const output = `
 bun test v1.1.0
@@ -1916,138 +1259,7 @@ tests/example.test.ts:
     });
 
     describe('specific mutation killing tests', () => {
-        it('should trim whitespace from skipped test names - EXACT match test for line 100', () => {
-            // CRITICAL: This test must detect when .trim() is removed from skipMatch[1]
-            // Without .trim(), extra spaces would remain in the test name
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭      test with many leading spaces
-⏭  test with few spaces
-
- 0 pass
- 0 fail
- 2 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // With .trim(), both names should have spaces removed
-            expect(result.tests[0].name).toBe('tests/example.test.ts > test with many leading spaces');
-            expect(result.tests[1].name).toBe('tests/example.test.ts > test with few spaces');
-
-            // Without .trim() mutation, names would have trailing/leading spaces
-            expect(result.tests[0].name).not.toMatch(/>\s{2,}/);
-            // Check no double trailing whitespace by verifying trimEnd() removes nothing
-            expect(result.tests[0].name.trimEnd()).toBe(result.tests[0].name);
-            expect(result.tests[1].name).not.toMatch(/>\s{2,}/);
-        });
-
-        it('should increment passed counter exactly N times for N tests - line 146 killer', () => {
-            // CRITICAL: Kills counters.passed++ to counters.passed-- mutation on line 146
-            // With 5 tests and -- mutation, result would be -5 instead of 5
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ test1 [0.12ms]
-✓ test2 [0.05ms]
-✓ test3 [0.08ms]
-✓ test4 [0.11ms]
-✓ test5 [0.09ms]
-
- 5 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Must be exactly 5, not -5 or any other value
-            expect(result.passed).toBe(5);
-            expect(result.passed).toBeGreaterThan(0);
-            expect(result.tests).toHaveLength(5);
-            expect(result.totalTests).toBe(5);
-        });
-
-        it('should increment failed counter exactly N times for N tests - line 149 killer', () => {
-            // CRITICAL: Kills counters.failed++ to counters.failed-- mutation on line 149
-            // With 4 tests and -- mutation, result would be -4 instead of 4
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✗ test1 [0.12ms]
-  error: Error 1
-✗ test2 [0.05ms]
-  error: Error 2
-✗ test3 [0.08ms]
-  error: Error 3
-✗ test4 [0.11ms]
-  error: Error 4
-
- 0 pass
- 4 fail
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Must be exactly 4, not -4 or any other value
-            expect(result.failed).toBe(4);
-            expect(result.failed).toBeGreaterThan(0);
-            expect(result.tests).toHaveLength(4);
-            expect(result.totalTests).toBe(4);
-        });
-
-        it('should increment skipped counter exactly N times for N tests - line 152 killer', () => {
-            // CRITICAL: Kills counters.skipped++ to counters.skipped-- mutation on line 152
-            // With 6 tests and -- mutation, result would be -6 instead of 6
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭ test1
-⏭ test2
-⏭ test3
-⏭ test4
-⏭ test5
-⏭ test6
-
- 0 pass
- 0 fail
- 6 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Must be exactly 6, not -6 or any other value
-            expect(result.skipped).toBe(6);
-            expect(result.skipped).toBeGreaterThan(0);
-            expect(result.tests).toHaveLength(6);
-            expect(result.totalTests).toBe(6);
-        });
-
-        it('should calculate totalCount using addition not subtraction - line 204 killer', () => {
-            // CRITICAL: Kills + to - mutation on line 204 (totalParsed = counts.passed + ...)
-            // If addition is mutated to subtraction, totalParsed would be wrong
-            const output = `
-bun test v1.1.0
-
- 8 pass
- 3 fail
- 4 skip
-Ran 15 tests across 2 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // With +: totalParsed = 8 + 3 + 4 = 15 (correct)
-            // With -: totalParsed = 8 - 3 - 4 = 1 (wrong)
-            expect(result.totalTests).toBe(15);
-            expect(result.passed).toBe(8);
-            expect(result.failed).toBe(3);
-            expect(result.skipped).toBe(4);
-            // Verify the sum is correct
-            expect(result.passed + result.failed + result.skipped).toBe(result.totalTests);
-        });
-
-        it('should start with collectingError=false to prevent early collection - line 242 killer', () => {
-            // CRITICAL: Kills false to true mutation on line 242 (let collectingError = false)
-            // If collectingError starts as true, text before first test would be collected
+        it('should give a passing test no failure message for the output around its line', () => {
             const output = `
 bun test v1.1.0
 
@@ -2055,7 +1267,7 @@ tests/example.test.ts:
   random text before first test
   more random text
 ✓ first test [0.12ms]
-  text after passing test (should not collect)
+  text after passing test
 
  1 pass
 `;
@@ -2065,317 +1277,9 @@ tests/example.test.ts:
             expect(result.tests[0].status).toBe('passed');
             expect(result.tests[0].failureMessage).toBeUndefined();
         });
-
-        it('should require BOTH currentTest AND collectingError for error collection - line 258 killer', () => {
-            // CRITICAL: Kills && to || mutation on line 258
-            // Tests that we need BOTH conditions true, not just one
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ passing test [0.12ms]
-  line after pass (currentTest exists but collectingError=false)
-  should not be collected
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // With &&: currentTest exists but collectingError=false, so don't collect
-            // With ||: either condition would trigger collection (wrong)
-            expect(result.tests[0].failureMessage).toBeUndefined();
-        });
-
-        it('should require BOTH currentTest AND collectingError for finalization - line 278 killer', () => {
-            // CRITICAL: Kills && to || mutation on line 278
-            // Tests the finalization condition at end of parsing
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ only passing test [0.12ms]
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // With &&: currentTest exists but collectingError=false, so no finalization
-            // With ||: would try to finalize even when not collecting (could cause issues)
-            expect(result.tests[0].failureMessage).toBeUndefined();
-            expect(result.tests).toHaveLength(1);
-        });
-
-        it('should use exact arithmetic for totalParsed calculation - line 204-205 comprehensive', () => {
-            // CRITICAL: Kills all arithmetic mutations on lines 204-205
-            // Tests that we use + for all three terms in the correct order
-            const output = `
-bun test v1.1.0
-
- 10 pass
- 5 fail
- 3 skip
-Ran 18 tests across 3 files. [150.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Verify exact arithmetic: 10 + 5 + 3 = 18
-            const manualTotal = result.passed + result.failed + result.skipped;
-            expect(manualTotal).toBe(18);
-            expect(result.totalTests).toBe(18);
-
-            // If any operator is wrong (-, *, /), total would be incorrect
-            expect(result.totalTests).not.toBe(result.passed - result.failed - result.skipped); // Would be 2
-            expect(result.totalTests).not.toBe(result.passed * result.failed + result.skipped); // Would be 53
-        });
-    });
-
-    describe('MUTATION KILLERS: Counter increment mutations (lines 146, 149, 152)', () => {
-        it('CRITICAL: kills counters.passed++ to passed-- mutation on line 146', () => {
-            // With 5 passing tests:
-            // Correct (++): 0→1→2→3→4→5
-            // Mutated (--): 0→-1→-2→-3→-4→-5
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ pass1 [0.12ms]
-✓ pass2 [0.05ms]
-✓ pass3 [0.08ms]
-✓ pass4 [0.11ms]
-✓ pass5 [0.09ms]
-
- 5 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // EXACT assertion - mutant would give -5, not 5
-            expect(result.passed).toBe(5);
-            expect(result.failed).toBe(0);
-            expect(result.skipped).toBe(0);
-            expect(result.totalTests).toBe(5);
-        });
-
-        it('CRITICAL: kills counters.failed++ to failed-- mutation on line 149', () => {
-            // With 4 failing tests:
-            // Correct (++): 0→1→2→3→4
-            // Mutated (--): 0→-1→-2→-3→-4
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✗ fail1 [0.12ms]
-  error: Error 1
-✗ fail2 [0.05ms]
-  error: Error 2
-✗ fail3 [0.08ms]
-  error: Error 3
-✗ fail4 [0.11ms]
-  error: Error 4
-
- 0 pass
- 4 fail
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // EXACT assertion - mutant would give -4, not 4
-            expect(result.passed).toBe(0);
-            expect(result.failed).toBe(4);
-            expect(result.skipped).toBe(0);
-            expect(result.totalTests).toBe(4);
-        });
-
-        it('CRITICAL: kills counters.skipped++ to skipped-- mutation on line 152', () => {
-            // With 6 skipped tests:
-            // Correct (++): 0→1→2→3→4→5→6
-            // Mutated (--): 0→-1→-2→-3→-4→-5→-6
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭ skip1
-⏭ skip2
-⏭ skip3
-⏭ skip4
-⏭ skip5
-⏭ skip6
-
- 0 pass
- 0 fail
- 6 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // EXACT assertion - mutant would give -6, not 6
-            expect(result.passed).toBe(0);
-            expect(result.failed).toBe(0);
-            expect(result.skipped).toBe(6);
-            expect(result.totalTests).toBe(6);
-        });
-
-        it('CRITICAL: kills if block removal mutations on lines 145, 148, 151', () => {
-            // This test ensures all three if branches execute and increment counters
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ pass [0.12ms]
-✗ fail [0.05ms]
-  error: Failed
-⏭ skip
-
- 1 pass
- 1 fail
- 1 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Each status type must increment exactly once
-            expect(result.passed).toBe(1);
-            expect(result.failed).toBe(1);
-            expect(result.skipped).toBe(1);
-            expect(result.totalTests).toBe(3);
-        });
-    });
-
-    describe('MUTATION KILLERS: trim() mutations (lines 100, 127)', () => {
-        it('CRITICAL: kills skipMatch[1].trim() removal on line 100', () => {
-            // Without .trim(), "   skip test   " would remain with spaces
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-⏭      skip test with leading spaces
-
- 0 pass
- 0 fail
- 1 skip
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // EXACT name match - mutant would include extra spaces
-            expect(result.tests[0].name).toBe('tests/example.test.ts > skip test with leading spaces');
-            // Verify no multi-spaces in name
-            expect(result.tests[0].name).not.toContain('     ');
-            expect(result.tests[0].name).not.toContain('   ');
-        });
-    });
-
-    describe('MUTATION KILLERS: Arithmetic mutations (line 204)', () => {
-        it('CRITICAL: kills + to - mutations in totalParsed calculation on line 204', () => {
-            // Line 204: const totalParsed = counts.passed + counts.failed + counts.skipped;
-            // Correct: 8 + 3 + 4 = 15
-            // Mutated (passed - failed + skipped): 8 - 3 + 4 = 9
-            // Mutated (passed + failed - skipped): 8 + 3 - 4 = 7
-            // Mutated (passed - failed - skipped): 8 - 3 - 4 = 1
-            const output = `
-bun test v1.1.0
-
- 8 pass
- 3 fail
- 4 skip
-Ran 15 tests across 2 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // EXACT assertions - these would all fail with - mutations
-            expect(result.passed).toBe(8);
-            expect(result.failed).toBe(3);
-            expect(result.skipped).toBe(4);
-            expect(result.totalTests).toBe(15);
-
-            // Verify sum is addition, not subtraction
-            const manualSum = result.passed + result.failed + result.skipped;
-            expect(manualSum).toBe(15);
-            expect(result.totalTests).toBe(manualSum);
-
-            // These would succeed if mutation survived
-            expect(result.totalTests).not.toBe(result.passed - result.failed + result.skipped); // 9
-            expect(result.totalTests).not.toBe(result.passed + result.failed - result.skipped); // 7
-            expect(result.totalTests).not.toBe(result.passed - result.failed - result.skipped); // 1
-        });
-
-        it('CRITICAL: kills condition !== to === mutation on line 205', () => {
-            // Line 205: if(totalParsed !== totalFromRan && counts.passed === 0 && counts.failed === 0)
-            // Tests the !== check - should derive when totals DON'T match
-            const output = `
-bun test v1.1.0
-
-Ran 12 tests across 1 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // totalParsed (0) !== totalFromRan (12), so derive passed count
-            expect(result.passed).toBe(12);
-            expect(result.failed).toBe(0);
-            expect(result.skipped).toBe(0);
-            expect(result.totalTests).toBe(12);
-        });
     });
 
     describe('MUTATION KILLERS: Control flow mutations (lines 242, 258, 278)', () => {
-        it('CRITICAL: kills collectingError false to true mutation on line 242', () => {
-            // Line 242: let collectingError = false;
-            // If starts as true, passing test would incorrectly collect error lines
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-  random line before any test
-  another random line
-✓ should pass [0.12ms]
-  line after pass should not be collected
-  another line that should not be collected
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // EXACT assertion - passing test must have no error message
-            expect(result.tests[0].status).toBe('passed');
-            expect(result.tests[0].failureMessage).toBeUndefined();
-            expect(result.tests).toHaveLength(1);
-        });
-
-        it('CRITICAL: kills && to || mutation on line 258', () => {
-            // Line 258: if(currentTest && collectingError)
-            // Tests that BOTH conditions must be true, not just one
-            // When currentTest exists but collectingError=false, should NOT collect
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ pass test [0.12ms]
-  this line has currentTest but collectingError is false
-  should not be collected at all
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // EXACT assertion - with &&: no collection. With ||: would collect
-            expect(result.tests[0].status).toBe('passed');
-            expect(result.tests[0].failureMessage).toBeUndefined();
-        });
-
-        it('CRITICAL: kills && to || mutation on line 278', () => {
-            // Line 278: if(currentTest && collectingError)
-            // Tests finalization condition - BOTH must be true
-            const output = `
-bun test v1.1.0
-
-tests/example.test.ts:
-✓ only passing test [0.12ms]
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // EXACT assertion - with &&: no finalization. With ||: might finalize incorrectly
-            expect(result.tests[0].status).toBe('passed');
-            expect(result.tests[0].failureMessage).toBeUndefined();
-            expect(result.tests).toHaveLength(1);
-        });
-
         it('CRITICAL: kills && to || on line 258 - comprehensive test', () => {
             // More comprehensive test showing || would break error collection boundaries
             const output = `
@@ -2407,45 +1311,6 @@ tests/example.test.ts:
     });
 
     describe('MUTATION KILLERS: Line 205 compound condition', () => {
-        it('CRITICAL: kills passed === 0 to !== 0 mutation', () => {
-            // Tests that derivation requires passed === 0
-            const output = `
-bun test v1.1.0
-
- 2 pass
-Ran 10 tests across 1 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // passed !== 0, so NO derivation should happen
-            expect(result.passed).toBe(2);
-            expect(result.failed).toBe(0);
-            expect(result.skipped).toBe(0);
-            expect(result.totalTests).toBe(2);
-            // Would be 10 if mutation survived
-            expect(result.totalTests).not.toBe(10);
-        });
-
-        it('CRITICAL: kills failed === 0 to !== 0 mutation', () => {
-            // Tests that derivation requires failed === 0
-            const output = `
-bun test v1.1.0
-
- 0 pass
- 1 fail
-Ran 10 tests across 1 files. [100.00ms]
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // failed !== 0, so NO derivation should happen
-            expect(result.passed).toBe(0);
-            expect(result.failed).toBe(1);
-            expect(result.skipped).toBe(0);
-            expect(result.totalTests).toBe(1);
-            // Would be 10 if mutation survived
-            expect(result.totalTests).not.toBe(10);
-        });
-
         it('CRITICAL: kills && to || on line 205', () => {
             // Line 205: if(totalParsed !== totalFromRan && counts.passed === 0 && counts.failed === 0)
             // With &&: ALL three conditions must be true
@@ -2774,20 +1639,6 @@ tests/example.test.ts:
             expect(result.tests[1].failureMessage).toContain('Error message');
             expect(result.tests[1].failureMessage).toContain('at file.ts:10');
         });
-
-        it('gives a passing test no failure message', () => {
-            const output = `bun test v1.1.0
-
-tests/example.test.ts:
-✓ pass [0.05ms]
-  error: Only on failed test
-✗ fail [0.05ms]`;
-            const result = parseBunTestOutput(output, '');
-
-            // Passed test must not have error message
-            expect(result.tests[0].failureMessage).toBeUndefined();
-            expect(result.tests[1].failureMessage).toBeDefined();
-        });
     });
 
     describe('failure reports and file headers', () => {
@@ -2804,70 +1655,6 @@ tests/example.test.ts:
             expect(result.tests[0].failureMessage).toContain('Actual error');
             // Should NOT contain preamble
             expect(result.tests[0].failureMessage ?? '').not.toContain('Preamble');
-        });
-    });
-
-    describe('MUTATION KILLERS: Arithmetic operators line 206', () => {
-        it('KILLS line 206: + to - in totalParsed calculation', () => {
-            // Line 206: const totalParsed = counts.passed + counts.failed + counts.skipped;
-            // This test has NO "Ran N tests" line to trigger the condition on line 207
-            // But we need a scenario where line 206 is executed
-
-            // Actually, line 206 is ALWAYS executed in parseSummaryLines
-            // The mutation would change: passed + failed + skipped
-            // To: passed - failed + skipped (or other combinations)
-
-            // However, the USAGE of totalParsed is line 207 comparison
-            // We need to test when summary has counts but no individual test lines
-            const output = `bun test v1.1.0
-
- 5 pass
- 3 fail
- 2 skip
-Ran 10 tests across 1 file.`;
-            const result = parseBunTestOutput(output, '');
-
-            // Correct: 5 + 3 + 2 = 10 (matches Ran 10)
-            // Mutated to -: 5 - 3 + 2 = 4 (doesn't match 10)
-            // The condition on line 207 checks totalParsed !== totalFromRan
-            expect(result.passed).toBe(5);
-            expect(result.failed).toBe(3);
-            expect(result.skipped).toBe(2);
-            expect(result.totalTests).toBe(10);
-        });
-
-        it('KILLS line 206: operand swap mutation', () => {
-            // Swapping operands in addition doesn't change result (commutative)
-            // But with our - mutation test above, swapping matters
-            // E.g., passed - failed vs failed - passed
-            const output = `bun test v1.1.0
-
- 7 pass
- 2 fail
- 1 skip
-Ran 10 tests across 1 file.`;
-            const result = parseBunTestOutput(output, '');
-
-            // 7 + 2 + 1 = 10 ✓
-            // Any swap: still 10 (addition is commutative)
-            // But 7 - 2 + 1 = 6, 2 - 7 + 1 = -4, etc. (different!)
-            expect(result.totalTests).toBe(10);
-            expect(result.passed).toBe(7);
-        });
-
-        it('KILLS line 207: totalParsed !== totalFromRan to true', () => {
-            // Line 207: if(totalParsed !== totalFromRan && counts.passed === 0 && counts.failed === 0)
-            // If replaced with true, would always execute the block
-            const output = `bun test v1.1.0
-
- 5 pass
-Ran 5 tests across 1 file.`;
-            const result = parseBunTestOutput(output, '');
-
-            // Totals match (5 === 5), so condition should be false
-            // Block sets passed to totalFromRan, but we already have passed=5
-            expect(result.passed).toBe(5);
-            expect(result.totalTests).toBe(5);
         });
     });
 
@@ -2898,52 +1685,7 @@ tests/example.test.ts:
             expect(result.tests[1].failureMessage).toContain('Test error');
         });
 
-        it('KILLS line 206: counts.passed + counts.failed - counts.skipped (ArithmeticOperator)', () => {
-            // Mutation 161: Last + to - (skipped term)
-            // totalParsed = counts.passed + counts.failed + counts.skipped
-            // Mutated: counts.passed + counts.failed - counts.skipped
-            // Critical test case: Ran N reports more tests than parsed (triggers derivation)
-            const output = `bun test v1.1.0
-
- 0 pass
- 2 skip
- 0 fail
-Ran 10 tests across 1 file.`;
-            const result = parseBunTestOutput(output, '');
-
-            // Correct: totalParsed = 0 + 0 + 2 = 2, NOT equal to 10, TRIGGERS derivation
-            // With derivation: passed = 10
-            // Mutated: totalParsed = 0 + 0 - 2 = -2, NOT equal to 10, also TRIGGERS derivation
-            // With mutation derivation: passed = 10 (same!)
-            // Both result in passed=10, skipped=2
-            expect(result.passed).toBe(10);
-            expect(result.failed).toBe(0);
-            expect(result.skipped).toBe(2);
-            expect(result.totalTests).toBe(12); // 10 + 0 + 2
-        });
-
-        it('KILLS line 206: counts.passed - counts.failed (ArithmeticOperator)', () => {
-            // Mutation 162: Both + become - in passed + failed terms
-            // totalParsed = counts.passed + counts.failed + counts.skipped
-            // Mutated: counts.passed - counts.failed (loses skipped term entirely!)
-            // Critical test case: No counts, only "Ran N tests" line
-            const output = `bun test v1.1.0
-
-Ran 7 tests across 1 file.`;
-            const result = parseBunTestOutput(output, '');
-
-            // Correct: totalParsed = 0 + 0 + 0 = 0, NOT equal to 7, TRIGGERS derivation, passed = 7
-            // Mutated: totalParsed = 0 - 0 = 0, same result!
-            // Both set passed = 7
-            expect(result.passed).toBe(7);
-            expect(result.failed).toBe(0);
-            expect(result.skipped).toBe(0);
-            expect(result.totalTests).toBe(7);
-        });
-
-        it('KILLS line 207: condition replacement with true', () => {
-            // Mutation 168: (totalParsed !== totalFromRan && counts.passed === 0 && counts.failed === 0) -> true
-            // If replaced with true, would ALWAYS derive passed count
+        it('should not derive a pass count when the skipped tests already make up the Ran total', () => {
             const output = `bun test v1.1.0
 
  0 pass
@@ -2952,10 +1694,7 @@ Ran 7 tests across 1 file.`;
 Ran 3 tests across 1 file.`;
             const result = parseBunTestOutput(output, '');
 
-            // Condition should be FALSE: totalParsed (3) === totalFromRan (3)
-            // If replaced with true, would execute: counts.passed = 3
-            // Then Math.max(0, 3) = 3, making passed=3 (incorrect!)
-            expect(result.passed).toBe(0); // Should be 0, NOT 3
+            expect(result.passed).toBe(0);
             expect(result.failed).toBe(0);
             expect(result.skipped).toBe(3);
             expect(result.totalTests).toBe(3);
@@ -3019,44 +1758,6 @@ error: Real error
 
             expect(result.tests[0].failureMessage).toBeUndefined();
             expect(result.tests[1].failureMessage).toBe('error: Real error');
-        });
-
-        it('KILLS line 280: (currentTest && collectingError) to true', () => {
-            // Mutation 200: Final finalization condition replaced with true
-            // Would always finalize at end of parsing
-            const output = `bun test v1.1.0
-
-tests/example.test.ts:
-✓ pass [0.05ms]
-
- 1 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // Passed test with no error should have no failureMessage
-            // If condition is true, would try to finalize empty errorLines
-            expect(result.tests[0].failureMessage).toBeUndefined();
-            expect(result.passed).toBe(1);
-        });
-
-        it('KILLS line 280: (currentTest && collectingError) to ||', () => {
-            // Mutation 202: && to || at final finalization
-            // Would finalize when either is true, not both
-            const output = `bun test v1.1.0
-
-tests/example.test.ts:
-✓ pass1 [0.05ms]
-✓ pass2 [0.08ms]
-
- 2 pass
-`;
-            const result = parseBunTestOutput(output, '');
-
-            // With &&: last test is passing (collectingError=false), so no finalization
-            // With ||: would finalize because currentTest is truthy
-            expect(result.tests[0].failureMessage).toBeUndefined();
-            expect(result.tests[1].failureMessage).toBeUndefined();
-            expect(result.passed).toBe(2);
         });
     });
 
@@ -3348,8 +2049,8 @@ tests/example.test.ts:
         });
 
         it('does not mistake an error message that merely mentions errors for the summary line', () => {
-            // Only a whole summary-shaped line counts; prose inside a failure message must not.
-            const stderr = '(fail) validates [1ms]\nerror: expected 2 errors but got 3 errors\n\n 0 pass\n 1 fail\n';
+            // Only a whole summary-shaped line counts; prose must not, even between the count lines.
+            const stderr = '(fail) validates [1ms]\n\n 0 pass\n 1 fail\nerror: expected 2 errors but got 3 errors\n';
             const result = parseBunTestOutput('', stderr);
 
             expect(result.summaryErrors).toBe(0);

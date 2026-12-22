@@ -111,9 +111,7 @@ async function readCoverageFileData(
         const content = await readFile(coverageFile, 'utf8');
 
         // Parse JSON lines format (one JSON object per line)
-        // Stryker disable next-line MethodExpression: Removing .trim() is equivalent because .filter() removes empty lines anyway
         const trimmed = content.trim();
-        // Stryker disable next-line MethodExpression,ConditionalExpression,EqualityOperator: equivalent mutants — removing .filter() or always-true/>=0 condition passes empty lines to JSON.parse which throws and skips them; result is identical
         const lines = trimmed.split('\n').filter(line => line.length > 0);
         const dataList: CoverageFileData[] = [];
 

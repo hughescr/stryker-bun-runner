@@ -112,10 +112,6 @@ describe('findDryRunDataLoss', () => {
             facts.duplicateFoundIdCount = 2;
             expect(findDryRunDataLoss(facts)).toEqual([NO_SUMMARY]);
         });
-
-        it('says nothing extra when the summary was printed', () => {
-            expect(findDryRunDataLoss(healthyFacts())).not.toContain(NO_SUMMARY);
-        });
     });
 
     describe('inspector end statuses', () => {
@@ -146,10 +142,6 @@ describe('findDryRunDataLoss', () => {
             facts.testHierarchy = [...facts.testHierarchy, { id: 8, name: 'd', fullName: 'd', type: 'describe', status: 'flaky' as TestInfo['status'] }];
             expect(findDryRunDataLoss(facts)).toEqual([]);
         });
-
-        it('does not count a test with no status as unknown', () => {
-            expect(findDryRunDataLoss(healthyFacts())).toEqual([]);
-        });
     });
 
     describe('inspector start/end consistency', () => {
@@ -170,12 +162,6 @@ describe('findDryRunDataLoss', () => {
             expect(findDryRunDataLoss(facts)).toEqual([
                 '3 test(s) reported a pass or fail result without a TestReporter.start event: those start events were lost, so their coverage cannot be paired with them',
             ]);
-        });
-
-        it('does not report a skipped or todo test that never started (bun starts neither)', () => {
-            const facts = healthyFacts();
-            expect(facts.testHierarchy.filter(t => t.status === 'skip' || t.status === 'todo')).toHaveLength(2);
-            expect(findDryRunDataLoss(facts)).toEqual([]);
         });
 
         it('accepts a todo test that started (bun --todo runs it, and its beforeEach records a coverage key)', () => {

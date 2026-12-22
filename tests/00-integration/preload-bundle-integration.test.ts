@@ -4,6 +4,7 @@
  */
 
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
@@ -53,16 +54,14 @@ describe('prebuilt single-file preload (real bun child)', () => {
         resetFsMocks();
     });
 
-    test('is a single JavaScript file that imports nothing relative and no other TypeScript', async () => {
+    test('is a single JavaScript file that imports nothing but bun:test and node builtins', async () => {
         const code = await readFile(bundlePath, 'utf8');
 
         expect(bundlePath).toBe(path.join(bundleDir, 'coverage-preload.js'));
         const imports = new Bun.Transpiler({ loader: 'js' }).scanImports(code).map(entry => entry.path);
         expect(imports).toContain('bun:test');
-        // Only bun:test and node builtins: no relative or absolute path is left to resolve, read and transpile.
-        for(const specifier of imports) {
-            expect(specifier === 'bun:test' || !/^[./]/.test(specifier)).toBe(true);
-        }
+        // Only bun:test and node builtins: no path and no package is left to resolve, read and transpile.
+        expect(imports.filter(specifier => specifier !== 'bun:test' && !isBuiltin(specifier))).toEqual([]);
         expect(code).not.toContain('__PRELOAD_LOGIC_PATH__');
         // The load sensors are inlined with the rest of the logic.
         expect(code).toContain('function installLoadSensors(');

@@ -129,7 +129,7 @@ describe('orphan prevention', () => {
         await once(server, 'listening');
         const { port } = server.address() as AddressInfo;
 
-        const spawned = Bun.spawn([process.execPath, '--eval', parentScript(fixture, port)], { cwd: fixture, stdout: 'ignore', stderr: 'pipe' });
+        const spawned = Bun.spawn([process.execPath, '--eval', parentScript(fixture, port)], { cwd: fixture, env: process.env, stdout: 'ignore', stderr: 'pipe' });
         parent = spawned;
         const hostStderr = captureTail(spawned.stderr);
         // Resolves (never rejects) with a description of the host's exit. It fails the

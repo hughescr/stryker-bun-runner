@@ -72,7 +72,7 @@ async function inFixture(body: string): Promise<ChildRun & { extra?: unknown }> 
         String.raw`const ran = [...result.stderr.matchAll(/^RAN (\S+)$/gm)].map(m => m[1]);`,
         'console.log(JSON.stringify({ ran, stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode, extra }));',
     ].join('\n');
-    const proc = Bun.spawn([process.execPath, '--eval', script], { cwd: fixture, stdout: 'pipe', stderr: 'pipe' });
+    const proc = Bun.spawn([process.execPath, '--eval', script], { cwd: fixture, env: process.env, stdout: 'pipe', stderr: 'pipe' });
     // eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
     const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     expect(exitCode, stderr).toBe(0);

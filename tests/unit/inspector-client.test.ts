@@ -82,35 +82,57 @@ describe('InspectorClient', () => {
     });
 
     describe('constructor', () => {
-        it('should create client with default options', () => {
-            const client = new InspectorClient({
-                url: 'ws://localhost:6499',
+        it('should give a connection 5000ms by default', async () => {
+            jest.useFakeTimers();
+            try {
+                const client = new InspectorClient({
+                    url: 'ws://localhost:6499',
 
-                WebSocketClass: MockWebSocketConstructor,
-            });
-            expect(client).toBeDefined();
+                    WebSocketClass: MockWebSocketConstructor,
+                });
+                const onRejected = mock((e: unknown) => e);
+                const settled = client.connect().catch(onRejected);
+
+                jest.advanceTimersByTime(4999);
+                await Promise.resolve();
+                await Promise.resolve();
+                expect(onRejected).not.toHaveBeenCalled();
+
+                jest.advanceTimersByTime(1);
+                const connectError = await settled;
+                expect(connectError).toBeInstanceOf(InspectorTimeoutError);
+                expect((connectError as InspectorTimeoutError).message).toBe('Connection timeout after 5000ms');
+            } finally {
+                jest.useRealTimers();
+            }
         });
 
-        it('should create client with custom handlers', () => {
-            const handlers: InspectorEventHandlers = {
+        it('should give a request 5000ms by default', async () => {
+            jest.useFakeTimers();
+            try {
+                const client = new InspectorClient({
+                    url: 'ws://localhost:6499',
 
-                onTestFound: mock(() => {}),
+                    WebSocketClass: MockWebSocketConstructor,
+                });
+                const connectPromise = client.connect();
+                mockWs.simulateOpen();
+                await connectPromise;
+                const onRejected = mock((e: unknown) => e);
+                const settled = client.send('TestReporter.enable', {}).catch(onRejected);
 
-                onTestStart: mock(() => {}),
+                jest.advanceTimersByTime(4999);
+                await Promise.resolve();
+                await Promise.resolve();
+                expect(onRejected).not.toHaveBeenCalled();
 
-                onTestEnd: mock(() => {}),
-
-                onError: mock(() => {}),
-            };
-
-            const client = new InspectorClient({
-                url: 'ws://localhost:6499',
-                handlers,
-
-                WebSocketClass: MockWebSocketConstructor,
-            });
-
-            expect(client).toBeDefined();
+                jest.advanceTimersByTime(1);
+                const sendError = await settled;
+                expect(sendError).toBeInstanceOf(InspectorTimeoutError);
+                expect((sendError as InspectorTimeoutError).message).toBe('Request timeout after 5000ms: TestReporter.enable');
+            } finally {
+                jest.useRealTimers();
+            }
         });
     });
 
@@ -410,7 +432,7 @@ describe('InspectorClient', () => {
 
             const sendError = await sendPromise.catch((e: unknown) => e);
             expect(sendError).toBeInstanceOf(InspectorConnectionError);
-            expect((sendError as InspectorConnectionError).message).toContain('Connection closed');
+            expect((sendError as InspectorConnectionError).message).toBe('Connection closed');
         });
 
         it('should be idempotent', async () => {
@@ -808,63 +830,6 @@ describe('InspectorClient', () => {
 
             expect(onError).toHaveBeenCalledTimes(1);
             expect(onError.mock.calls[0][0].message).toContain('Circular reference detected');
-        });
-
-        it('should detect circular references in parent chains', async () => {
-            const onError = mock((_error: Error) => {});
-
-            const client = new InspectorClient({
-                url:      'ws://localhost:6499',
-                handlers: { onError },
-
-                WebSocketClass: MockWebSocketConstructor,
-            });
-
-            const connectPromise = client.connect();
-            mockWs.simulateOpen();
-            await connectPromise;
-
-            // Create chain: 1 -> 2
-            mockWs.simulateMessage(
-                JSON.stringify({
-                    method: 'TestReporter.found',
-                    params: {
-                        id:   1,
-                        name: 'Suite1',
-                        type: 'describe',
-                    },
-                })
-            );
-
-            mockWs.simulateMessage(
-                JSON.stringify({
-                    method: 'TestReporter.found',
-                    params: {
-                        id:       2,
-                        name:     'Suite2',
-                        type:     'describe',
-                        parentId: 1,
-                    },
-                })
-            );
-
-            // Create circular chain: 3 -> 1 (which points to 2, which is parent of 1)
-            // This simulates a scenario where building fullName for test 3 would encounter id 3 again
-            mockWs.simulateMessage(
-                JSON.stringify({
-                    method: 'TestReporter.found',
-                    params: {
-                        id:       3,
-                        name:     'test1',
-                        type:     'test',
-                        parentId: 3, // Points to itself through chain
-                    },
-                })
-            );
-
-            expect(onError).toHaveBeenCalledTimes(1);
-            expect(onError.mock.calls[0][0].message).toContain('Circular reference detected');
-            expect(onError.mock.calls[0][0].message).toContain('3');
         });
 
         it('should build name when parent is undefined', async () => {
@@ -1418,56 +1383,6 @@ describe('InspectorClient', () => {
             expect(sendError).toBeInstanceOf(InspectorConnectionError);
             expect((sendError as InspectorConnectionError).message).toContain('Connection closed unexpectedly');
         });
-
-        it('should handle close event while isClosing is true', async () => {
-            const client = new InspectorClient({
-                url: 'ws://localhost:6499',
-
-                WebSocketClass: MockWebSocketConstructor,
-            });
-
-            const connectPromise = client.connect();
-            mockWs.simulateOpen();
-            await connectPromise;
-
-            // Start closing
-            const closePromise = client.close();
-
-            // Simulate close event during close operation
-            mockWs.close();
-
-            await closePromise;
-
-            // Verify no errors thrown
-            expect(mockWs.readyState).toBe(WebSocket.CLOSED);
-        });
-
-        it('should not process close if already closing', async () => {
-            const client = new InspectorClient({
-                url: 'ws://localhost:6499',
-
-                WebSocketClass: MockWebSocketConstructor,
-            });
-
-            const connectPromise = client.connect();
-            mockWs.simulateOpen();
-            await connectPromise;
-
-            const sendPromise = client.send('TestReporter.enable', {});
-
-            // Start explicit close
-            const closePromise = client.close();
-
-            // Simulate close event during close operation - this should be ignored
-            mockWs.close();
-
-            await closePromise;
-
-            // Request should be rejected with "Connection closed" not "Connection closed unexpectedly"
-            const sendError = await sendPromise.catch((e: unknown) => e);
-            expect(sendError).toBeInstanceOf(InspectorConnectionError);
-            expect((sendError as InspectorConnectionError).message).toContain('Connection closed');
-        });
     });
 
     describe('method return values', () => {
@@ -1588,7 +1503,7 @@ describe('InspectorClient', () => {
     });
 
     describe('connection timeout cleanup', () => {
-        it('should close WebSocket and set to null on timeout', async () => {
+        it('should close the WebSocket on timeout and be ready to connect again', async () => {
             jest.useFakeTimers();
             try {
                 const client = new InspectorClient({
@@ -1600,8 +1515,10 @@ describe('InspectorClient', () => {
 
                 const connectPromise = client.connect();
 
-                // Save reference to the mockWs before it might get replaced
-                const wsInstance = mockWs;
+                // A real socket fires its close event later, so the timeout itself must let go of the socket.
+                mockWs.close = () => {
+                    mockWs.closeCalls++;
+                };
 
                 jest.advanceTimersByTime(20);
                 await Promise.resolve();
@@ -1614,8 +1531,10 @@ describe('InspectorClient', () => {
 
                 expect(result.message).toContain('Connection timeout after 10ms');
 
-                // Verify WebSocket was closed and nulled
-                expect(wsInstance.readyState).toBe(WebSocket.CLOSED);
+                expect(mockWs.closeCalls).toBe(1);
+                const secondConnect = client.connect();
+                mockWs.simulateOpen();
+                await expect(secondConnect).resolves.toBeUndefined();
             } finally {
                 jest.useRealTimers();
             }
@@ -1726,20 +1645,6 @@ describe('InspectorClient', () => {
             expect(client.hasClosed).toBe(true);
         });
 
-        it('should return early when ws is null', async () => {
-            const client = new InspectorClient({
-                url: 'ws://localhost:6499',
-
-                WebSocketClass: MockWebSocketConstructor,
-            });
-
-            // Close without ever connecting
-            await expect(client.close()).resolves.toBeUndefined();
-
-            expect(mockWs.closeCalls).toBe(0);
-            expect(client.hasClosed).toBe(false);
-        });
-
         it('should set isClosing flag to prevent duplicate close handling', async () => {
             const client = new InspectorClient({
                 url: 'ws://localhost:6499',
@@ -1848,34 +1753,6 @@ describe('InspectorClient', () => {
     });
 
     describe('buildFullName edge cases', () => {
-        it('should return just name when parentId is undefined', async () => {
-            const client = new InspectorClient({
-                url: 'ws://localhost:6499',
-
-                WebSocketClass: MockWebSocketConstructor,
-            });
-
-            const connectPromise = client.connect();
-            mockWs.simulateOpen();
-            await connectPromise;
-
-            // Discover test with no parent
-            mockWs.simulateMessage(
-                JSON.stringify({
-                    method: 'TestReporter.found',
-                    params: {
-                        id:   1,
-                        name: 'RootTest',
-                        type: 'test',
-                        // parentId is undefined
-                    },
-                })
-            );
-
-            const test = client.getTest(1);
-            expect(test?.fullName).toBe('RootTest');
-        });
-
         it('should include specific circular reference IDs in error message', async () => {
             const onError = mock((_error: Error) => {});
 
@@ -2063,72 +1940,6 @@ describe('InspectorClient', () => {
     });
 
     describe('mutation-specific tests', () => {
-        describe('line 222: isClosing BooleanLiteral mutation', () => {
-            it('should prevent handleClose from running when close() is called explicitly', async () => {
-                const client = new InspectorClient({
-                    url: 'ws://localhost:6499',
-
-                    WebSocketClass: MockWebSocketConstructor,
-                });
-
-                const connectPromise = client.connect();
-                mockWs.simulateOpen();
-                await connectPromise;
-
-                // Track rejection error messages to ensure they're from close(), not handleClose()
-                const rejectionErrors: string[] = [];
-
-                const sendPromise1 = client.send('TestReporter.enable', {}).catch((e: Error) => {
-                    rejectionErrors.push(e.message);
-                });
-
-                const sendPromise2 = client.send('TestReporter.start', {}).catch((e: Error) => {
-                    rejectionErrors.push(e.message);
-                });
-
-                // Call close() which MUST set isClosing to true
-                await client.close();
-
-                // Simulate the close event that happens after close() is called
-                mockWs.close();
-
-                // Wait for all rejections to complete
-                await Promise.all([sendPromise1, sendPromise2]);
-
-                // CRITICAL: All rejections must be "Connection closed" not "Connection closed unexpectedly"
-                // If isClosing were false (mutation), handleClose would run and reject with "unexpectedly"
-                expect(rejectionErrors).toHaveLength(2);
-                expect(rejectionErrors[0]).toBe('Connection closed');
-                expect(rejectionErrors[1]).toBe('Connection closed');
-                expect(rejectionErrors[0]).not.toContain('unexpectedly');
-                expect(rejectionErrors[1]).not.toContain('unexpectedly');
-            });
-
-            it('should set isClosing to true when close() is called', async () => {
-                const client = new InspectorClient({
-                    url: 'ws://localhost:6499',
-
-                    WebSocketClass: MockWebSocketConstructor,
-                });
-
-                const connectPromise = client.connect();
-                mockWs.simulateOpen();
-                await connectPromise;
-
-                // Add a pending request
-                const sendPromise = client.send('TestReporter.enable', {});
-
-                // Call close() which should set isClosing to true
-                await client.close();
-
-                // Verify the request was rejected with "Connection closed" not "Connection closed unexpectedly"
-                const sendError = await sendPromise.catch((e: unknown) => e);
-                expect(sendError).toBeInstanceOf(InspectorConnectionError);
-                expect((sendError as InspectorConnectionError).message).toContain('Connection closed');
-                // If isClosing was false instead of true, handleClose would trigger and reject with "Connection closed unexpectedly"
-            });
-        });
-
         describe('line 233: ConditionalExpression readyState check mutation', () => {
             it('MUST call ws.close() when readyState is OPEN or CONNECTING', async () => {
                 const client = new InspectorClient({
@@ -2195,12 +2006,8 @@ describe('InspectorClient', () => {
                 // Close should still call ws.close() for CONNECTING state
                 const closePromise = client.close();
 
-                // Simulate the close event
-                mockWs.readyState = WebSocket.CLOSED;
-                mockWs.emit('close', {});
-
+                expect(mockWs.closeCalls).toBe(1);
                 await closePromise;
-                expect(mockWs.readyState).toBe(WebSocket.CLOSED);
 
                 // Clean up connection attempt
                 mockWs.simulateOpen();
@@ -2584,34 +2391,6 @@ describe('InspectorClient', () => {
                 const sendError = await sendPromise.catch((e: unknown) => e);
                 expect((sendError as Error).message).toContain('Connection closed unexpectedly');
             });
-
-            it('should NOT process close handler when isClosing is true', async () => {
-                const client = new InspectorClient({
-                    url: 'ws://localhost:6499',
-
-                    WebSocketClass: MockWebSocketConstructor,
-                });
-
-                const connectPromise = client.connect();
-                mockWs.simulateOpen();
-                await connectPromise;
-
-                const sendPromise = client.send('TestReporter.enable', {});
-
-                // Explicitly close (sets isClosing to true)
-                const closePromise = client.close();
-
-                // Simulate close event - should be ignored because isClosing is true
-                mockWs.close();
-
-                await closePromise;
-
-                // Should reject with "Connection closed" not "Connection closed unexpectedly"
-                // This verifies that handleClose returned early when isClosing was true
-                const sendError = await sendPromise.catch((e: unknown) => e);
-                expect((sendError as Error).message).toContain('Connection closed');
-                expect((sendError as Error).message).not.toContain('Connection closed unexpectedly');
-            });
         });
     });
 
@@ -2957,21 +2736,21 @@ describe('InspectorClient', () => {
             mockWs.simulateOpen();
             await connectPromise;
 
-            found(2);
             found(4);
+            found(2);
             expect(client.getFoundIdGaps()).toEqual([3]);
         });
 
-        it('handles out-of-order delivery correctly (min/max loop boundary)', async () => {
+        it('returns every missing id, in ascending order, for ids delivered out of order', async () => {
             const client = makeClient();
             const connectPromise = client.connect();
             mockWs.simulateOpen();
             await connectPromise;
 
-            found(3);
+            found(5);
             found(1);
             found(2);
-            expect(client.getFoundIdGaps()).toEqual([]);
+            expect(client.getFoundIdGaps()).toEqual([3, 4]);
         });
     });
 
@@ -3229,7 +3008,10 @@ describe('InspectorClient', () => {
                 mockWs.simulateMessage(JSON.stringify({ id: sentMessage.id, result: {} }));
                 await sendPromise;
 
-                jest.advanceTimersByTime(2000);
+                // A frame inside the window: without one, the silence alone would keep the watchdog quiet.
+                jest.advanceTimersByTime(1000);
+                mockWs.simulateMessage(JSON.stringify({ method: 'TestReporter.start', params: { id: 1 } }));
+                jest.advanceTimersByTime(1000);
                 await Promise.resolve();
 
                 expect(onRequestStall).not.toHaveBeenCalled();

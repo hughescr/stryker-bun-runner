@@ -7,10 +7,13 @@ import * as actualChildProcess from 'node:child_process';
 import * as actualFs from 'node:fs/promises';
 import { afterEach, mock } from 'bun:test';
 import * as actualProcessGroup from '../src/utils/process-group.js';
+import { removeOutputChangingEnv } from './helpers/env.js';
 // Fails any test (or file) that leaves state behind; see the file for the policy.
 import { failOnTestLeaks, registerSharedMocks } from './leak-guard.js';
 // Fails any test that waits on the real clock; see the file for the policy.
 import { failOnRealWaits } from './real-clock-guard.js';
+
+removeOutputChangingEnv();
 
 // CRITICAL: Capture functions as local variables BEFORE mock.module()
 // ESM namespace objects have live bindings, so after mock.module() the namespace

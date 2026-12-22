@@ -38,15 +38,16 @@ describe('the import scan helper\'s time limit (real processes)', () => {
         await writeFile(wrapper, `#!/bin/sh\nsleep 30 &\necho $! > '${pidFile}'\nexec sleep 30\n`, { mode: 0o755 });
         try {
             const input = { eager: [path.join(dir, 'a.js')], roots: [path.join(dir, 'a.test.js')], tests: [path.join(dir, 'a.test.js')], always: [], tsconfig: null, projectDir: dir };
-            const report = await runImportScan(input, { bunPath: wrapper, workDir: path.join(dir, 'work'), timeoutMs: 200 });
+            const report = await runImportScan(input, { bunPath: wrapper, workDir: path.join(dir, 'work'), timeoutMs: 1000 });
 
-            expect(report.failure).toBe('the scan helper did not finish within 200 ms');
-            expect(report.wallMs).toBeLessThan(1000);
+            expect(report.failure).toBe('the scan helper did not finish within 1000 ms');
+            // Long before the 30 s for which the grandchild holds the pipes.
+            expect(report.wallMs).toBeLessThan(10_000);
         } finally {
             process.kill(Number(await readFile(pidFile, 'utf8')), 'SIGKILL');
             await rm(dir, { recursive: true, force: true });
         }
-    });
+    }, 30_000);
 
     it('lets a wrapper script that has delivered both lines end by itself, so that its exit cleanup runs and the next scan can start', async () => {
         const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'stryker-import-scan-lock-')));

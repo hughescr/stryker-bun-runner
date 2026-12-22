@@ -433,13 +433,13 @@ describe('readCompilerOptions', () => {
     it('applies an extends chain, the file over its bases and a later base over an earlier one', async () => {
         const dir = await project('tsc-chain', {
             'base1.json':                        '{ "compilerOptions": { "a": 1, "b": 1, "c": 1 } }',
-            'base2.json':                        '{ "extends": "./base1", "compilerOptions": { "b": 2 } }',
-            'node_modules/@cfg/x/tsconfig.json': '{ "compilerOptions": { "d": "pkg" } }',
+            'base2.json':                        '{ "extends": "./base1", "compilerOptions": { "b": 2, "f": 1 } }',
+            'node_modules/@cfg/x/tsconfig.json': '{ "compilerOptions": { "d": "pkg", "f": 2 } }',
             'node_modules/@cfg/y/base.json':     '{ "compilerOptions": { "e": "pkg file" } }',
             'tsconfig.json':                     '{ "extends": ["./base2.json", "@cfg/x", "@cfg/y/base"], "compilerOptions": { "c": 3 } }',
         });
 
-        expect(readCompilerOptions(path.join(dir, 'tsconfig.json'))).toEqual({ a: 1, b: 2, c: 3, d: 'pkg', e: 'pkg file' });
+        expect(readCompilerOptions(path.join(dir, 'tsconfig.json'))).toEqual({ a: 1, b: 2, c: 3, d: 'pkg', e: 'pkg file', f: 2 });
     });
 
     it('throws a ScanProblem for a file it cannot read, parse or use', async () => {
@@ -489,8 +489,10 @@ describe('parseScanInput', () => {
 });
 
 describe('scanImports, in this process', () => {
+    /** A hand-off budget no scan here comes near, so that a slow machine cannot run out of it. */
+    const AMPLE_BUDGET = { wallMs: 60_000, files: 1000, ids: 100_000 };
     const scanOf = (dir: string, eager: string[], roots: string[], extra: Partial<ImportScanInput> = {}): ReturnType<typeof scanImports> => scanImports({
-        eager: eager.map(rel => path.join(dir, rel)), roots: roots.map(rel => path.join(dir, rel)), tests: roots.map(rel => path.join(dir, rel)), always: [], tsconfig: null, projectDir: dir, ...extra,
+        eager: eager.map(rel => path.join(dir, rel)), roots: roots.map(rel => path.join(dir, rel)), tests: roots.map(rel => path.join(dir, rel)), always: [], tsconfig: null, projectDir: dir, handOffBudget: AMPLE_BUDGET, ...extra,
     });
     const rel = (dir: string, files: readonly string[]): string[] => files.map(file => path.relative(dir, file));
 
@@ -597,6 +599,11 @@ describe('scanImports, in this process', () => {
         const dir = await project('inside', { 'src/a.js': 'export const a = 1;', 'a.test.js': `import "./src/a.js"; import ${JSON.stringify(path.join(outside, 'lib.js'))};` });
 
         expect(scanOf(dir, ['src/a.js', 'src/z.js'], ['a.test.js'])).toMatchObject({ answer: 'static', reasons: [], scannedFiles: 4 });
+
+        // A project that lies under a node_modules directory itself: its files are not package code for that.
+        const nested = await project('node_modules/inside', { 'src/a.js': 'export const a = 1;', 'helper.js': 'import "./src/a.js";', 'a.test.js': 'import "./helper.js";' });
+
+        expect(scanOf(nested, ['src/a.js'], ['a.test.js'])).toMatchObject({ answer: 'full', reasons: [], scannedFiles: 3 });
     });
 
     it('follows a workspace link into node_modules as project code, and marks every E string of one real file', async () => {
@@ -700,7 +707,8 @@ describe('scanImports, in this process', () => {
             expect(scanOf(dir, eager, ['pkg/a.test.js'])).toMatchObject({ answer: 'dynamic', reasons: [expect.stringMatching(/^the tsconfig\.json tsconfig\.json cannot be read \(.*ELOOP/) as unknown as string] });
         });
 
-        it('makes an unreadable one a reason', async () => {
+        // Root may read a file of any mode.
+        it.skipIf(process.getuid?.() === 0)('makes an unreadable one a reason', async () => {
             const dir = await project('nested-unreadable', { ...files, 'pkg/tsconfig.json': '{}' });
             await chmod(path.join(dir, 'pkg/tsconfig.json'), 0o000);
             try {

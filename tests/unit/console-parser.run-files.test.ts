@@ -124,7 +124,10 @@ describe('parseBunTestOutput with the run\'s test files', () => {
         });
 
         it('works when the directory is the only entry', () => {
-            expect(failedNames(stderr, ['tests/unit'])).toEqual(FAILED);
+            // The stray header shows that the list is in use: without a header it vouches for, every header is believed.
+            const stray = `${stderr}\n+ tests/stray.test.ts:\n(fail) w [1ms]`;
+
+            expect(failedNames(stray, ['tests/unit'])).toEqual([...FAILED, 'tests/unit/z.test.ts > w']);
         });
 
         it('still ignores a header outside both the files and the directories', () => {
@@ -162,9 +165,10 @@ describe('parseBunTestOutput with the run\'s test files', () => {
 
     describe('how a header is matched against the list', () => {
         it('believes a header that reaches a listed file through .. segments', () => {
-            const out = 'tests/unit/../other/x.test.ts:\n(fail) x [1ms]\n';
+            // The stray header is ignored only because the first one is recognised as the listed file's.
+            const out = 'tests/unit/../other/x.test.ts:\n(fail) x [1ms]\n+ tests/stray.test.ts:\n(fail) w [1ms]\n';
 
-            expect(failedNames(out, ['tests/other/x.test.ts'])).toEqual(['tests/unit/../other/x.test.ts > x']);
+            expect(failedNames(out, ['tests/other/x.test.ts'])).toEqual(['tests/unit/../other/x.test.ts > x', 'tests/unit/../other/x.test.ts > w']);
         });
 
         it('believes every header when the list holds the filesystem root', () => {
@@ -187,8 +191,9 @@ describe('parseBunTestOutput with the run\'s test files', () => {
     });
 
     it('finds a run file\'s header in stdout too', () => {
-        const result = parseBunTestOutput('tests/a.test.ts:\n(fail) one [1ms]\n', 'tests/x.test.ts:\n', ['tests/a.test.ts']);
+        // Seen in stdout, that header makes the stray one in stderr one to ignore.
+        const result = parseBunTestOutput('tests/a.test.ts:\n(fail) one [1ms]\n', 'tests/x.test.ts:\n(fail) two [1ms]\n', ['tests/a.test.ts']);
 
-        expect(result.tests.map(t => t.name)).toEqual(['tests/a.test.ts > one']);
+        expect(result.tests.map(t => t.name)).toEqual(['tests/a.test.ts > one', 'tests/a.test.ts > two']);
     });
 });

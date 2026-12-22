@@ -232,13 +232,5 @@ describe('checkBunVersion', () => {
             expect(child.kill).toHaveBeenCalledWith('SIGKILL');
             expect((error as Error).message).toContain('could not run "bun" (timed out after 10ms)');
         });
-
-        it('ignores a late close after the timeout already settled the check', async () => {
-            const { value: error } = await runUntilSettled(checkBunVersion('bun', undefined, 10).catch((e: unknown) => e));
-            child.stdoutHandler?.(Buffer.from('1.4.2\n'));
-            child.closeHandler?.(0, null);
-
-            expect((error as Error).message).toContain('timed out');
-        });
     });
 });

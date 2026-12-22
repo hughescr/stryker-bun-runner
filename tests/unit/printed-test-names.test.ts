@@ -91,6 +91,10 @@ describe('testsPrintedAs', () => {
         });
 
         it('credits nobody when another id\'s name fits too', () => {
+            expect(guessing('x (attempt 2)', 'x', 'x (attempt 2)')).toEqual([]);
+        });
+
+        it('credits nobody when no id fits', () => {
             expect(guessing('x', 'y', 'z')).toEqual([]);
             expect(guessing('Stryker was here', 'x', 'x [1]')).toEqual([]);
         });

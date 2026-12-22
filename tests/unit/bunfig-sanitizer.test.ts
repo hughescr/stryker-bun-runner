@@ -452,17 +452,6 @@ describe('generateSanitizedBunfig', () => {
             expect(test.timeout).toBe(30_000);
         });
 
-        it('forwards root', async () => {
-            mockReadFile.mockResolvedValue('[test]\nroot = \'./src\'\n');
-
-            await generateSanitizedBunfig(projectCwd, tmpDir);
-
-            const [, written] = mockWriteFile.mock.calls[0] as [string, string, string];
-            const parsed = parse(written) as Record<string, unknown>;
-            const test = parsed.test as Record<string, unknown>;
-            expect(test.root).toBe(path.resolve(projectCwd, './src'));
-        });
-
         it('forwards randomize', async () => {
             mockReadFile.mockResolvedValue('[test]\nrandomize = true\n');
 

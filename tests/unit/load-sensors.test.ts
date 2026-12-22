@@ -316,6 +316,8 @@ describe('installLoadSensors', () => {
             const h = harness(['/p/a#b.ts', '/p/a']);
             const sensors = installLoadSensors(h.deps);
             h.header('/p/a#b.ts');
+            // Not a candidate itself: it would name /p/a if the # and what follows were cut off.
+            h.header('/p/a#c.ts');
             expect(sensors.finish().observed.map(o => o.file)).toEqual(['/p/a#b.ts']);
         });
 

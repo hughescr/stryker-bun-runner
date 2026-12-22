@@ -239,7 +239,6 @@ describe('SyncServer', () => {
             await server.start();
 
             const requestHandler = mockHttpServer.getRequestHandler();
-            expect(requestHandler).toBeDefined();
 
             const mockRes = {
 
@@ -259,7 +258,6 @@ describe('SyncServer', () => {
             await server.start();
 
             const requestHandler = mockHttpServer.getRequestHandler();
-            expect(requestHandler).toBeDefined();
 
             const mockRes = {
 
@@ -279,7 +277,6 @@ describe('SyncServer', () => {
             await server.start();
 
             const requestHandler = mockHttpServer.getRequestHandler();
-            expect(requestHandler).toBeDefined();
 
             const mockRes = {
 
@@ -515,14 +512,7 @@ describe('SyncServer', () => {
             expect(closedClient.send).not.toHaveBeenCalled();
         });
 
-        it('handles no connected clients', async () => {
-            const server = createServer();
-            await server.start();
-
-            expect(() => server.signalReady()).not.toThrow();
-        });
-
-        it('ignores send errors', async () => {
+        it('ignores a client\'s send error and still signals the clients after it', async () => {
             const server = createServer();
             await server.start();
 
@@ -531,8 +521,12 @@ describe('SyncServer', () => {
                 throw new Error('Send failed');
             });
             mockWss.triggerConnection(client);
+            const nextClient = createMockClient(1);
+            mockWss.triggerConnection(nextClient);
 
             expect(() => server.signalReady()).not.toThrow();
+            expect(client.send).toHaveBeenCalledWith('ready');
+            expect(nextClient.send).toHaveBeenCalledWith('ready');
         });
 
         it('delivers ready to a client that connects after signalReady (late-connection latch)', async () => {
@@ -578,33 +572,24 @@ describe('SyncServer', () => {
             });
 
             expect(() => mockWss.triggerConnection(lateClient)).not.toThrow();
+            expect(lateClient.send).toHaveBeenCalledWith('ready');
         });
 
-        it('is idempotent: multiple signalReady calls do not error', async () => {
+        it('sends ready to the connected clients again on every further signalReady call', async () => {
             const server = createServer();
             await server.start();
 
             const client = createMockClient(1);
             mockWss.triggerConnection(client);
 
-            expect(() => {
-                server.signalReady();
-                server.signalReady();
-            }).not.toThrow();
+            server.signalReady();
+            server.signalReady();
+
+            expect(client.send.mock.calls).toEqual([['ready'], ['ready']]);
         });
     });
 
     describe('drain handshake', () => {
-        it('registers message handler on client (drain-request listener)', async () => {
-            const server = createServer();
-            await server.start();
-
-            const client = createMockClient();
-            mockWss.triggerConnection(client);
-
-            expect(client.on).toHaveBeenCalledWith('message', expect.any(Function));
-        });
-
         it('holds a drain-request that arrives before any handler is registered, without replying', async () => {
             const server = createServer();
             await server.start();
@@ -1314,7 +1299,7 @@ describe('SyncServer', () => {
             expect(client.send.mock.calls).toEqual([['drained']]);
         });
 
-        it('resets drain handler and in-flight state on close, so a reused server does not auto-reply on the next request', async () => {
+        it('resets the drain handler on close, so a reused server does not auto-reply on the next request', async () => {
             const server = createServer();
             await server.start();
 

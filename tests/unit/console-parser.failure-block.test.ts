@@ -144,7 +144,8 @@ describe('failureMessage boundaries', () => {
 
     it('starts after a passing, skipped or pending test\'s line, in either form', () => {
         for(const result of ['(pass) p [1.00ms]', '(skip) s', '(todo) t', '✓ p [1.00ms]', '» s', '✎ t']) {
-            expect(parse(`console output\n${result}\nerror: mine\n(fail) f [1.00ms]\n`)).toEqual([['f', 'error: mine']]);
+            // The text before the line looks like an error, so only the line itself can keep it out of the report.
+            expect(parse(`error: chatter\n${result}\nerror: mine\n(fail) f [1.00ms]\n`)).toEqual([['f', 'error: mine']]);
         }
     });
 

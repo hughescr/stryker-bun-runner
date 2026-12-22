@@ -95,9 +95,6 @@ let runner: BunTestRunner;
 
 beforeEach(async () => {
     restoreEnv = rememberEnv();
-    // Both change what a bun child prints, and FORCE_COLOR also breaks the inspector-URL scrape.
-    Reflect.deleteProperty(process.env, 'CLAUDECODE');
-    Reflect.deleteProperty(process.env, 'FORCE_COLOR');
     originalCwd = process.cwd();
     tempDir = await fsPromises.realpath(await fsPromises.mkdtemp(path.join(tmpdir(), 'test-names-integration-')));
     process.chdir(tempDir);

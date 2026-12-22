@@ -43,7 +43,7 @@ describe('loading the built plugin in Node', () => {
         const entry = path.join(outDir, 'index.js');
         const script = `const plugin = await import(${JSON.stringify(entry)});
 console.log(JSON.stringify({ plugins: plugin.strykerPlugins.length, loaded: process.moduleLoadList }));`;
-        const proc = Bun.spawn(['node', '--input-type=module', '--eval', script], { cwd: repoRoot, stdout: 'pipe', stderr: 'pipe' });
+        const proc = Bun.spawn(['node', '--input-type=module', '--eval', script], { cwd: repoRoot, env: process.env, stdout: 'pipe', stderr: 'pipe' });
         // eslint-disable-next-line n-js/no-unsupported-features/node-builtins -- executed only by Bun's integration-test runtime
         const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
 

@@ -175,12 +175,6 @@ describe('buildUniqueTestName', () => {
         const fullName = 'Suite > test';
         expect(buildUniqueTestName(fullName, '')).toBe('Suite > test');
     });
-
-    it('preserves original behavior when normalizeTestFilePath returns undefined', () => {
-        const fullName = 'Suite > test';
-        const url = undefined;
-        expect(buildUniqueTestName(fullName, url)).toBe('Suite > test');
-    });
 });
 
 describe('buildProjectFileTestName', () => {

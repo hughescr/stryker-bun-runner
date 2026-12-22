@@ -89,15 +89,20 @@ describe('leak guard', () => {
     });
 
     it('reports a process.env key added, changed or removed', () => {
-        const before = takeSnapshot();
+        const unset = takeSnapshot();
         try {
-            process.env.LEAK_GUARD_PROBE = 'set';
+            process.env.LEAK_GUARD_PROBE = 'old';
+            expect(leaksSince(unset)).toEqual(['process.env.LEAK_GUARD_PROBE was added and not restored']);
 
-            expect(leaksSince(before)).toEqual(['process.env.LEAK_GUARD_PROBE was added and not restored']);
+            const set = takeSnapshot();
+            process.env.LEAK_GUARD_PROBE = 'new';
+            expect(leaksSince(set)).toEqual(['process.env.LEAK_GUARD_PROBE was changed and not restored']);
+            delete process.env.LEAK_GUARD_PROBE;
+            expect(leaksSince(set)).toEqual(['process.env.LEAK_GUARD_PROBE was removed and not restored']);
         } finally {
             delete process.env.LEAK_GUARD_PROBE;
         }
-        expect(leaksSince(before)).toEqual([]);
+        expect(leaksSince(unset)).toEqual([]);
     });
 
     it('reports a process listener added and not removed', () => {

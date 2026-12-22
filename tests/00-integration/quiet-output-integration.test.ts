@@ -16,7 +16,7 @@
  * hit-limit-integration.test.ts).
  *
  * Bun prints passing tests unless an AI-agent variable (CLAUDECODE, AGENT, …)
- * switches it to its quiet agent reporter, so those are removed for this file.
+ * switches it to its quiet agent reporter; tests/test-preload.ts removes those.
  */
 
 import * as fsPromises from 'node:fs/promises';
@@ -38,9 +38,6 @@ import { resetAllMocks } from '../test-preload.js';
 
 // Real bun children: the runner's own timers have to run on real time here.
 allowRealTimersFromSource();
-
-/** Variables that change what `bun test` prints (see bench/README.md); FORCE_COLOR also breaks the inspector-URL scrape. */
-const OUTPUT_CHANGING_ENV = ['CLAUDECODE', 'AGENT', 'AI_AGENT', 'REPL_ID', 'CURSOR_TRACE_ID', 'GITHUB_ACTIONS', 'FORCE_COLOR', 'NO_COLOR'];
 
 /**
  * The active mutant: as the coverage preload sets it before any test file loads, or, for the
@@ -122,9 +119,6 @@ let originalCwd: string;
 
 beforeAll(async () => {
     restoreEnv = rememberEnv();
-    for(const name of OUTPUT_CHANGING_ENV) {
-        Reflect.deleteProperty(process.env, name);
-    }
     tempDir = await fsPromises.realpath(await fsPromises.mkdtemp(path.join(tmpdir(), 'quiet-output-integration-')));
     await fsPromises.mkdir(path.join(tempDir, 'private'), { mode: 0o700 });
     testFiles = Object.keys(FILES).map(name => path.join(tempDir, name));
@@ -143,10 +137,11 @@ afterEach(() => {
 });
 
 afterAll(async () => {
+    // The run directory is keyed by the cwd: remove it while still there.
+    await fsPromises.rm(await resolveRunTempDir(), { recursive: true, force: true });
     process.chdir(originalCwd);
     restoreEnv();
     await fsPromises.rm(tempDir, { recursive: true, force: true });
-    await fsPromises.rm(await resolveRunTempDir(), { recursive: true, force: true });
     resetAllMocks();
 });
 

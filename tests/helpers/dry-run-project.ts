@@ -218,7 +218,6 @@ export function useDryRunProjects(prefix: string, hooks: FileHooks): DryRunProje
     const { beforeAll, afterEach, afterAll } = hooks;
     let root = '';
     let originalCwd = '';
-    let originalForceColor: string | undefined;
     let browserslistQuiet: string | undefined;
 
     // Real bun children: the runner's own timers have to run on real time here.
@@ -233,9 +232,6 @@ export function useDryRunProjects(prefix: string, hooks: FileHooks): DryRunProje
     };
 
     beforeAll(async () => {
-        // See inspector-integration.test.ts: a set FORCE_COLOR breaks the inspector-URL scrape.
-        originalForceColor = process.env.FORCE_COLOR;
-        delete process.env.FORCE_COLOR;
         browserslistQuiet = process.env[BROWSERSLIST_QUIET];
         process.env[BROWSERSLIST_QUIET] = '1';
         originalCwd = process.cwd();
@@ -251,9 +247,6 @@ export function useDryRunProjects(prefix: string, hooks: FileHooks): DryRunProje
     });
 
     afterAll(async () => {
-        if(originalForceColor !== undefined) {
-            process.env.FORCE_COLOR = originalForceColor;
-        }
         if(browserslistQuiet === undefined) {
             delete process.env[BROWSERSLIST_QUIET];
         } else {

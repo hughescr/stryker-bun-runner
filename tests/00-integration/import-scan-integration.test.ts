@@ -655,14 +655,16 @@ describe('the import scan helper on the fixture table (real bun, launched as the
         const saved = process.env.BUN_OPTIONS;
         process.env.BUN_OPTIONS = `--preload ${path.join(bunfig.dir, 'boom.js')}`;
         try {
-            await runImportScan(macro.input, { bunPath: process.execPath, workDir });
-            await runImportScan(bunfig.input, { bunPath: process.execPath, workDir });
+            const macroReport = await runImportScan(macro.input, { bunPath: process.execPath, workDir });
+            expect(macroReport.failure).toBeNull();
+            const bunfigReport = await runImportScan(bunfig.input, { bunPath: process.execPath, workDir });
+            expect(bunfigReport.failure).toBeNull();
         } finally {
             restoreEnv('BUN_OPTIONS', saved);
         }
 
-        await expect(readFile(path.join(macro.dir, 'MACRO-RAN'), 'utf8')).rejects.toThrow();
-        await expect(readFile(path.join(bunfig.dir, 'PRELOAD-RAN'), 'utf8')).rejects.toThrow();
+        await expect(readFile(path.join(macro.dir, 'MACRO-RAN'), 'utf8')).rejects.toThrow('ENOENT');
+        await expect(readFile(path.join(bunfig.dir, 'PRELOAD-RAN'), 'utf8')).rejects.toThrow('ENOENT');
     });
 
     it('keeps the NODE_ENV guard (gate-node-env-test) whatever NODE_ENV and BUN_ENV the runner has, which bun\'s transpiler would fold it to', async () => {
@@ -689,7 +691,7 @@ describe('the import scan helper on the fixture table (real bun, launched as the
 
     it('the control: bun run from the project directory does run its bunfig preload, so the b-bunfig sentinel works', async () => {
         const bunfig = fixtures.get('b-bunfig')!;
-        const child = Bun.spawn([process.execPath, path.join(bunfig.dir, 'src/z.js')], { cwd: bunfig.dir, stdout: 'ignore', stderr: 'ignore' });
+        const child = Bun.spawn([process.execPath, path.join(bunfig.dir, 'src/z.js')], { cwd: bunfig.dir, env: process.env, stdout: 'ignore', stderr: 'ignore' });
         await child.exited;
 
         expect(await readFile(path.join(bunfig.dir, 'PRELOAD-RAN'), 'utf8')).toBe('ran');

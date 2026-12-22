@@ -1,4 +1,25 @@
 /**
+ * Variables that change what bun prints (see bench/README.md). FORCE_COLOR also breaks the
+ * inspector-URL scrape, and colours even a number a child prints with console.log.
+ */
+const OUTPUT_CHANGING_ENV = ['CLAUDECODE', 'AGENT', 'AI_AGENT', 'REPL_ID', 'CURSOR_TRACE_ID', 'GITHUB_ACTIONS', 'FORCE_COLOR', 'NO_COLOR'];
+
+/**
+ * Remove those variables, so that every bun child the tests start prints the same wherever the suite
+ * runs: a terminal, an AI agent's shell or CI. tests/test-preload.ts calls it once, before any test
+ * file loads. A test of one of the variables sets it itself. They are deleted, not emptied: bun takes
+ * an empty FORCE_COLOR as set.
+ *
+ * Bun.spawn and Bun.spawnSync give a child the environment bun started with unless they are passed
+ * one, so a test that starts bun with them passes `env: process.env` (node:child_process does not need it).
+ */
+export function removeOutputChangingEnv(): void {
+    for(const name of OUTPUT_CHANGING_ENV) {
+        Reflect.deleteProperty(process.env, name);
+    }
+}
+
+/**
  * Remember process.env as it is now. The returned function puts it back: keys
  * added since are deleted, changed or removed keys get their old values. It
  * edits process.env in place, never replacing the object (assigning a plain
