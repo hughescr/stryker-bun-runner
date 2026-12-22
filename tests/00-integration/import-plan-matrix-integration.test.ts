@@ -366,8 +366,9 @@ describe('the issue #3 shape: a file matched by mutate that no test imports reje
 
         expect(scanAnswerOf(logged)).toBe('none');
         expect(runsOf(logged)).toEqual({ plain: 0, inspected: 1 });
-        const failure = 'stryker-bun-runner: dry run data-completeness check failed — bun\'s console summary reported 1 failing test(s), '
-          + 'but none of them could be attributed to an individual test. bun\'s stderr holds 2 "Unhandled error between tests" block(s)';
+        // Bun 1.5 counts the rejection as an error, not a failing test, and still runs the file's tests.
+        const failure = 'stryker-bun-runner: dry run data-completeness check failed — bun\'s console summary reported 1 error(s) raised outside any test. '
+          + 'bun\'s stderr holds 1 "Unhandled error between tests" block(s)';
         expect(errorOf(result)).toStartWith(failure);
         expect(errorOf(result)).toContain('main.js needs a browser');
         expect(errorOf(result)).toContain(`Stack frames point at ${path.join(process.cwd(), 'src/main.js')} (block 1). `);

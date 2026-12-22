@@ -431,7 +431,18 @@ function propsChanged({ entry, names, values }: PropsState): boolean {
     return false;
 }
 
-function propsLeaks(state: PropsState, leaks: Leak[]): void {
+const TIMER_FUNCTIONS: ReadonlySet<string> = new Set(['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']);
+
+/**
+ * Whether `key` is a global that jest.useFakeTimers() replaces. Since bun 1.5 it puts
+ * new functions there on every call, and jest.useRealTimers() puts the old ones back, so
+ * with fake timers on, then or now, a difference is the fake clock and not a leak of its own.
+ */
+function isTimerFunction(entry: Watched, key: string): boolean {
+    return entry.target === globalThis && TIMER_FUNCTIONS.has(key);
+}
+
+function propsLeaks(state: PropsState, fakeClock: boolean, leaks: Leak[]): void {
     const { entry: { label, target }, names, values } = state;
     const now = recordProps(state.entry);
     const later = new Map(now.names.map((name, i) => [name, now.values[i]]));
@@ -444,7 +455,7 @@ function propsLeaks(state: PropsState, leaks: Leak[]): void {
         const value = later.get(key);
         later.delete(key);
         // A tracked spy is reported as one, with the line that made it.
-        if(!sameValue(was, value) && !spies.some(record => record.spy === value)) {
+        if(!sameValue(was, value) && !(fakeClock && isTimerFunction(state.entry, key)) && !spies.some(record => record.spy === value)) {
             leaks.push({ description: `${label}.${key} was replaced by ${describeValue(value)} and not restored`, undo: () => undoProperty(target, key, was) });
         }
     }
@@ -585,13 +596,15 @@ function listenerLeaks(event: string, was: readonly unknown[], leaks: Leak[]): v
  */
 export function findLeaks(since: Snapshot): Leak[] {
     const leaks: Leak[] = [];
+    const fakeTimers = jest.isFakeTimers();
+    const fakeClock = since.fakeTimers || fakeTimers;
     spyLeaks(since.spies, leaks);
     for(const state of since.mocks) {
         mockLeaks(state, leaks);
     }
     for(const state of since.props) {
         if(propsChanged(state)) {
-            propsLeaks(state, leaks);
+            propsLeaks(state, fakeClock, leaks);
         }
     }
     if(envChanged(since)) {
@@ -607,7 +620,6 @@ export function findLeaks(since: Snapshot): Leak[] {
             listenerLeaks(event, was, leaks);
         }
     }
-    const fakeTimers = jest.isFakeTimers();
     if(since.fakeTimers !== fakeTimers) {
         leaks.push(fakeTimers
             ? { description: 'fake timers are still installed (call jest.useRealTimers() after the test)', undo: () => jest.useRealTimers() }

@@ -397,12 +397,23 @@ describe('mutant-run verdicts through a real BunTestRunner', () => {
         expect(await mutantRun('load', [id('c1')])).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [id('c1')], nrOfTests: 1 });
     }, 60_000);
 
-    test('a test file fails to load while other files\' tests pass, without bail: Killed with an empty killedBy', async () => {
-        expect(await mutantRun('load', undefined, { disableBail: true })).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [], nrOfTests: 12 });
+    /**
+     * The files run in the order of the dry run's timings, which varies. After a.test.ts, whose test prints, the failing
+     * file's error block cannot be pinned on it, and nothing is credited; before it, a run of the file alone credits its test.
+     */
+    const killedByNoneOr = (killer: string, nrOfTests: number): unknown[] => [[], [killer]]
+        .map(killedBy => expect.objectContaining({ status: MutantRunStatus.Killed, killedBy, nrOfTests }) as unknown);
+
+    test('a test file fails to load while other files\' tests pass, without bail: Killed, by that file\'s test or by none', async () => {
+        const result = await mutantRun('load', undefined, { disableBail: true });
+
+        expect(killedByNoneOr(id('c1'), 12)).toContainEqual(result);
     }, 60_000);
 
-    test('a describe body throws while other files\' tests pass: Killed with an empty killedBy', async () => {
-        expect(await mutantRun('describe', undefined)).toMatchObject({ status: MutantRunStatus.Killed, killedBy: [], nrOfTests: 11 });
+    test('a describe body throws while other files\' tests pass: Killed, by that file\'s test or by none', async () => {
+        const result = await mutantRun('describe', undefined);
+
+        expect(killedByNoneOr(id('d1'), 11)).toContainEqual(result);
     }, 60_000);
 
     /** The verdict for a run that exited 0 before bun printed its summary: caught, but by no failing test. */

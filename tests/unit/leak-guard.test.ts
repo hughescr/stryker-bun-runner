@@ -137,6 +137,31 @@ describe('leak guard', () => {
         expect(leaksSince(before)).toEqual([]);
     });
 
+    it('reports no timer function when a test turns fake timers off and on again under a file that installed them', () => {
+        jest.useFakeTimers();
+        try {
+            const before = takeSnapshot();
+            jest.useRealTimers();
+            jest.useFakeTimers();
+
+            expect(leaksSince(before)).toEqual([]);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('reports a timer function replaced under the real clock', () => {
+        const { clearTimeout: original } = globalThis;
+        const before = takeSnapshot();
+        globalThis.clearTimeout = noop;
+        try {
+            expect(leaksSince(before)).toEqual([expect.stringContaining('globalThis.clearTimeout was replaced by') as unknown as string]);
+        } finally {
+            globalThis.clearTimeout = original;
+        }
+        expect(leaksSince(before)).toEqual([]);
+    });
+
     it('reports a global property replaced, and one added', () => {
         const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
         const before = takeSnapshot();

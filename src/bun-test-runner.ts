@@ -3459,7 +3459,7 @@ export class BunTestRunner implements TestRunner {
             resultTestIds:         tests.map(t => t.id),
             duplicateFoundIdCount: inspectorState.duplicateFoundIdCount,
         };
-        const gateReasons = this.findCompletenessProblems(facts, parsed.summaryFailed, tests, result.stderr, run.imported, [spawnInfo.syncToken]);
+        const gateReasons = this.findCompletenessProblems(facts, { failed: parsed.summaryFailed, errors: parsed.summaryErrors }, tests, result.stderr, run.imported, [spawnInfo.syncToken]);
         profile?.at('gateChecked');
         if(gateReasons.length > 0) {
             // Only a run that fails here has anything to save; the message is bounded, the file is not.
@@ -4754,7 +4754,7 @@ export class BunTestRunner implements TestRunner {
    */
     private checkDryRunProcessResult(
         result:        { timedOut: boolean, memoryLimitExceeded?: boolean, exitCode: number | null, signal?: NodeJS.Signals | null, stderr: string, spawnError?: string },
-        parsed:        { failed: number },
+        parsed:        { failed: number, summaryErrors: number },
         testHierarchy: TestInfo[],
         secrets:       readonly string[]
     ): DryRunResult | null {
@@ -4788,6 +4788,12 @@ export class BunTestRunner implements TestRunner {
             // when bun's own stdout/stderr recap is truncated or missing (the incident
             // this addresses), so it goes ahead of the raw stderr that may be useless.
             const failureDetails = this.formatInspectorFailureDetails(testHierarchy);
+            // bun counts some errors raised outside any test as errors and not as failures: a describe
+            // body that throws and, since bun 1.5, a promise rejected while a file loads. The process
+            // itself ran to its summary, so the completeness gate reports them, with their blocks.
+            if(parsed.summaryErrors > 0 && !result.signal && failureDetails === '') {
+                return null;
+            }
             // A signal death has exitCode null; name the signal rather than "exit code null".
             // Status semantics are unchanged: still an Error (a dry run with no parsed
             // failures has no kill to score, so there is no Killed/Error policy question here).
@@ -4961,7 +4967,8 @@ export class BunTestRunner implements TestRunner {
    * failures, which bun counts as failures with no inspector events.
    *
    * Besides the data-loss checks, it fails when bun's summary counts failing
-   * tests but none of them could be attributed to a test (Signal C, below).
+   * tests but none of them could be attributed to a test, or counts only errors
+   * raised outside any test (Signal C, below).
    *
    * `wasClosedUnexpectedly` is NEVER a trigger: bun closes the inspector socket
    * a few ms after the drain acknowledgment on healthy runs. It is added to the
@@ -4975,7 +4982,7 @@ export class BunTestRunner implements TestRunner {
    */
     private findCompletenessProblems(
         facts:                  DryRunCompletenessFacts,
-        summaryFailed:          number,
+        summary:                { readonly failed: number, readonly errors: number },
         tests:                  readonly Pick<RunnerTestResult, 'status'>[],
         stderr:                 string,
         eagerModules:           readonly string[],
@@ -4991,11 +4998,11 @@ export class BunTestRunner implements TestRunner {
         // Signal C (unattributable failures): bun's own summary reported failing
         // test(s), yet not one of them survives into `tests` as Failed. The gate's
         // precondition above already returned when any failure WAS identified, so
-        // reaching here with summaryFailed > 0 means the count and the per-test data
-        // flatly disagree. Proceeding would report a dry run as Complete while
-        // silently dropping every failure it contains — a suite with an unloadable
-        // spec file then scores 100%.
-        if(summaryFailed > 0) {
+        // reaching here with a failure count means the count and the per-test data
+        // flatly disagree. An error count alone is the same: bun fails the run for it.
+        // Proceeding would report a dry run as Complete while silently dropping every
+        // failure it contains — a suite with an unloadable spec file then scores 100%.
+        if(summary.failed > 0 || summary.errors > 0) {
             // Stderr is included here rather than left to warnOnUnidentifiedDryRunFailure:
             // that warn is deliberately skipped once the gate fires (see its 'does not
             // double-message' test), and for this signal stderr is the one datum that
@@ -5003,7 +5010,9 @@ export class BunTestRunner implements TestRunner {
             // error between tests" blocks at the TOP of stderr, far from the tail, so the
             // blocks come first; the tail is only the fallback when there are none (e.g.
             // an unresolvable import in a spec file).
-            const unattributed = `bun's console summary reported ${summaryFailed} failing test(s), but none of them could be attributed to an individual test`;
+            const unattributed = summary.failed > 0
+                ? `bun's console summary reported ${summary.failed} failing test(s), but none of them could be attributed to an individual test`
+                : `bun's console summary reported ${summary.errors} error(s) raised outside any test`;
             const unhandled = describeUnhandledErrors(stderr, eagerModules, secrets);
             if(unhandled === undefined) {
                 reasons.push(

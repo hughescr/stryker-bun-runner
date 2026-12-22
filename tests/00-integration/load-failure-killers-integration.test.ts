@@ -455,8 +455,8 @@ describe('a mutant that makes a test file fail to load (real bun children)', () 
             const warned = unattributed(logged);
             expect(warned).toHaveLength(1);
             expect(warned[0]).toContain(`and re-run alone with the mutant, no file reproduced the load failure: ${SLOW_TEST} exited 0 (summary: 1 pass / 0 fail / 1 expect() calls / Ran 1 test across 1 file.`);
-            expect(warned[0]).toContain('Ran 2 tests across 2 files.');
-            expect(warned[0]).toContain('Bailed out after 1 failure');
+            // Bun 1.5 counts the timer's error as an error, not a failure, so bail does not stop the run.
+            expect(warned[0]).toContain('(summary: 2 pass / 0 fail / 1 error / 2 expect() calls / Ran 2 tests across 2 files.');
         } finally {
             await runner.dispose();
         }
