@@ -346,7 +346,7 @@ Most projects need no config change, but these differ from 1.4:
 
 | Component | Supported | Notes |
 |---|---|---|
-| Bun | 1.4.0 or later | Tested with 1.4.0, 1.4.2 and 1.4.3. 1.4.0 is the oldest release the runner's test suite is run against, so older versions are not supported. |
+| Bun | 1.4.0 or later | Tested with 1.4.0, 1.4.2, 1.4.3 and 1.5.0. 1.4.0 is the oldest release the runner's test suite is run against, so older versions are not supported. |
 | `@stryker-mutator/core` | 9.x or 10.x | Peer dependency. Stryker's `testFiles` option needs 9.6 or later. |
 | Node.js | 20 or later with Stryker 9; 22 or later with Stryker 10 | Stryker runs on Node; only the test processes run on Bun. |
 | `typescript` | 6 or earlier, when your project has a `tsconfig.json` | Peer dependency (`<7`): bun warns and npm refuses to install next to TypeScript 7, and a project without TypeScript gets TypeScript 6. Stryker reads `tsconfig.json` with it, with or without a checker, and TypeScript 7's package cannot (see [Install](#1-install)). TypeScript 7 can only be added next to it, for the [native checker](#typescript-7s-native-checker-experimental). |
