@@ -54,7 +54,7 @@ export default defineBoundaries({
         parsers:   'src/parsers',
         coverage:  'src/coverage',
         runner:    ['src/bun-test-runner.ts', 'src/process-runner.ts', 'src/run-profile.ts', 'src/dry-run-completeness.ts', 'src/drain-handshake.ts', 'src/load-failure-killers.ts', 'src/options.ts'],
-        checker:   'src/checker-tsconfig.ts',
+        checker:   ['src/checker-tsconfig.ts', 'src/checker-compiler.ts'],
         main:      'src/index.ts',
     },
     allow: {

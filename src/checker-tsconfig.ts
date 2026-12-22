@@ -7,23 +7,21 @@
  * that tsconfig includes the tests, every mutant in a widely imported module
  * re-checks the test suite too. {@link withTestFilesExcludedFromTypeCheck}
  * derives, at config time, a tsconfig that extends the project's own and lists
- * only the code under test, and points the checker at it.
+ * only the code under test, and points the checker at it. It reads the project with
+ * the compiler installed there, whichever API that has (checker-compiler.ts).
  *
  * No plugin can do this unasked: Stryker freezes its options before it creates
  * any plugin, and starts the checker processes before any test runner exists.
  */
 
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { PartialStrykerOptions } from '@stryker-mutator/api/core';
 import { glob } from 'tinyglobby';
-import type * as TypeScript from 'typescript';
+import { type Compiler, CompilerFailure, type CompilerProgram, type CompilerProject, loadCompiler, type ProgramInput, type TypeCheckError } from './checker-compiler.js';
 import { splitBunConfigArg } from './utils/bun-args.js';
 import { readBunfigTestPreloads } from './utils/bunfig-sanitizer.js';
 import { discoverTestFiles } from './utils/test-file-discovery.js';
-
-type TS = typeof TypeScript;
 
 /**
  * Stand-in for Stryker's default `mutate` patterns, which all match under these
@@ -63,73 +61,27 @@ interface ConfigView {
     bun?:       { bunArgs?: string[], testFiles?: string[] }
 }
 
-/** The compiler API functions this module calls: a `typescript` export without all of them cannot be used. */
-const COMPILER_API = [
-    'createProgram',
-    'formatDiagnostic',
-    'getParsedCommandLineOfConfigFile',
-    'isExternalModule',
-    'isModuleDeclaration',
-    'isStringLiteral',
-    'parseJsonSourceFileConfigFileContent',
-    'parseJsonText',
-    'preProcessFile',
-    'resolveModuleName',
-] as const;
-
-/** Why this module cannot use the typescript in `cwd` when it cannot be loaded or has no usable compiler API. */
-function cannotLoad(cwd: string): { problem: string } {
-    return { problem: `typescript cannot be loaded from ${cwd}; install it there` };
-}
-
-/**
- * `exported`, what `typescript` in `cwd` exports, as the compiler, or why this module cannot use
- * it (the reason, to log): it lacks one of the {@link COMPILER_API} functions (a null export, or
- * a shim). An export without them whose version is 7 or later is TypeScript 7, whose package
- * exports only its version, and gets its own reason.
- */
-function checkTypeScript(exported: unknown, cwd: string): { ts: TS } | { problem: string } {
-    const candidate = exported as Partial<Record<string, unknown>> | null | undefined;
-    if(COMPILER_API.every(name => typeof candidate?.[name] === 'function')) {
-        return { ts: exported as TS };
-    }
-    const version = String(candidate?.version);
-    if(Number.parseInt(version, 10) >= 7) {
-        return { problem: `typescript ${version} in ${cwd} is TypeScript 7 or later, which has no compiler API to read the tsconfig with, so the config is left as it is; install typescript 6 or earlier, which Stryker needs too (TypeScript 7 can go beside it as @typescript/native)` };
-    }
-    return cannotLoad(cwd);
-}
-
-/** The project's own typescript, or why this module cannot use it: see {@link checkTypeScript}; when it cannot be loaded at all, the checker cannot run either. */
-function loadTypeScript(cwd: string): { ts: TS } | { problem: string } {
-    try {
-        return checkTypeScript(createRequire(path.join(cwd, 'package.json'))('typescript'), cwd);
-    } catch{
-        return cannotLoad(cwd);
-    }
-}
-
 /**
  * The project `tsconfigPath` describes, with `extends`, `files`, `include` and
- * `exclude` applied by TypeScript itself. A `problem` (the reason, to log)
+ * `exclude` applied by the compiler itself. A `problem` (the reason, to log)
  * instead when there is nothing this module can safely derive from: a missing
  * or broken tsconfig (left for the checker to report as it always has), or one
  * with project references, which puts the checker in build mode with one
  * program per referenced project. `shown` is how the tsconfig is named in that
  * reason.
  */
-function readProject(ts: TS, tsconfigPath: string, shown: string): { project: TypeScript.ParsedCommandLine } | { problem: string } {
-    const parsed = ts.getParsedCommandLineOfConfigFile(tsconfigPath, undefined, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined });
-    if(parsed === undefined) {
+async function readProject(compiler: Compiler, tsconfigPath: string, shown: string): Promise<{ project: CompilerProject } | { problem: string }> {
+    const project = await compiler.readConfig(tsconfigPath);
+    if(project === undefined) {
         return { problem: `${shown} not found; set tsconfigFile` };
     }
-    if(parsed.errors.length > 0) {
+    if(project.hasErrors) {
         return { problem: `${shown} has errors; fix them (tsc -p ${shown} lists them)` };
     }
-    if(parsed.projectReferences !== undefined) {
+    if(project.hasProjectReferences) {
         return { problem: `${shown} uses project references, which are not supported` };
     }
-    return { project: parsed };
+    return { project };
 }
 
 /**
@@ -167,57 +119,43 @@ async function findMutateFiles(config: ConfigView, cwd: string): Promise<Set<str
     return new Set(await glob(patterns, { cwd, absolute: true }));
 }
 
-/** The project's files that another of its files imports, resolved the way TypeScript resolves them. */
-function findImportedFiles(ts: TS, project: TypeScript.ParsedCommandLine): Set<string> {
-    const imported = new Set<string>();
-    for(const file of project.fileNames) {
-        for(const { fileName } of ts.preProcessFile(ts.sys.readFile(file)!).importedFiles) {
-            const resolved = ts.resolveModuleName(fileName, file, project.options, ts.sys).resolvedModule;
-            if(resolved) {
-                imported.add(resolved.resolvedFileName);
-            }
-        }
-    }
-    return imported;
+/**
+ * The project's files to list in the derived tsconfig: those that are not tests, except the ones another
+ * file of the project imports, unless a `mutate` pattern covers them or they affect files that do not
+ * import them. What the listed files import comes in through the import.
+ */
+async function findEntryPoints(original: CompilerProgram, project: CompilerProject, testFiles: ReadonlySet<string>, mutateFiles: ReadonlySet<string>): Promise<string[]> {
+    const facts = await original.inspectFiles(project.fileNames);
+    const imported = new Set(facts.flatMap(file => file.imports));
+    const affecting = new Set(facts.filter(file => file.affectsOtherFiles).map(file => file.fileName));
+    return project.fileNames.filter(file => !testFiles.has(file) && (mutateFiles.has(file) || !imported.has(file) || affecting.has(file)));
 }
 
 /**
- * Whether a file shapes the types of the files that do not import it: a global
- * script (no imports or exports), or a module with a `declare global` or
- * `declare module "x"` augmentation. Leaving such a file out of the program
- * changes what the rest of the program means, even when only tests import it.
+ * What the program of a project is made from. The checker turns `composite` off in single-project mode,
+ * and with it on every imported file missing from `files` would be an error, so the programs compared
+ * here do the same.
  */
-function affectsOtherFiles(ts: TS, file: TypeScript.SourceFile): boolean {
-    // eslint-disable-next-line no-bitwise -- node flags are a bitmask
-    const isAugmentation = (statement: TypeScript.Statement): boolean => ts.isModuleDeclaration(statement) && (ts.isStringLiteral(statement.name) || (statement.flags & ts.NodeFlags.GlobalAugmentation) !== 0);
-    return !ts.isExternalModule(file) || file.statements.some(statement => isAugmentation(statement));
+function programInput({ fileNames, options }: CompilerProject): ProgramInput {
+    return { fileNames, options: { ...options, composite: false } };
+}
+
+/** Which error it is, and where. */
+function errorKey({ fileName, start, code }: TypeCheckError): string {
+    return `${fileName}:${start}:${code}`;
 }
 
 /**
- * A program over the project's files. The checker turns `composite` off in
- * single-project mode, and with it on every imported file missing from `files`
- * would be an error, so the programs compared here do the same.
+ * The type errors the derived program, which consists of `derivedFiles`, has in files other than tests
+ * that the original program does not have in the same place. Only the files with an error in the derived
+ * program are checked in the original, so a clean derived program costs one check of the code under test
+ * and no more.
  */
-function createProgram(ts: TS, project: TypeScript.ParsedCommandLine, oldProgram?: TypeScript.Program): TypeScript.Program {
-    return ts.createProgram({ rootNames: project.fileNames, options: { ...project.options, composite: false }, oldProgram });
-}
-
-/** Where an error sits, within its file. */
-function errorKey(error: TypeScript.Diagnostic): string {
-    return `${error.start}:${error.code}`;
-}
-
-/**
- * The type errors the derived program has in files other than tests that the
- * original program does not have in the same place. Only the files with an
- * error in the derived program are checked in the original, so a clean derived
- * program costs one check of the code under test and no more.
- */
-function findNewErrors(derived: TypeScript.Program, original: TypeScript.Program, testFiles: ReadonlySet<string>): TypeScript.Diagnostic[] {
-    return derived.getSourceFiles()
-        .filter(file => !testFiles.has(file.fileName))
-        .flatMap(file => derived.getSemanticDiagnostics(file))
-        .filter(error => !original.getSemanticDiagnostics(original.getSourceFile(error.file!.fileName)).some(known => errorKey(known) === errorKey(error)));
+async function findNewErrors(derived: CompilerProgram, derivedFiles: readonly string[], original: CompilerProgram, testFiles: ReadonlySet<string>): Promise<TypeCheckError[]> {
+    const errors = await derived.findTypeErrors(derivedFiles.filter(file => !testFiles.has(file)));
+    const known = await original.findTypeErrors([...new Set(errors.map(error => error.fileName))]);
+    const knownKeys = new Set(known.map(error => errorKey(error)));
+    return errors.filter(error => !knownKeys.has(errorKey(error)));
 }
 
 /**
@@ -268,11 +206,10 @@ function derivedHeader(source: string): string {
     ].join('\n');
 }
 
-/** The derived tsconfig's text. */
-function renderDerivedTsconfig(sourcePath: string, derivedPath: string, project: TypeScript.ParsedCommandLine, entryPoints: readonly string[]): string {
-    const source = path.basename(sourcePath);
-    const body = {
-        'extends': `./${source}`,
+/** The derived tsconfig, without its header. */
+function derivedTsconfig(sourcePath: string, derivedPath: string, project: CompilerProject, entryPoints: readonly string[]): object {
+    return {
+        'extends': `./${path.basename(sourcePath)}`,
         // In single-project mode the checker turns composite off and deletes declarationDir
         // from the tsconfig it is given. Inherited from the original instead, declarationDir
         // would fail every check (TS5069) wherever composite was what implied declaration.
@@ -280,17 +217,69 @@ function renderDerivedTsconfig(sourcePath: string, derivedPath: string, project:
         include:   [],
         files:     entryPoints.map(file => path.relative(path.dirname(derivedPath), file)),
     };
-    return `${derivedHeader(source)}${JSON.stringify(body, null, 2)}\n`;
+}
+
+/**
+ * {@link withTestFilesExcludedFromTypeCheck} for a config that has the TypeScript checker, with the
+ * compiler of the project in `cwd`.
+ */
+async function excludeTestFiles<T extends PartialStrykerOptions>(config: T, cwd: string, compiler: Compiler): Promise<T & PartialStrykerOptions> {
+    const sourcePath = path.resolve(cwd, config.tsconfigFile ?? 'tsconfig.json');
+    const shownSource = path.relative(cwd, sourcePath);
+    const read = await readProject(compiler, sourcePath, shownSource);
+    if('problem' in read) {
+        return leaveUnchanged(config, read.problem);
+    }
+    const { project } = read;
+    const testFiles = await findTestFiles(config as ConfigView, cwd);
+    if(!project.fileNames.some(file => testFiles.has(file))) {
+        return leaveUnchanged(config, `${shownSource} includes no test files, so there is nothing to exclude`);
+    }
+    const mutateFiles = await findMutateFiles(config as ConfigView, cwd);
+    const original = await compiler.createProgram(programInput(project));
+    const entryPoints = await findEntryPoints(original, project, testFiles, mutateFiles);
+    if(entryPoints.length === 0) {
+        return leaveUnchanged(config, `${shownSource} would have no files left once test files are excluded`);
+    }
+    const derivedPath = path.join(path.dirname(sourcePath), `${path.basename(sourcePath, '.json')}${DERIVED_SUFFIX}`);
+    const shownDerived = path.relative(cwd, derivedPath);
+    const tsconfig = derivedTsconfig(sourcePath, derivedPath, project, entryPoints);
+    const derived = await compiler.createProgram(programInput(await compiler.parseConfig(tsconfig, derivedPath)));
+    const derivedFiles = await derived.fileNames();
+    const newErrors = await findNewErrors(derived, derivedFiles, original, testFiles);
+    if(newErrors.length > 0) {
+        const quoted = newErrors.slice(0, MAX_QUOTED_ERRORS).map(error => error.describe()).join('; ');
+        return leaveUnchanged(config, `leaving test files out would add type errors, so ${shownSource} stays in use. First: ${quoted}`);
+    }
+    const text = `${derivedHeader(path.basename(sourcePath))}${JSON.stringify(tsconfig, null, 2)}\n`;
+    const failure = await updateDerivedFile(derivedPath, shownDerived, text);
+    if(failure !== undefined) {
+        return leaveUnchanged(config, failure);
+    }
+    const inDerived = new Set(derivedFiles);
+    const kept = project.fileNames.filter(file => inDerived.has(file)).length;
+    // eslint-disable-next-line no-console -- the one info line this module logs when it succeeds
+    console.info(`${LOG_PREFIX}using ${shownDerived}, ${project.fileNames.length - kept} test/helper files excluded, ${kept} files kept`);
+    return {
+        ...config,
+        tsconfigFile: shownDerived,
+        ...(config.ignorePatterns && { ignorePatterns: [...config.ignorePatterns, `!${shownDerived}`] }),
+    };
 }
 
 /**
  * Point @stryker-mutator/typescript-checker at a copy of the project's tsconfig
  * without the tests, so mutants are type-checked against the code under test only.
  *
- * Reads the config's `tsconfigFile` (default `tsconfig.json`) with the
- * project's own TypeScript and writes `<name>.stryker-checker.json` next to it.
- * That file extends the original and lists as `files` every file of the project
- * except:
+ * Reads the config's `tsconfigFile` (default `tsconfig.json`) with the compiler
+ * installed in the project: `tsrs` 7.1 or later, else `typescript` 7.1 or later,
+ * else `typescript` 6 or earlier. (The checker's own needs are separate: its default
+ * mode takes `typescript` 6 or earlier.) A `tsrs` that is older, or cannot be loaded
+ * or started, is passed over for `typescript`. The first two run in a process of
+ * their own, which is told to end before this returns.
+ *
+ * Writes `<name>.stryker-checker.json` next to the original. That file extends it
+ * and lists as `files` every file of the project except:
  * - test files, by this runner's rules: Bun's naming rules under bunfig's
  *   `[test].root`, `bun.testFiles` and Stryker's `testFiles` patterns;
  * - bunfig `[test].preload` scripts;
@@ -309,12 +298,13 @@ function renderDerivedTsconfig(sourcePath: string, derivedPath: string, project:
  *
  * Logs one line per call: `console.info` on success, `console.warn` with the
  * reason on every fallback. Returns `config` itself, writing nothing, when
- * `checkers` does not include `typescript`, typescript cannot be loaded from
- * `cwd` or exports no compiler API to read the tsconfig with (a shim, or TypeScript
- * 7 or later, which gets its own reason), the tsconfig is missing, has errors or uses project references,
- * includes no test files, would be left with no files at all, leaving the tests
- * out adds type errors, or the derived file cannot be written or belongs to
- * somebody else (it has no generated header).
+ * `checkers` does not include `typescript`, the project has no usable compiler
+ * (none that can be loaded from `cwd` and started; `typescript` 7.0, which has only
+ * a preview of its compiler API, gets its own reason), the compiler fails on the way,
+ * the tsconfig is missing, has errors or uses project references, includes no test
+ * files, would be left with no files at all, leaving the tests out adds type errors,
+ * or the derived file cannot be written or belongs to somebody else (it has no
+ * generated header).
  *
  * @example
  * // stryker.conf.mjs
@@ -327,50 +317,19 @@ export async function withTestFilesExcludedFromTypeCheck<T extends PartialStryke
         console.info(`${LOG_PREFIX}not applied: the config's checkers do not include 'typescript'`);
         return config;
     }
-    const loaded = loadTypeScript(cwd);
+    const loaded = await loadCompiler(cwd);
     if('problem' in loaded) {
         return leaveUnchanged(config, loaded.problem);
     }
-    const { ts } = loaded;
-    const sourcePath = path.resolve(cwd, config.tsconfigFile ?? 'tsconfig.json');
-    const shownSource = path.relative(cwd, sourcePath);
-    const read = readProject(ts, sourcePath, shownSource);
-    if('problem' in read) {
-        return leaveUnchanged(config, read.problem);
+    const { compiler } = loaded;
+    try {
+        return await excludeTestFiles(config, cwd, compiler);
+    } catch (error) {
+        if(error instanceof CompilerFailure) {
+            return leaveUnchanged(config, error.message);
+        }
+        throw error;
+    } finally {
+        await compiler.close();
     }
-    const { project } = read;
-    const testFiles = await findTestFiles(config as ConfigView, cwd);
-    if(!project.fileNames.some(file => testFiles.has(file))) {
-        return leaveUnchanged(config, `${shownSource} includes no test files, so there is nothing to exclude`);
-    }
-    const mutateFiles = await findMutateFiles(config as ConfigView, cwd);
-    const importedFiles = findImportedFiles(ts, project);
-    const original = createProgram(ts, project);
-    const entryPoints = project.fileNames.filter(file => !testFiles.has(file) && (mutateFiles.has(file) || !importedFiles.has(file) || affectsOtherFiles(ts, original.getSourceFile(file)!)));
-    if(entryPoints.length === 0) {
-        return leaveUnchanged(config, `${shownSource} would have no files left once test files are excluded`);
-    }
-    const derivedPath = path.join(path.dirname(sourcePath), `${path.basename(sourcePath, '.json')}${DERIVED_SUFFIX}`);
-    const shownDerived = path.relative(cwd, derivedPath);
-    const text = renderDerivedTsconfig(sourcePath, derivedPath, project, entryPoints);
-    const derivedProject = ts.parseJsonSourceFileConfigFileContent(ts.parseJsonText(derivedPath, text), ts.sys, path.dirname(derivedPath), undefined, derivedPath);
-    const derived = createProgram(ts, derivedProject, original);
-    const newErrors = findNewErrors(derived, original, testFiles);
-    if(newErrors.length > 0) {
-        const host: TypeScript.FormatDiagnosticsHost = { getCurrentDirectory: () => cwd, getCanonicalFileName: file => file, getNewLine: () => ' ' };
-        const quoted = newErrors.slice(0, MAX_QUOTED_ERRORS).map(error => ts.formatDiagnostic(error, host).trim()).join('; ');
-        return leaveUnchanged(config, `leaving test files out would add type errors, so ${shownSource} stays in use. First: ${quoted}`);
-    }
-    const failure = await updateDerivedFile(derivedPath, shownDerived, text);
-    if(failure !== undefined) {
-        return leaveUnchanged(config, failure);
-    }
-    const kept = project.fileNames.filter(file => derived.getSourceFile(file) !== undefined).length;
-    // eslint-disable-next-line no-console -- the one info line this module logs when it succeeds
-    console.info(`${LOG_PREFIX}using ${shownDerived}, ${project.fileNames.length - kept} test/helper files excluded, ${kept} files kept`);
-    return {
-        ...config,
-        tsconfigFile: shownDerived,
-        ...(config.ignorePatterns && { ignorePatterns: [...config.ignorePatterns, `!${shownDerived}`] }),
-    };
 }

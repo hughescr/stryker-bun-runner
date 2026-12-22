@@ -2,63 +2,25 @@
  * Unit tests for src/checker-tsconfig: the derived tsconfig that keeps Bun's
  * test files (and what only they import) out of the TypeScript checker.
  *
- * Every test builds a small real project in a temp dir, with this repo's own
- * typescript linked into its node_modules, because the behaviour under test is
- * TypeScript's own config parsing and module resolution.
+ * Every test builds a small real project in a temp dir (tests/helpers/checker-project.ts)
+ * and runs once with each compiler the helper supports, expecting the same derived
+ * file and the same log lines from all of them. How the helper picks the compiler,
+ * and what it does when one fails, is in checker-compiler.test.ts.
  */
 
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { PartialStrykerOptions } from '@stryker-mutator/api/core';
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import type * as TypeScript from 'typescript';
 import { withTestFilesExcludedFromTypeCheck } from '../../src/checker-tsconfig.js';
 import { withTestFilesExcludedFromTypeCheck as fromIndex } from '../../src/index.js';
+import { BASE_FILES, CHECKED, COMPILER_OPTIONS, COMPILERS, makeCheckerProject, OUTSIDE_GLOBAL, PREFIX, REPO_ROOT, USES_APP_NAME } from '../helpers/checker-project.js';
 import { mockRename, mockWriteFile, resetFsMocks } from '../test-preload.js';
 
-const REPO_ROOT = path.resolve(import.meta.dir, '../..');
+/** TypeScript 6, to read and check the derived files with, whichever compiler the helper used. */
 const ts = createRequire(path.join(REPO_ROOT, 'package.json'))('typescript') as typeof TypeScript;
-
-/**
- * `lib` is spelled out because the default for an ES2022 target adds the DOM
- * and web-worker declarations, which no project here uses. Parsing and binding
- * them is most of the work in each of the several TypeScript programs a test
- * builds (the helper's own and the ones `compile` checks), enough that a test
- * could outrun bun's 5 s test timeout on a busy machine.
- */
-const COMPILER_OPTIONS = {
-    strict:           true,
-    target:           'ES2022',
-    lib:              ['ES2022'],
-    module:           'ESNext',
-    moduleResolution: 'bundler',
-    types:            [],
-    noEmit:           true,
-    skipLibCheck:     true,
-};
-
-/** The one thing the helper requires of a config: the TypeScript checker. */
-const CHECKED = { checkers: ['typescript'] };
-
-/** Start of every line the helper logs. */
-const PREFIX = '[Stryker] withTestFilesExcludedFromTypeCheck: ';
-
-/** A project with src, Bun tests under tests/ (the bunfig root), a preload, helpers and a stray test outside the root. */
-const BASE_FILES: Record<string, string> = {
-    'tsconfig.json':                JSON.stringify({ compilerOptions: COMPILER_OPTIONS, include: ['src', 'tests', 'other'] }),
-    'bunfig.toml':                  '[test]\nroot = "tests"\npreload = ["./tests/setup.ts"]\n',
-    'src/a.ts':                     'export const a = 1;\n',
-    'src/b.ts':                     'import { a } from \'./a.js\';\nexport const b: number = a;\n',
-    'src/entry.ts':                 'import { b } from \'./b.js\';\nexport const entry: number = b;\n',
-    'tests/a.test.ts':              'import { entry } from \'../src/entry.js\';\nimport { helper } from \'./helpers/helper.js\';\nimport \'not-installed\';\nvoid [entry, helper];\n',
-    'tests/setup.ts':               'import { a } from \'../src/a.js\';\nvoid a;\n',
-    'tests/helpers/helper.ts':      'import { a } from \'../../src/a.js\';\nimport { deep } from \'./deep.js\';\nexport const helper: number = a + deep;\n',
-    'tests/helpers/deep.ts':        'export const deep = 2;\n',
-    'tests/fixtures/standalone.ts': 'export const standalone = 3;\n',
-    'other/outside.test.ts':        'import { a } from \'../src/a.js\';\nvoid a;\n',
-};
 
 /** BASE_FILES with a `types` directory in the project, for the files that only tests import but the code under test relies on. */
 const WITH_TYPES: Record<string, string> = {
@@ -66,27 +28,9 @@ const WITH_TYPES: Record<string, string> = {
     'tsconfig.json': JSON.stringify({ compilerOptions: COMPILER_OPTIONS, include: ['src', 'tests', 'other', 'types'] }),
 };
 
-/** A src file that needs the global `APP_NAME`, declared wherever the test supplies it. */
-const USES_APP_NAME = 'import { a } from \'./a.js\';\nexport const b: number = a + Number(globalThis.APP_NAME);\n';
-
 let dir: string;
 let warn: ReturnType<typeof spyOn<Console, 'warn'>>;
 let info: ReturnType<typeof spyOn<Console, 'info'>>;
-
-/** Write `files` (relative path → content) into a fresh project dir with typescript linked in. */
-async function makeProject(files: Record<string, string>, linkTypescript = true): Promise<string> {
-    // realpath: TypeScript resolves imports to real paths, so the project path must be one too.
-    const root = await realpath(await mkdtemp(path.join(process.env.TMPDIR ?? tmpdir(), 'checker-tsconfig-')));
-    if(linkTypescript) {
-        await mkdir(path.join(root, 'node_modules'));
-        await symlink(path.join(REPO_ROOT, 'node_modules', 'typescript'), path.join(root, 'node_modules', 'typescript'));
-    }
-    await Promise.all(Object.entries(files).map(async ([file, content]) => {
-        await mkdir(path.dirname(path.join(root, file)), { recursive: true });
-        await writeFile(path.join(root, file), content);
-    }));
-    return root;
-}
 
 /** The text of the file at `relativePath` inside the project. */
 async function readProjectFile(relativePath: string): Promise<string> {
@@ -144,10 +88,12 @@ afterEach(async () => {
     resetFsMocks();
 });
 
-describe('withTestFilesExcludedFromTypeCheck', () => {
-    it('is exported from the package entry point', () => {
-        expect(fromIndex).toBe(withTestFilesExcludedFromTypeCheck);
-    });
+it('is exported from the package entry point', () => {
+    expect(fromIndex).toBe(withTestFilesExcludedFromTypeCheck);
+});
+
+describe.each(COMPILERS)('withTestFilesExcludedFromTypeCheck with $name', ({ packages }) => {
+    const makeProject = (files: Record<string, string>): Promise<string> => makeCheckerProject(files, packages);
 
     it('writes a tsconfig next to the original that leaves out tests, preloads and files only tests import', async () => {
         dir = await makeProject(BASE_FILES);
@@ -179,21 +125,6 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
             + '  ]\n'
             + '}\n'
         );
-    });
-
-    it('uses a typescript that has the compiler API but no version', async () => {
-        const real = JSON.stringify(path.join(REPO_ROOT, 'node_modules', 'typescript'));
-        dir = await makeProject({
-            ...BASE_FILES,
-            'node_modules/typescript/package.json': '{ "name": "typescript", "main": "index.js" }',
-            'node_modules/typescript/index.js':     `const ts = { ...require(${real}) };\ndelete ts.version;\nmodule.exports = ts;\n`,
-        }, false);
-
-        const result = await withTestFilesExcludedFromTypeCheck(CHECKED, { cwd: dir });
-
-        expect(result).toEqual({ checkers: ['typescript'], tsconfigFile: 'tsconfig.stryker-checker.json' });
-        expect(await derivedFiles('tsconfig.stryker-checker.json')).toEqual(['src/a.ts', 'src/b.ts', 'src/entry.ts', 'tests/fixtures/standalone.ts', 'other/outside.test.ts']);
-        expect(warnings()).toEqual([]);
     });
 
     it('logs one info line naming the derived file and how many files it excluded and kept', async () => {
@@ -389,12 +320,6 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
     });
 
     describe('type-checks the derived program once and falls back when leaving tests out adds errors', () => {
-        /** A global that only a test's triple-slash reference declares, from a package outside the project's files. */
-        const OUTSIDE_GLOBAL: Record<string, string> = {
-            'node_modules/custom-types/index.d.ts': 'declare var APP_NAME: string;\n',
-            'tests/setup.ts':                       '/// <reference types="custom-types" />\nglobalThis.APP_NAME = \'x\';\n',
-        };
-
         it('returns the config unchanged, naming the new errors, and writes nothing', async () => {
             dir = await makeProject({ ...BASE_FILES, ...OUTSIDE_GLOBAL, 'src/b.ts': USES_APP_NAME });
             const before = await readdir(dir);
@@ -410,7 +335,7 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
         });
 
         it('quotes a multi-line error on one line and separates errors with semicolons', async () => {
-            // Settings has an id only where custom-types is loaded, so need(settings) is a (two-line) error without it.
+            // Settings has an id only where custom-types is loaded, so `want` is a (two-line) error without it.
             dir = await makeProject({
                 ...BASE_FILES,
                 ...OUTSIDE_GLOBAL,
@@ -418,9 +343,8 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
                 'src/b.ts':                             [
                     'import { a } from \'./a.js\';',
                     'declare global { interface Settings { name: string } }',
-                    'declare const settings: Settings;',
-                    'declare function need(x: { name: string, id: number }): void;',
-                    'need(settings);',
+                    'declare const read: () => Settings;',
+                    'export const want: () => { id: number } = read;',
                     'globalThis.APP_NAME;',
                     'export const b: number = a;',
                     '',
@@ -430,9 +354,9 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
 
             expect(warnings()).toEqual([
                 `${PREFIX}not applied: leaving test files out would add type errors, so tsconfig.json stays in use. First: `
-                + 'src/b.ts(5,6): error TS2345: Argument of type \'Settings\' is not assignable to parameter of type \'{ name: string; id: number; }\'.'
-                + '   Property \'id\' is missing in type \'Settings\' but required in type \'{ name: string; id: number; }\'.; '
-                + 'src/b.ts(6,12): error TS7017: Element implicitly has an \'any\' type because type \'typeof globalThis\' has no index signature.',
+                + 'src/b.ts(4,14): error TS2322: Type \'() => Settings\' is not assignable to type \'() => { id: number; }\'.'
+                + '   Property \'id\' is missing in type \'Settings\' but required in type \'{ id: number; }\'.; '
+                + 'src/b.ts(5,12): error TS7017: Element implicitly has an \'any\' type because type \'typeof globalThis\' has no index signature.',
             ]);
         });
 
@@ -581,90 +505,22 @@ describe('withTestFilesExcludedFromTypeCheck', () => {
     });
 
     describe('returns the config unchanged, writing nothing, and says why', () => {
-        /** Run on a project made from `files` and expect the very same config object back, no derived file and `reason` (with `<cwd>` filled in) as the only log line. */
-        async function expectUnchanged(files: Record<string, string>, reason: string, config: PartialStrykerOptions = CHECKED, linkTypescript = true, level: 'warn' | 'info' = 'warn'): Promise<void> {
-            dir = await makeProject(files, linkTypescript);
+        /** Run on a project made from `files` and expect the very same config object back, no derived file and `reason` as the only log line. */
+        async function expectUnchanged(files: Record<string, string>, reason: string, config: PartialStrykerOptions = CHECKED, level: 'warn' | 'info' = 'warn'): Promise<void> {
+            dir = await makeProject(files);
             const before = await readdir(dir);
             expect(await withTestFilesExcludedFromTypeCheck(config, { cwd: dir })).toBe(config);
             expect(await readdir(dir)).toEqual(before);
-            expect(level === 'warn' ? warnings() : infos()).toEqual([`${PREFIX}not applied: ${reason.replaceAll('<cwd>', dir)}`]);
+            expect(level === 'warn' ? warnings() : infos()).toEqual([`${PREFIX}not applied: ${reason}`]);
             expect(level === 'warn' ? infos() : warnings()).toEqual([]);
         }
 
         it('when the config has no typescript checker (an info, not a warning)', async () => {
-            await expectUnchanged(BASE_FILES, 'the config\'s checkers do not include \'typescript\'', {}, true, 'info');
+            await expectUnchanged(BASE_FILES, 'the config\'s checkers do not include \'typescript\'', {}, 'info');
         });
 
         it('when its checkers are other than typescript', async () => {
-            await expectUnchanged(BASE_FILES, 'the config\'s checkers do not include \'typescript\'', { checkers: ['other'] }, true, 'info');
-        });
-
-        it('when typescript cannot be loaded from the project', async () => {
-            await expectUnchanged(
-                { ...BASE_FILES, 'node_modules/typescript/package.json': '{ "name": "typescript", "main": "index.js" }', 'node_modules/typescript/index.js': 'throw new Error("broken");\n' },
-                'typescript cannot be loaded from <cwd>; install it there',
-                CHECKED,
-                false
-            );
-        });
-
-        /** The reason logged when `typescript` in the project is TypeScript `version`. */
-        const typescript7 = (version: string): string => `typescript ${version} in <cwd> is TypeScript 7 or later, which has no compiler API to read the tsconfig with, so the config is left as it is; install typescript 6 or earlier, which Stryker needs too (TypeScript 7 can go beside it as @typescript/native)`;
-
-        it('when typescript is TypeScript 7, whose package exports only its version', async () => {
-            // TypeScript 7.0.2's package entry point, as published: version.cjs.
-            await expectUnchanged(
-                { ...BASE_FILES, 'node_modules/typescript/package.json': '{ "name": "typescript", "version": "7.0.2", "main": "version.cjs" }', 'node_modules/typescript/version.cjs': 'exports.version = "7.0.2";\nexports.versionMajorMinor = "7.0";\n' },
-                typescript7('7.0.2'),
-                CHECKED,
-                false
-            );
-        });
-
-        it('when typescript is a later TypeScript 7 or beyond, prerelease included', async () => {
-            await expectUnchanged(
-                { ...BASE_FILES, 'node_modules/typescript/package.json': '{ "name": "typescript", "main": "index.js" }', 'node_modules/typescript/index.js': 'exports.version = "8.0.0-dev.20270101";\n' },
-                typescript7('8.0.0-dev.20270101'),
-                CHECKED,
-                false
-            );
-        });
-
-        it('when typescript is the TypeScript 7 this repo installs as @typescript/native', async () => {
-            dir = await makeProject(BASE_FILES, false);
-            await mkdir(path.join(dir, 'node_modules'));
-            await symlink(path.join(REPO_ROOT, 'node_modules', '@typescript', 'native'), path.join(dir, 'node_modules', 'typescript'));
-            const before = await readdir(dir);
-            const { version } = createRequire(path.join(REPO_ROOT, 'package.json'))('@typescript/native/package.json') as { version: string };
-
-            expect(await withTestFilesExcludedFromTypeCheck(CHECKED, { cwd: dir })).toBe(CHECKED);
-            expect(await readdir(dir)).toEqual(before);
-            expect(warnings()).toEqual([`${PREFIX}not applied: ${typescript7(version).replaceAll('<cwd>', dir)}`]);
-            expect(infos()).toEqual([]);
-        });
-
-        /** A project whose `typescript` package's entry point is `source`. */
-        const typescriptShim = (source: string): Record<string, string> => ({ ...BASE_FILES, 'node_modules/typescript/package.json': '{ "name": "typescript", "main": "index.js" }', 'node_modules/typescript/index.js': source });
-
-        it('when typescript exports null', async () => {
-            await expectUnchanged(typescriptShim('module.exports = null;\n'), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
-        });
-
-        it('when typescript exports an object without the compiler API and without a version', async () => {
-            await expectUnchanged(typescriptShim('exports.name = "shim";\n'), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
-        });
-
-        it('when typescript exports an object without the compiler API whose version is below 7', async () => {
-            await expectUnchanged(typescriptShim('exports.version = "6.0.3";\n'), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
-        });
-
-        it('when typescript exports no compiler API and a version that does not start with its major number', async () => {
-            await expectUnchanged(typescriptShim('exports.version = "v7.0.2";\n'), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
-        });
-
-        it('when typescript exports all of the compiler API this helper calls but one, even with a version below 7', async () => {
-            const real = JSON.stringify(path.join(REPO_ROOT, 'node_modules', 'typescript'));
-            await expectUnchanged(typescriptShim(`const ts = { ...require(${real}) };\ndelete ts.resolveModuleName;\nmodule.exports = ts;\n`), 'typescript cannot be loaded from <cwd>; install it there', CHECKED, false);
+            await expectUnchanged(BASE_FILES, 'the config\'s checkers do not include \'typescript\'', { checkers: ['other'] }, 'info');
         });
 
         it('when the tsconfig does not exist', async () => {

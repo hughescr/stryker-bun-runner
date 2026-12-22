@@ -74,10 +74,17 @@ coverage so that each mutant runs only the tests that reach it.
 bun add -D @hughescr/stryker-bun-runner @stryker-mutator/core
 ```
 
-> **Using TypeScript 7? Switch to TypeScript 6 first.** Stryker reads your `tsconfig.json` with the
-> `typescript` package, and TypeScript 7's package cannot do that: `stryker run` stops with
-> `TypeError: ts.parseConfigFileTextToJson is not a function`. A project created with `bun init`
-> gets TypeScript 7. Check with `bun pm ls`, and if it lists `typescript@7`, run:
+> **Which TypeScript?** This runner works with any, or none. Two parts of Stryker are stricter:
+>
+> - **`@stryker-mutator/core` 10.1.1 or earlier** needs `typescript` 6 or earlier in a project with a
+>   `tsconfig.json`, but does not declare that. With TypeScript 7, `stryker run` stops with
+>   `TypeError: ts.parseConfigFileTextToJson is not a function`. From 10.2.0, which the install above
+>   gets you, core does not use `typescript` at all.
+> - **`@stryker-mutator/typescript-checker`** ([optional](#optional-skip-mutants-that-do-not-compile)),
+>   10.2.0 included, needs `typescript` 6 or earlier in its default mode.
+>
+> If you use either, list `typescript` 6 in your own `devDependencies`. A project created with
+> `bun init` gets TypeScript 7. Check with `bun pm ls`, and if it lists `typescript@7`, run:
 >
 > ```bash
 > bun remove typescript && bun add -D typescript@^6
@@ -87,10 +94,12 @@ bun add -D @hughescr/stryker-bun-runner @stryker-mutator/core
 > `peerDependencies` (as `bun init` lists it): it rewrites that entry but leaves TypeScript 7
 > installed.
 >
-> This package declares a peer dependency on `typescript` below 7. With TypeScript 7 present,
-> `bun add` prints `warn: incorrect peer dependency "typescript@7.0.2"` and `npm install` stops
-> with an `ERESOLVE` error. A project without TypeScript gets TypeScript 6 installed as
-> that peer.
+> This package has two optional peer dependencies, `typescript` `<7 || >=7.1` and `tsrs` `>=7.1`, so it
+> installs neither. Only
+> [`withTestFilesExcludedFromTypeCheck`](#keep-tests-out-of-the-typescript-checker) uses them, and it
+> needs one of the two. With TypeScript 7.0, an older `tsrs` or a prerelease of either (`7.1.0-beta`,
+> `7.2.0-dev...`), `npm install` stops with an `ERESOLVE` error, although the helper can use a
+> prerelease that has the 7.1 compiler API; bun installs all of them.
 
 ### 2. Configure
 
@@ -157,10 +166,10 @@ If something goes wrong instead, see [Troubleshooting](#troubleshooting).
 
 Stryker's TypeScript checker type-checks each mutant first and marks the ones that do not compile
 as CompileError instead of running your tests on them. It needs a `tsconfig.json` and `typescript`
-6 or earlier (see the note under [Install](#1-install)):
+6 or earlier, which your project should list itself (see the note under [Install](#1-install)):
 
 ```bash
-bun add -D @stryker-mutator/typescript-checker
+bun add -D @stryker-mutator/typescript-checker typescript@^6
 ```
 
 Then turn it on with `checkers: ['typescript']`. Stryker loads `@stryker-mutator/*` plugins by
@@ -300,9 +309,9 @@ Most projects need no config change, but these differ from 1.4:
   longer matches copies under `dist/` ([Choosing the test files](#choosing-the-test-files)).
   `--config`/`-c` in `bun.bunArgs` names the bunfig the runner reads, and everything outside
   `[test]` in it is kept (1.4 kept only `[install]`): [Your bunfig.toml](#your-bunfigtoml).
-- **Install.** A peer dependency on `typescript` below 7 (see the callout under
-  [Install](#1-install)); dependencies are no longer bundled and install normally. Startup now
-  requires Bun 1.4.0 or later and stops at once otherwise.
+- **Install.** Optional peer dependencies on `typescript`, any version but 7.0, and on `tsrs` 7.1 or
+  later (see the callout under [Install](#1-install)); dependencies are no longer bundled and install
+  normally. Startup now requires Bun 1.4.0 or later and stops at once otherwise.
 - **Test ids are unchanged**, so a 1.4 incremental report stays reusable. The one exception is a
   test retried in the dry run (a per-test `{ retry }` option, or `retry` in your bunfig): it had one
   id per attempt (`name [0]`, `name [1]`, ...) and now has the single id `name`.
@@ -349,7 +358,8 @@ Most projects need no config change, but these differ from 1.4:
 | Bun | 1.4.0 or later | Tested with 1.4.0, 1.4.2, 1.4.3 and 1.5.0. 1.4.0 is the oldest release the runner's test suite is run against, so older versions are not supported. |
 | `@stryker-mutator/core` | 9.x or 10.x | Peer dependency. Stryker's `testFiles` option needs 9.6 or later. |
 | Node.js | 20 or later with Stryker 9; 22 or later with Stryker 10 | Stryker runs on Node; only the test processes run on Bun. |
-| `typescript` | 6 or earlier, when your project has a `tsconfig.json` | Peer dependency (`<7`): bun warns and npm refuses to install next to TypeScript 7, and a project without TypeScript gets TypeScript 6. Stryker reads `tsconfig.json` with it, with or without a checker, and TypeScript 7's package cannot (see [Install](#1-install)). TypeScript 7 can only be added next to it, for the [native checker](#typescript-7s-native-checker-experimental). |
+| `typescript` (optional) | any version but 7.0; 6 or earlier for Stryker's TypeScript checker and for `@stryker-mutator/core` 10.1.1 or earlier | Optional peer dependency (`<7 \|\| >=7.1`), used only by [`withTestFilesExcludedFromTypeCheck`](#keep-tests-out-of-the-typescript-checker), which needs this or `tsrs`. List `typescript` 6 yourself if you use the checker, whose own peer dependency can get you 7.1 (see [Install](#1-install)). TypeScript 7.0 can be added next to it, for the [native checker](#typescript-7s-native-checker-experimental). |
+| `tsrs` (optional) | 7.1 or later | Optional peer dependency (`>=7.1`). When installed, `withTestFilesExcludedFromTypeCheck` uses it instead of `typescript`. |
 | `@stryker-mutator/typescript-checker` (optional) | the same version as `@stryker-mutator/core` | |
 | Operating system | Linux, macOS | |
 
@@ -1236,9 +1246,10 @@ suite too. `withTestFilesExcludedFromTypeCheck`, used in the
 [example above](#optional-skip-mutants-that-do-not-compile), points the checker at the code under
 test only.
 
-Each time Stryker loads the config, the helper reads your tsconfig with your project's TypeScript
-(honouring `extends`, `files`, `include` and `exclude`) and writes `tsconfig.stryker-checker.json`
-next to it. That file extends yours and lists everything your tsconfig covers except:
+Each time Stryker loads the config, the helper reads your tsconfig with the compiler installed in your
+project (honouring `extends`, `files`, `include` and `exclude`) and writes
+`tsconfig.stryker-checker.json` next to it. That file extends yours and lists everything your
+tsconfig covers except:
 
 - test files, found the way this runner finds them (Bun's naming rules under `[test].root`, plus
   `bun.testFiles` and Stryker's `testFiles`);
@@ -1255,14 +1266,29 @@ returned config has `tsconfigFile` pointing at the new file and, if you set `ign
 negation for it appended so Stryker copies it into the sandbox. Add `*.stryker-checker.json` to your
 `.gitignore`.
 
+The compiler is the first of these that your project has:
+
+1. `tsrs` 7.1 or later. One that is older, or cannot be loaded or started, is passed over.
+2. `typescript` 7.1 or later.
+3. `typescript` 6 or earlier.
+
+A prerelease of 7.1 or later counts if it has the 7.1 compiler API. `tsrs` and `typescript` 7.1 run as a
+separate process, which ends when the helper is done, and need Node.js 20.16 or later. TypeScript 7.0
+has only a preview of that API, so the helper cannot use it. This choice is the helper's alone: the
+checker still needs `typescript` 6 or earlier in its default mode, so install `tsrs` beside it, not
+instead of it. The result is the same with `tsrs`, `typescript` 7.1 and `typescript` 6.
+
 It logs one line per call: an info naming the file and how many files it excluded and kept, or a
-warning with the reason it fell back. It falls back, returning your config unchanged, when
-TypeScript cannot be loaded from the project or what it exports lacks the compiler API the helper
-reads the tsconfig with (a `null` or other shim export, or TypeScript 7 or later, whose package
-exports only its version and gets a warning of its own), the tsconfig is missing, has errors or uses project
-references, includes no test files or would be left with none, leaving the tests out adds errors, or
-the file cannot be written or was not generated by the helper. With no `'typescript'` in `checkers`
-it does nothing (logged at info), so list the checker in the config you wrap.
+warning with the reason it fell back. It falls back, returning your config unchanged, when:
+
+- the project has none of the compilers above, or the one it uses fails on the way;
+- the tsconfig is missing, has errors or uses project references;
+- the tsconfig includes no test files, or would be left with no files without them;
+- leaving the tests out adds type errors;
+- the file cannot be written, or was not generated by the helper.
+
+With no `'typescript'` in `checkers` it does nothing (logged at info), so list the checker in the config
+you wrap.
 
 The tradeoff: a mutant that only breaks types your tests use, and that no test then fails at run
 time, survives instead of counting as a CompileError.
@@ -1299,10 +1325,11 @@ export default await withTestFilesExcludedFromTypeCheck({
 
 - The checker imports `@typescript/native/unstable/sync`. Its error message suggests a `typescript7`
   alias, but it never looks for one, so use the `@typescript/native` name above.
-- Pin TypeScript 7.0.2 exactly. TypeScript 7.1 renames the `unstable/sync` entry point to `sync`,
-  which checkers 10.0.0 to 10.1.1 cannot load.
-- Keep `typescript` 6 or earlier: Stryker and the checker still need it, and so does
-  `withTestFilesExcludedFromTypeCheck`. The alias installs a second `tsc` that takes over
+- Pin TypeScript 7.0.2 exactly under that name. TypeScript 7.1 renames the `unstable/sync` entry point
+  to `sync`, which checkers 10.0.0 to 10.1.1 cannot load.
+- Keep `typescript` 6 or earlier: the checker loads it in this mode too.
+  `withTestFilesExcludedFromTypeCheck` uses it as well, unless `tsrs` 7.1 or later is installed; it does
+  not use the alias. The alias installs a second `tsc` that takes over
   `node_modules/.bin/tsc`, so call TypeScript 6 by its path (`node node_modules/typescript/bin/tsc`)
   where that matters.
 
@@ -1365,7 +1392,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 
 | Message | Cause | Fix |
 |---|---|---|
-| `TypeError: ts.parseConfigFileTextToJson is not a function` (from Stryker) | TypeScript 7 is installed as `typescript`. | `bun remove typescript && bun add -D typescript@^6` (see [Install](#1-install)). |
+| `TypeError: ts.parseConfigFileTextToJson is not a function` (from Stryker) | `@stryker-mutator/core` 10.1.1 or earlier, or the TypeScript checker, with TypeScript 7 installed as `typescript`. | `bun remove typescript && bun add -D typescript@^6`; without the checker, updating `@stryker-mutator/core` to 10.2.0 or later also works (see [Install](#1-install)). |
 | `Cannot find TestRunner plugin "bun"` (from Stryker) | The plugin was not loaded. | Add `appendPlugins: ['@hughescr/stryker-bun-runner']`. |
 | `Config option "bun" must NOT have additional properties` (from Stryker) | A misspelt or unknown option under `bun`. Stryker does not say which. | Compare each key under `bun` with the [options table](#configuration). |
 | `stryker-bun-runner: could not run "<bunPath>" (<reason>). Install bun >= 1.4.0 or set bun.bunPath in your Stryker config.` | Bun is not installed, not on `PATH`, or `bun.bunPath` is wrong. | Install Bun or set `bun.bunPath`. `bun.env` can set `PATH`. |
@@ -1374,7 +1401,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `has no usable path: write --config=<path>, --config <path> or -c <path>` | A `--config`/`-c` with no file name. | Give the path. |
 | `Failed to read bunfig.toml at <path>` or `Failed to read bunfig (named by --config in bun.bunArgs) at <path>` | The bunfig does not parse, or the file named by `--config` is not in the sandbox. | Fix the file, or the path and `ignorePatterns`. |
 | `stryker-bun-runner: refusing to use temporary directory <dir>: <problem>.` | The run's temporary directory, or a directory above it, could be changed by another user. | Delete the directory if it is a stale run directory you trust, or set `TMPDIR` to a directory only you and root control. See [Temporary files](docs/internals.md#temporary-files). |
-| `[Stryker] withTestFilesExcludedFromTypeCheck: not applied: <reason>` (warning) | The helper fell back to your own tsconfig. | Act on the reason; the run continues with the full type check. |
+| `[Stryker] withTestFilesExcludedFromTypeCheck: not applied: <reason>` (warning) | The helper fell back to your own tsconfig. | Act on the reason; the run continues with the full type check. If the reason is the compiler, install `tsrs` or `typescript` 7.1 or later, or `typescript` 6, which the checker needs in any case ([which compiler it uses](#keep-tests-out-of-the-typescript-checker)). |
 
 ### The dry run fails
 
