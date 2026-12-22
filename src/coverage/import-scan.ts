@@ -2820,7 +2820,9 @@ function entryFile(spelling: string, handOff: HandOff): string | undefined {
  * when unset), which a `.env` file or a preload can also set; it prints
  * `process.browser` as `true`, where the child sees `false`. Kept as
  * written, both branches stay in the output, and a literal load in either is read
- * by the usual rules. The only other folds of bun 1.4.5 among the expressions
+ * by the usual rules. Bun 1.5 also prints other spellings of the three keys, such
+ * as `process.env?.NODE_ENV`, as the key itself, which keeps both branches too.
+ * The only other folds of bun 1.5.0 among the expressions
  * tests/unit/import-scan-folds.test.ts probes, `typeof require` ("function") and
  * `import.meta.hot` (undefined), print the one value every `bun test` child has.
  */

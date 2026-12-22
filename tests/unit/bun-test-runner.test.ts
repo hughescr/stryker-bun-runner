@@ -4729,7 +4729,7 @@ tests/example.test.ts:
              * with the given process result (empty stdout by default — the "recap
              * truncated/empty" scenario these tests exercise).
              */
-            function mockProcessResult(overrides: { exitCode: number | null, stderr?: string, stdout?: string }): void {
+            function mockProcessResult(overrides: { exitCode: number | null, signal?: NodeJS.Signals | null, stderr?: string, stdout?: string }): void {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test mock implementation
                 mockRunBunTests.mockImplementation((options: any) => {
                     if(options.onInspectorReady) {
@@ -4737,6 +4737,7 @@ tests/example.test.ts:
                     }
                     return Promise.resolve({
                         exitCode: overrides.exitCode,
+                        signal:   overrides.signal,
                         stdout:   overrides.stdout ?? '',
                         stderr:   overrides.stderr ?? '',
                         timedOut: false,
@@ -4876,6 +4877,34 @@ tests/example.test.ts:
                 if(result.status === DryRunStatus.Error) {
                     expect(result.errorMessage).toBe('Bun test process failed with exit code 1\nsome error');
                 }
+            });
+
+            it.each([
+                ['no signal: the completeness gate names the error', null, 'reported 1 error(s) raised outside any test'],
+                ['a signal: the signal is named', 'SIGTERM', 'Bun test process terminated by signal SIGTERM'],
+            ] as const)('ERROR branch: an error count with no failure count, %s', async (_name, signal, expected) => {
+                mockProcessResult({ exitCode: signal === null ? 1 : null, signal, stderr: '# Unhandled error between tests\n-------------------------------\nerror: boom\n-------------------------------\n\n 0 pass\n 0 fail\n 1 error\nRan 0 tests across 1 file. [1.00ms]\n' });
+                mockInspectorClient.getTests.mockReturnValue([]);
+                mockInspectorClient.getExecutionOrder.mockReturnValue([]);
+
+                const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                await runner.init();
+                const result = await runner.dryRun();
+
+                expect(result.status === DryRunStatus.Error && result.errorMessage).toContain(expected);
+            });
+
+            it('ERROR branch: an error count with no failure count still lists the tests the inspector saw fail', async () => {
+                mockProcessResult({ exitCode: 1, stderr: ' 0 pass\n 0 fail\n 1 error\nRan 1 test across 1 file. [1.00ms]\n' });
+                mockInspectorClient.getTests.mockReturnValue([{ id: 1, name: 'fails', fullName: 'Suite > fails', type: 'test', status: 'fail', error: { message: 'boom' } }] as TestInfo[]);
+                mockInspectorClient.getExecutionOrder.mockReturnValue([1]);
+
+                const runner = new BunTestRunner(mockLogger, {} as unknown as StrykerOptions);
+                await runner.init();
+                const result = await runner.dryRun();
+
+                expect(result.status === DryRunStatus.Error && result.errorMessage).toStartWith('Bun test process failed with exit code 1\n');
+                expect(result.status === DryRunStatus.Error && result.errorMessage).toContain('  - Suite > fails: boom');
             });
 
             it('waits, on a path that throws while the child runs, for the aborted child to exit before its coverage file is removed', async () => {

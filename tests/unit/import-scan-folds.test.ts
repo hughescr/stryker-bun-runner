@@ -18,7 +18,7 @@ import { resetFsMocks } from '../test-preload.js';
 
 /**
  * Expressions a guard can test that a transpiler could settle from its target or
- * from its own environment, spelled as bun prints them. Measured on bun 1.4.5:
+ * from its own environment, spelled as bun prints them. Measured on bun 1.5.0:
  * without SCAN_DEFINE, bun folds the first two groups' env and browser keys too.
  */
 const PROBED = [
@@ -39,9 +39,10 @@ const PROBED = [
 ];
 
 /**
- * What bun 1.4.5 still prints differently at the scan's options: the value every
+ * What bun 1.5.0 still prints differently at the scan's options: the value every
  * `bun test` child has (asserted below in this process, itself a `bun test`
- * child), and a rewrite that keeps the test.
+ * child), and rewrites that keep the test. Another spelling of a key SCAN_DEFINE
+ * keeps is printed as that key, and so is not a constant either.
  */
 const KNOWN_FOLDS: Record<string, string> = {
     'typeof require':          '"function"',
@@ -49,6 +50,10 @@ const KNOWN_FOLDS: Record<string, string> = {
     'import.meta.hot.data':    '{}',
     'import.meta.hot?.data':   'undefined?.data',
     'require.main === module': 'import.meta.main',
+    'process.env["NODE_ENV"]': 'process.env.NODE_ENV',
+    'process?.env?.NODE_ENV':  'process.env.NODE_ENV',
+    'process.env?.NODE_ENV':   'process.env.NODE_ENV',
+    'process?.browser':        'process.browser',
 };
 
 /** How the scan's transpiler for `loader` prints `expression`. */
@@ -126,7 +131,10 @@ const LOADS: [string, (condition: string, specifier: string) => string][] = [
 ];
 
 /** Guards on the keys SCAN_DEFINE keeps, each with its negation: one of the two is a constant to the transpiler without SCAN_DEFINE. */
-const KEPT_GUARDS = ['process.env.NODE_ENV === "test"', 'process.env.NODE_ENV === "production"', 'process.env.BUN_ENV', 'process.browser']
+const KEPT_GUARDS = [
+    'process.env.NODE_ENV === "test"', 'process.env.NODE_ENV === "production"', 'process.env.BUN_ENV', 'process.browser',
+    'process?.env?.NODE_ENV === "production"', 'process.env["NODE_ENV"] === "production"', 'process.env?.BUN_ENV', 'process?.browser',
+]
     .flatMap(guard => [`(${guard})`, `!(${guard})`]);
 
 const cases = (guards: readonly string[]): [string, string, (condition: string, specifier: string) => string][] => guards.flatMap(guard => LOADS.map(([form, load]): [string, string, typeof load] => [guard, form, load]));

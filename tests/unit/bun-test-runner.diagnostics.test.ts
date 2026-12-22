@@ -37,7 +37,7 @@ interface Internals {
     ): void
     findCompletenessProblems(
         facts:         DryRunCompletenessFacts,
-        summaryFailed: number,
+        summary:       { failed: number, errors: number },
         tests:         readonly { status: TestStatus }[],
         stderr:        string,
         eagerModules:  readonly string[],
@@ -163,6 +163,7 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
             tree?:    TestInfo[]
             passed?:  number
             failed?:  number
+            errors?:  number
             keys?:    { keyCount: number, unmatchedKeyCount: number }
             closed?:  boolean
             tests?:   readonly { status: TestStatus }[]
@@ -183,7 +184,7 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
                     resultTestIds:         [],
                     duplicateFoundIdCount: 0,
                 },
-                opts.failed ?? 0,
+                { failed: opts.failed ?? 0, errors: opts.errors ?? 0 },
                 opts.tests ?? green,
                 opts.stderr ?? '',
                 opts.eager ?? [],
@@ -360,27 +361,27 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
             const failedTest: readonly { status: TestStatus }[] = [{ status: TestStatus.Failed }, { status: TestStatus.Success }];
 
             it('finds none for a healthy run', () => {
-                expect(internals.findCompletenessProblems(facts(), 0, green, 'noise', [])).toEqual([]);
+                expect(internals.findCompletenessProblems(facts(), { failed: 0, errors: 0 }, green, 'noise', [])).toEqual([]);
             });
 
             it('finds none when a built test failed, whatever else disagrees (data loss, bun counted failures, no summary)', () => {
-                expect(internals.findCompletenessProblems(facts({ summary: { passed: 9, skipped: 0, todo: 0, printed: true } }), 0, failedTest, '', [])).toEqual([]);
-                expect(internals.findCompletenessProblems(facts(), 3, failedTest, '', [])).toEqual([]);
-                expect(internals.findCompletenessProblems(facts({ summary: { passed: 0, skipped: 0, todo: 0, printed: false } }), 0, failedTest, '', [])).toEqual([]);
+                expect(internals.findCompletenessProblems(facts({ summary: { passed: 9, skipped: 0, todo: 0, printed: true } }), { failed: 0, errors: 0 }, failedTest, '', [])).toEqual([]);
+                expect(internals.findCompletenessProblems(facts(), { failed: 3, errors: 0 }, failedTest, '', [])).toEqual([]);
+                expect(internals.findCompletenessProblems(facts({ summary: { passed: 0, skipped: 0, todo: 0, printed: false } }), { failed: 0, errors: 0 }, failedTest, '', [])).toEqual([]);
             });
 
             it('finds the data loss, the failures bun counted that nothing accounts for, and a missing summary, each when it alone is the problem', () => {
-                expect(internals.findCompletenessProblems(facts({ summary: { passed: 3, skipped: 0, todo: 0, printed: true } }), 0, green, '', [])).toEqual([
+                expect(internals.findCompletenessProblems(facts({ summary: { passed: 3, skipped: 0, todo: 0, printed: true } }), { failed: 0, errors: 0 }, green, '', [])).toEqual([
                     'bun\'s summary counts 3 passing test(s), but the Bun inspector reported 2: test events were lost or merged on the way from bun to the runner',
                 ]);
-                expect(internals.findCompletenessProblems(facts(), 1, green, 'boom', [])).toHaveLength(1);
-                expect(internals.findCompletenessProblems(facts({ summary: { passed: 0, skipped: 0, todo: 0, printed: false } }), 0, green, '', [])).toEqual([
+                expect(internals.findCompletenessProblems(facts(), { failed: 1, errors: 0 }, green, 'boom', [])).toHaveLength(1);
+                expect(internals.findCompletenessProblems(facts({ summary: { passed: 0, skipped: 0, todo: 0, printed: false } }), { failed: 0, errors: 0 }, green, '', [])).toEqual([
                     expect.stringContaining('bun printed no test summary') as unknown as string,
                 ]);
             });
 
             it('only finds the reasons, and logs and builds the message separately, once, from those reasons', () => {
-                const problems = internals.findCompletenessProblems(facts({ summary: { passed: 3, skipped: 0, todo: 0, printed: true } }), 0, green, '', []);
+                const problems = internals.findCompletenessProblems(facts({ summary: { passed: 3, skipped: 0, todo: 0, printed: true } }), { failed: 0, errors: 0 }, green, '', []);
                 expect(mockLogger.error).not.toHaveBeenCalled();
 
                 internals.completenessError(problems, false, asCloseInfo(noCloseInfo), OUTPUT_FILE_HINT);
@@ -482,6 +483,17 @@ describe('BunTestRunner diagnostics and killedBy resolution', () => {
                 + 'If no test needs one of them imported first (typically an entry point with top-level side effects), take it out of bun.alwaysImport, '
                 + `remove the import() or require() of it that never runs, or exclude it from 'mutate' (add a '!<path>' glob) and re-run${SUFFIX}`
             );
+        });
+
+        it('Signal C: fails a run whose only trace of an error outside any test is the error count, and shows its block', () => {
+            const { order, tree } = passing(10);
+            const stderr = ['# Unhandled error between tests', RULE, 'error: boom', '      at /work/webui/src/main.tsx:1:1', RULE].join('\n');
+
+            const message = gate({ order, tree, errors: 1, passed: 10, stderr, eager: ['/work/webui/src/main.tsx'] })?.errorMessage ?? '';
+
+            expect(message).toStartWith(`${PREFIX}bun's console summary reported 1 error(s) raised outside any test. bun's stderr holds 1 "Unhandled error between tests" block(s)`);
+            expect(message).toContain('Stack frames point at /work/webui/src/main.tsx (block 1). ');
+            expect(message).not.toContain('failing test(s)');
         });
 
         it('Signal C: with blocks but no eager module among their frames, shows the blocks and claims no module', () => {
