@@ -203,13 +203,13 @@ export interface BunTestRunnerOptions {
    * child process, and every test when a preload can reach it (see "If a test
    * runs a mutated file in a worker or a child process" in the README). In a
    * listed file, such a launch starts nothing. A launch the runner can read
-   * there still counts, and so does every launch of a listed file whose
-   * launches the runner failed to read at all.
+   * there still counts, and a whole-file launch-reader failure keeps its
+   * conservative coverage.
    *
-   * A wrong entry can make a mutant show as Survived (or NoCoverage) when a
-   * test would have killed it: list a file only when none of its launches, and
-   * none that run through a function it exports or stores, starts code that
-   * `mutate` matches.
+   * A wrong entry can make a mutant show as Survived when a test would have
+   * killed it. List a file only when you know its unreadable launches never
+   * start code that `mutate` matches, including launches made through a
+   * function the file exports or stores.
    *
    * @example ['tests/helpers/run-command.ts']
    */

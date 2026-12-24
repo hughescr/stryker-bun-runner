@@ -1108,10 +1108,11 @@ that it records as covering the mutant.
 
 #### Launches that start none of your files
 
-A launch the runner cannot read is often one you know starts none of your mutated files: a helper
-that runs `git`, or any program, from the argv its caller passes. When it is in a preload, or in a
-file that every test file loads, it makes every child-run mutant static, so Stryker runs your whole
-suite for each of them. List the helper's file in `bun.ignoreUnreadableLaunches`:
+An unreadable launch in a preload or a helper it imports makes the runner mark mutants of known
+child-run files as static. A shared helper that runs `git` from its caller's arguments is enough. If
+only test files import the helper, the runner credits those files' tests. When every test file
+imports it, that can still select the whole suite. To exclude the helper's unreadable launches from
+that calculation, list its file in `bun.ignoreUnreadableLaunches`.
 
 ```javascript
 // tests/helpers/run-command.ts, which a preload imports
@@ -1124,18 +1125,16 @@ bun: { ignoreUnreadableLaunches: ['tests/helpers/run-command.ts'] },
 
 The runner then takes each launch it cannot read in that file for one that starts nothing, so it no
 longer makes the test files that reach the file, or every test when a preload reaches it, cover the
-files handed to a worker or a child process. Those files stay covered by the tests whose launches name
-them. A launch the runner can read in a listed file still counts: a
-`Bun.spawnSync([process.execPath, 'src/cli.ts'])` added to the helper later is followed as usual. So
-do all the launches of a listed file the runner fails to read. Nothing changes for a file you do not
-list, or when the option is not set.
+files handed to a worker or a child process. Those files stay covered by the tests whose launches
+name them. A launch the runner can read in a listed file still counts: a
+`Bun.spawnSync([process.execPath, 'src/cli.ts'])` added to the helper later is followed as usual. If
+the launch reader fails on the whole file, the runner keeps its conservative coverage. Nothing
+changes for a file you do not list, or when the option is not set.
 
-**A wrong entry can make a mutant show as Survived when a test would have killed it.** If a launch
-the runner cannot read in a listed file does start a mutated file, or a function that the file exports
-or stores starts one for its callers (`run([process.execPath, 'src/cli.ts'])` in a test), the runner
-no longer counts the tests behind it. A mutant that only those tests kill then shows as Survived, or
-as NoCoverage when no other test reaches its file. List a file only when you know that none of its
-launches, and none made through what it hands out, starts code that `mutate` matches.
+**A wrong entry can make a mutant show as Survived when a test would have killed it.** For example,
+a test might call the listed helper as `run([process.execPath, 'src/cli.ts'])`. If the runner cannot
+determine that target from the helper's code, listing the helper can leave out the only test that
+kills a CLI mutant. Check what callers pass to any helper you list.
 
 ### If one of your preloads loads a mutated file at the very end
 
