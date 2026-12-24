@@ -190,6 +190,30 @@ export interface BunTestRunnerOptions {
    * @default 'scan'
    */
     importDiscovery?: 'scan' | 'run'
+
+    /**
+   * Files whose launches the runner cannot read start no mutated file: a shared
+   * test helper that runs `git`, or another program, from the argv its caller
+   * passes, say. Each entry is a path relative to the project directory, as a
+   * test file or a preload is.
+   *
+   * A launch that starts a worker or a child process, and whose script the
+   * runner cannot read, otherwise makes the runner take the test files that can
+   * reach it for test files that can start every file handed to a worker or a
+   * child process, and every test when a preload can reach it (see "If a test
+   * runs a mutated file in a worker or a child process" in the README). In a
+   * listed file, such a launch starts nothing. A launch the runner can read
+   * there still counts, and a whole-file launch-reader failure keeps its
+   * conservative coverage.
+   *
+   * A wrong entry can make a mutant show as Survived when a test would have
+   * killed it. List a file only when you know its unreadable launches never
+   * start code that `mutate` matches, including launches made through a
+   * function the file exports or stores.
+   *
+   * @example ['tests/helpers/run-command.ts']
+   */
+    ignoreUnreadableLaunches?: string[]
 }
 
 /**

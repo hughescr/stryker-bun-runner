@@ -456,6 +456,33 @@ describe('a file the tests run only in a worker or a child process', () => {
         expect(await ignoreStaticRunOf(made, result, dir, 'src/lib.js', good)).toEqual({ status: MutantRunStatus.Killed, killedBy: [strong] });
     }, 120_000);
 
+    it('issue #12: a preload helper that runs whatever argv its caller names makes the CLI\'s mutants static, and with the preload in bun.ignoreUnreadableLaunches they are covered by the test that starts the CLI alone, which kills them', async () => {
+        const fixture: Fixture = {
+            sources: { 'src/lib.js': 'export function value() {\n  return \'good\';\n}\n' },
+            files:   {
+                'bunfig.toml':   '[test]\npreload = ["./setup.js"]\n',
+                // No test calls it.
+                'setup.js':      'globalThis.start = argv => Bun.spawnSync(argv);\n',
+                'cli.js':        'import { value } from \'./src/lib.js\';\nconsole.log(value());\n',
+                'a.test.js':     `${T}test('strong', () => { expect(Bun.spawnSync([process.execPath, './cli.js']).stdout.toString().trim()).toBe('good'); });\n`,
+                'other.test.js': `${T}test('other', () => { expect(1).toBe(1); });\n`,
+            },
+        };
+        const { dir, instrumented } = await projects.enter('ignored-preload-launch', fixture);
+        const good = emptied(instrumented, dir, 'src/lib.js');
+
+        const plain = await dryRunOf();
+        expect(ownersOf(plain.result, good), plain.diagnosis).toEqual(['static', testIdOf(plain.result, 'strong')]);
+        expect(plain.logged.info.join('\n'), plain.diagnosis).toContain('so its mutants are reported as covered by every test.');
+
+        const { made, result, logged, diagnosis } = await dryRunOf({ bun: { ignoreUnreadableLaunches: ['setup.js'] } });
+        const strong = testIdOf(result, 'strong');
+
+        expect(ownersOf(result, good), diagnosis).toEqual([strong]);
+        expect(logged.info.join('\n'), diagnosis).toContain('so its mutants are reported as covered by the tests in 1 test file that start it.');
+        expect(await mutantRunOf(made, result, dir, 'src/lib.js', good)).toEqual({ status: MutantRunStatus.Killed, killedBy: [strong] });
+    }, 120_000);
+
     it('a file found only through the literal require of a test file whose require is not the plain one keeps the launchers of every other file, so that with ignoreStatic a weak test that imports one of them is not its only test (the reviewer\'s unproven-hybrid)', async () => {
         const R = 'const { test, expect, beforeEach } = require(\'bun:test\');\n';
         const fixture: Fixture = {

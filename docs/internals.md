@@ -945,7 +945,11 @@ a misread path is then a widened credit, never a silent nothing. A command writt
 `echo`, `bunx`, also through a `const`) runs no file of the project and is no launch at all. A file
 with an unreadable launch can start any handed file: see
 [the launchers of H](#which-mutated-files-are-imported-first) below. A reader that fails on a file
-counts as an unreadable launch there. Unreadable launches never add a file to H; a worker with
+counts as an unreadable launch there. In a file that `bun.ignoreUnreadableLaunches` lists, an
+unreadable launch (a path that names no file included) starts nothing (`ImportScan.keepsUnreadableLaunch`),
+while a launch the reader reads there still adds its hand-off; a file on which the reader fails keeps
+its unreadable launch, since the reader read none of its launches (`CodeFacts.launchesUnread`).
+Unreadable launches never add a file to H; a worker with
 `preload` (above) adds its own file, and is unreadable for its preload files, and so is a `fork`
 whose options may hold `execArgv` (an `execArgv` other than `false`, or options that are not an
 object literal it can read): node's command line before the script

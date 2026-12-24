@@ -1038,6 +1038,8 @@ export class BunTestRunner implements TestRunner {
     private readonly alwaysImport?:       AlwaysImportOption;
     /** `bun.importDiscovery` as given (undefined is the default, 'scan'). */
     private readonly importDiscovery?:    ImportDiscoveryOption;
+    /** `bun.ignoreUnreadableLaunches` as given: project-relative files whose launches the runner cannot read start no mutated file. */
+    private readonly ignoredLaunchFiles?: readonly string[];
     /** Stryker's `incremental` option: the messages that name a remedy then add the --force advice. */
     private readonly incremental:         boolean;
     /** Stryker's `inPlace` option: campaigns of one process then share the run directory (see dry-run-files.ts). */
@@ -1137,6 +1139,7 @@ export class BunTestRunner implements TestRunner {
         this.inPlace = (options as { inPlace?: boolean }).inPlace === true;
         this.alwaysImport = bunOptions.alwaysImport;
         this.importDiscovery = bunOptions.importDiscovery;
+        this.ignoredLaunchFiles = bunOptions.ignoreUnreadableLaunches;
         this.mutantWarnings = new MutantWarnAggregator(logger);
         this.profiler = createWorkerProfiler(logger);
 
@@ -2488,7 +2491,8 @@ export class BunTestRunner implements TestRunner {
     }
 
     /**
-     * The import scan's input: E, K, the tsconfig, and the roots (the test files bun will
+     * The import scan's input: E, K, the tsconfig, the files of bun.ignoreUnreadableLaunches (against
+     * the project directory, as the roots are), and the roots (the test files bun will
      * run, the project's `[test].preload` files and the user's `--preload` files); or why the
      * runner cannot name them exactly, or why its command line, its environment or its bunfig
      * (see bunfigScanProblem) can change what the tests load in a way the scan does not model.
@@ -2526,6 +2530,7 @@ export class BunTestRunner implements TestRunner {
                 tsconfig:      await this.applicableTsconfig(ctx.cwd),
                 projectDir:    ctx.cwd,
                 handOffBudget: this.handOffBudget,
+                ...this.ignoredLaunchFiles === undefined ? {} : { ignoredFiles: this.ignoredLaunchFiles.map(file => path.resolve(ctx.cwd, file)) },
             },
         };
     }
