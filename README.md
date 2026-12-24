@@ -381,6 +381,7 @@ Runner options go under `bun` in your Stryker config. Stryker validates them: an
 | `bun.testFiles` | `string[]` (non-empty) | none | The test files or directories to run, instead of auto-discovery. See [Choosing the test files](#choosing-the-test-files). |
 | `bun.alwaysImport` | `'all'` or `string[]` of globs | none | Mutated files that the dry run imports before the tests even when no test loads them, so that their module-level code runs before any test. `'all'` imports every file that `mutate` matches, in one run of the tests, as earlier versions did. A glob is matched against the project-relative paths of the files that `mutate` matches (dot files and dot directories included), so it cannot add a file that `mutate` leaves out. Negated (`!`) globs are rejected, and the runner warns about a glob that matches none of the files. See [Which mutated files the dry run imports](#which-mutated-files-the-dry-run-imports). |
 | `bun.importDiscovery` | `'scan'` or `'run'` | `'scan'` | How the dry run finds out which mutated files the tests load. `'scan'`: by reading the import statements of the test files and preloads, with a [plain run](#terms) of the tests first only when the import statements cannot settle it. `'run'`: always with a plain run of the tests first, which also finds files that a package loads, at the cost of a second run of your suite. When the tests' imports and `bun.alwaysImport` together cover every mutated file, there is nothing to find out, and either value gives one run. |
+| `bun.ignoreUnreadableLaunches` | `string[]` of files | none | Files, relative to the project directory, whose launches the runner cannot read start none of your mutated files: a shared test helper that runs `git`, or another program, from the argv its caller passes, say. In a listed file such a launch no longer makes the files handed to a worker or a child process count as started by the tests that reach the file (or by every test, when a preload reaches it). A launch the runner can read there still counts. A wrong entry can make a mutant show as Survived when a test would have killed it. See [Launches that start none of your files](#launches-that-start-none-of-your-files). |
 | `bun.smol` | `boolean` | `false` | Pass Bun's `--smol` to every process: a smaller JavaScriptCore heap at some cost to speed. |
 | `bun.maxChildRss` | `number` (bytes, >= 0) | none | Soft memory ceiling per `bun test` process. One that exceeds it is killed and that run scored Timeout. |
 | `bun.rssCheckIntervalMs` | `number` (ms, >= 0) | `1000` | How often to check `maxChildRss`. |
@@ -404,6 +405,7 @@ export default {
     testFiles: ['tests'],          // a directory: every test file below it (omit to auto-discover)
     alwaysImport: ['src/plugins/**'], // imported before the tests even if no test loads them; 'all' for every mutated file
     importDiscovery: 'scan',       // 'run': always make a plain run of the tests first
+    ignoreUnreadableLaunches: ['tests/helpers/run-command.ts'], // its launches start none of your mutated files
     smol: true,
     maxChildRss: 1_500_000_000,    // about 1.5 GB per bun test process
     rssCheckIntervalMs: 1000,
@@ -1104,6 +1106,37 @@ With Stryker's `incremental`, a result that an earlier run saved for one of thes
 until you run with `--force`, even when the tests change, unless Stryker sees a change in a test
 that it records as covering the mutant.
 
+#### Launches that start none of your files
+
+A launch the runner cannot read is often one you know starts none of your mutated files: a helper
+that runs `git`, or any program, from the argv its caller passes. When it is in a preload, or in a
+file that every test file loads, it makes every child-run mutant static, so Stryker runs your whole
+suite for each of them. List the helper's file in `bun.ignoreUnreadableLaunches`:
+
+```javascript
+// tests/helpers/run-command.ts, which a preload imports
+export const run = (argv) => Bun.spawnSync(argv);
+```
+
+```javascript
+bun: { ignoreUnreadableLaunches: ['tests/helpers/run-command.ts'] },
+```
+
+The runner then takes each launch it cannot read in that file for one that starts nothing, so it no
+longer makes the test files that reach the file, or every test when a preload reaches it, cover the
+files handed to a worker or a child process. Those files stay covered by the tests whose launches name
+them. A launch the runner can read in a listed file still counts: a
+`Bun.spawnSync([process.execPath, 'src/cli.ts'])` added to the helper later is followed as usual. So
+do all the launches of a listed file the runner fails to read. Nothing changes for a file you do not
+list, or when the option is not set.
+
+**A wrong entry can make a mutant show as Survived when a test would have killed it.** If a launch
+the runner cannot read in a listed file does start a mutated file, or a function that the file exports
+or stores starts one for its callers (`run([process.execPath, 'src/cli.ts'])` in a test), the runner
+no longer counts the tests behind it. A mutant that only those tests kill then shows as Survived, or
+as NoCoverage when no other test reaches its file. List a file only when you know that none of its
+launches, and none made through what it hands out, starts code that `mutate` matches.
+
 ### If one of your preloads loads a mutated file at the very end
 
 **The situation.** One of your own preloads has an `afterAll` hook that loads a mutated file for
@@ -1217,6 +1250,10 @@ still the slow part.
   memory runs out: peak memory is roughly `concurrency` × the memory one run of your suite needs. On a
   memory-constrained machine, lower it first, then consider `bun.smol` and `bun.maxChildRss`
   ([memory](docs/internals.md#memory)).
+- **Launches that start none of your files.** A launch the runner cannot read in a preload (a helper
+  that runs `git` from the argv it is given, say) makes every mutant of a file your tests run in a
+  child process static. If you know the helper starts none of your mutated files, list its file in
+  [`bun.ignoreUnreadableLaunches`](#launches-that-start-none-of-your-files).
 - **Bail** is on by default: mutant runs stop at the first failing test. Stryker's
   `disableBail: true` runs every covering test instead, so killedBy lists every test that kills the
   mutant, at a cost in time.

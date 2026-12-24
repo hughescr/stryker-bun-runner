@@ -120,6 +120,14 @@ export const strykerValidationSchema = {
                     description: 'How the dry run establishes which mutated files the tests load. \'scan\' (default): the runner reads the imports of the test files and preloads, and runs the tests once when that settles it; otherwise it first observes a plain run of the tests. \'run\': a plain run of the tests is always observed first, unless the files the tests import, with alwaysImport, already cover every mutated file.',
                     'default':   'scan',
                 },
+                ignoreUnreadableLaunches: {
+                    type:        'array',
+                    description: 'Files, relative to the project directory, whose launches the runner cannot read start no mutated file (a shared test helper that runs git from the argv its caller passes, say). In a listed file such a launch no longer makes the test files that reach it, or every test when a preload reaches it, cover the files handed to a worker or a child process. A launch the runner can read there still counts. A wrong entry can make a mutant show as Survived when a test would have killed it.',
+                    items:       {
+                        type:      'string',
+                        minLength: 1,
+                    },
+                },
             },
             additionalProperties: false,
         },
