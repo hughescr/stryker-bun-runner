@@ -1136,6 +1136,9 @@ a test might call the listed helper as `run([process.execPath, 'src/cli.ts'])`. 
 determine that target from the helper's code, listing the helper can leave out the only test that
 kills a CLI mutant. Check what callers pass to any helper you list.
 
+Each entry is the path of one file, not a glob or a directory. The runner warns about an entry that
+names no file.
+
 ### If one of your preloads loads a mutated file at the very end
 
 **The situation.** One of your own preloads has an `afterAll` hook that loads a mutated file for
@@ -1488,6 +1491,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `bun test child exceeded maxChildRss (<N> bytes observed) during the dry run's plain run of the tests — killing it` | The plain run of the tests went over `bun.maxChildRss`; the dry run then fails. | Raise `bun.maxChildRss` above what one run of your suite needs. |
 | `The dry run has used <x> s and <y> s remain of dryRunTimeoutMinutes (<n>); it now runs the tests again.` | The dry run needs another run of the tests, which may not fit in Stryker's time budget for the dry run. | If the dry run then times out, raise `dryRunTimeoutMinutes` to the value that the message suggests. See [If the dry run runs your tests twice](#if-the-dry-run-runs-your-tests-twice). |
 | `bun.alwaysImport pattern "<pattern>" matches none of the <N> files matched by mutate` | A glob in `bun.alwaysImport` keeps no file. It is matched against the project-relative paths of the files that `mutate` matches, and cannot add other files. | Fix the glob, or remove it. |
+| `bun.ignoreUnreadableLaunches entry "<entry>" names no file, so it has no effect.` | The entry is mistyped, or is a directory or a glob. | Give the path of one file, relative to the project directory, or remove the entry. |
 | `The import scan gave no usable answer: <reason>.` (info) | The short `bun` process that reads the tests' imports failed or timed out, so the runner makes a plain run of the tests first, and reads no file handed to a worker or a child process. | Nothing; report it if it recurs. |
 
 Inspector diagnostics such as `Inspector data looks abnormal` need no action unless the dry run

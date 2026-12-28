@@ -2307,6 +2307,7 @@ export class BunTestRunner implements TestRunner {
         const tests = matched.length === 0 ? NO_TEST_FILES : await this.dryRunTestFiles(cwd);
         const { eager, removed } = await this.withoutTestFilesRun(launchContext, tests);
         const always = this.selectAlwaysImported(eager, removed, cwd);
+        await this.warnMissingLaunchFiles(cwd);
         const ctx: DryRunContext = { ...launchContext, eager, always, tests };
         const legacy = legacyReason(eager, always);
         if(legacy !== null) {
@@ -2399,6 +2400,17 @@ export class BunTestRunner implements TestRunner {
             }
         }
         return selection.files;
+    }
+
+    /** Warns about each entry of bun.ignoreUnreadableLaunches that names no file (a mistyped path, a directory, a glob): the scan ignores no launch for it. */
+    private async warnMissingLaunchFiles(cwd: string): Promise<void> {
+        const entries = this.ignoredLaunchFiles ?? [];
+        const stats = await Promise.all(entries.map(entry => fsPromises.stat(path.resolve(cwd, entry)).catch(() => undefined))); // ast-grep-ignore: no-silent-catch-undefined -- a probe: no file is an answer
+        for(const [index, entry] of entries.entries()) {
+            if(stats[index]?.isFile() !== true) {
+                this.logger.warn('bun.ignoreUnreadableLaunches entry %s names no file, so it has no effect. Each entry is the path of one file, relative to the project directory', JSON.stringify(entry));
+            }
+        }
     }
 
     /** `file` relative to the dry run's project directory, as the messages show it (quoted when it must be, see displayName). */

@@ -365,6 +365,19 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
 
             expect(logger.warn).toHaveBeenCalledWith('bun.alwaysImport pattern %s matches none of the %d files matched by mutate', '"nothing/**"', 3);
         });
+
+        it('warns about each ignoreUnreadableLaunches entry that names no file: a mistyped path, a directory or a glob, but not a file', async () => {
+            launches.push({ kind: 'inspected' });
+
+            await dryRun(await runner({ bun: { alwaysImport: 'all', ignoreUnreadableLaunches: ['package.json', 'no-such-dir/preload.ts', 'src', 'src/*.ts'] } }));
+
+            const warning = 'bun.ignoreUnreadableLaunches entry %s names no file, so it has no effect. Each entry is the path of one file, relative to the project directory';
+            expect((logger.warn as ReturnType<typeof mock>).mock.calls.filter(call => String(call[0]).startsWith('bun.ignoreUnreadableLaunches'))).toEqual([
+                [warning, '"no-such-dir/preload.ts"'],
+                [warning, '"src"'],
+                [warning, '"src/*.ts"'],
+            ]);
+        });
     });
 
     describe('a file matched by mutate that the dry run runs as a test', () => {
