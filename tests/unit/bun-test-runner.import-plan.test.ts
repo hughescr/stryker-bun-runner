@@ -491,7 +491,7 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
                 tsconfig:      path.join(CWD, 'tsconfig.json'),
                 projectDir:    CWD,
                 // The hand-off budget, apart from the answer's (see import-scan-runner.ts).
-                handOffBudget: { wallMs: 250, files: 1000, ids: 100_000 },
+                handOffBudget: { wallMs: 5000, files: 1000, ids: 100_000 },
             });
             expect(launch).toEqual({ bunPath: 'bun', workDir: RUN_DIR });
         });
@@ -547,7 +547,9 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
             await dryRun(await runner());
 
             expect(logged('info')).toContain('The import scan gave no usable answer: the scan helper exited with code 1. A plain run of the tests is observed first, then the run that publishes results. Files handed to a worker or a child process are not read.');
-            expect(m1()).toEndWith(UNREAD);
+            // What only a worker or a child runs has a warning of its own.
+            expect(m1()).toEndWith(' If the tests do load one of those in a way the runner cannot see (through a package), add it to bun.alwaysImport.');
+            expect(logged('warn').filter(line => line.startsWith('The import scan could not fully read'))).toHaveLength(1);
         });
 
         it('logs the scan\'s answer, sets and reasons at debug (M-scan)', async () => {
@@ -1465,6 +1467,167 @@ describe('BunTestRunner: the dry run\'s import plan', () => {
 
             expect(plans[1]).toMatchObject({ eager: [A, B], candidates: [C] });
             expect(coverageOf(result)).toEqual({ ...COVERAGE, perTest: { ...COVERAGE.perTest, [BETA_TEST]: { '17': 1, '18': 1, '3': 1 } } });
+        });
+
+        describe('when the scan could not read them (issue #18)', () => {
+            const PROBLEM = 'reading them took more than 5000 ms';
+            const WARNING = `The import scan could not fully read which mutated files the tests run in a worker or a child process: ${PROBLEM}. `;
+            const unreadWarnings = (): string[] => logged('warn').filter(line => line.startsWith('The import scan could not'));
+            let read: ReturnType<typeof spyOn>;
+
+            /** A and B hold a mutant each (2, which a test reaches, and 17); C cannot be read. */
+            beforeEach(() => {
+                const switchOf = (id: string): string => `${HELPERS}x = stryMutAct_9fa48("${id}") ? 0 : (stryCov_9fa48("${id}"), 1);`;
+                const codes = new Map([[A, switchOf('2')], [B, switchOf('17')]]);
+                read = spyOn(fsPromises, 'readFile').mockImplementation(((file: string) => (codes.has(file)
+                    ? Promise.resolve(codes.get(file))
+                    : Promise.reject(Object.assign(new Error(`ENOENT: ${file}`), { code: 'ENOENT' })))) as never);
+            });
+            afterEach(() => {
+                read.mockRestore();
+            });
+
+            it('one run: the mutants of the files it does not import are covered by every test, not by none, and one warning says why', async () => {
+                scanReturns({ ...scanResult('static', [A]), handOffProblem: PROBLEM });
+                launches.push({ kind: 'inspected' });
+
+                const result = await dryRun(await runner());
+
+                // A, which the tests import, keeps what was measured of it.
+                expect(coverageOf(result)).toEqual({ ...COVERAGE, 'static': { '1': 1, '17': 1 } });
+                expect(unreadWarnings()).toHaveLength(1);
+                expect(unreadWarnings()[0]).not.toContain('--force');
+                expect(logger.debug).toHaveBeenCalledWith('Could not read %s for its mutant ids (%s); its mutants are not credited to any test', C, expect.stringContaining('ENOENT'));
+                expect(unreadWarnings()[0]).toStartWith(`${WARNING}No test was seen to load 1 of the 3 files matched by mutate (fx/b.ts), and`);
+                expect(m1()).not.toContain('The tests hand');
+                // Their mutant runs have neither the witness nor a hit limit, as for a file known to be handed on.
+                expect(registry()).toMatchObject({ campaign: { handed: [B] } });
+            });
+
+            it('keeps the files the scan did find before it stopped, imported or not, and warns about the others only; with incremental, it says that saved results are reused', async () => {
+                scanReturns({ ...scanResult('static', [A], [], [], [{ file: A, ids: ['2'] }]), handOffProblem: PROBLEM });
+                launches.push({ kind: 'inspected' });
+
+                const result = await dryRun(await runner({ incremental: true }));
+
+                expect(coverageOf(result)).toEqual({ ...COVERAGE, 'static': { '1': 1, '2': 1, '17': 1 } });
+                expect(unreadWarnings()).toEqual([expect.stringContaining('No test was seen to load 1 of the 3 files matched by mutate (fx/b.ts), and')]);
+                expect(unreadWarnings()[0]).toContain('--force');
+                expect(registry()).toMatchObject({ campaign: { handed: [A, B] } });
+            });
+
+            it('with ignoreStatic: each test is credited with them too, so that Stryker does not ignore them', async () => {
+                scanReturns({ ...scanResult('static', [A]), handOffProblem: PROBLEM });
+                launches.push({ kind: 'inspected' });
+
+                const result = await dryRun(await runner({ ignoreStatic: true }));
+
+                expect(coverageOf(result)).toMatchObject({ perTest: { [ALPHA_TEST]: { '17': 1 }, [BETA_TEST]: { '17': 1 } } });
+            });
+
+            it('takes a file the scan did find, and that no run imports, once, and does not warn about it', async () => {
+                scanReturns({ ...scanResult('static', [A], [], [], [{ file: B, ids: ['17'] }]), handOffProblem: PROBLEM });
+                launches.push({ kind: 'inspected' });
+
+                await dryRun(await runner());
+
+                expect(registry()).toMatchObject({ campaign: { handed: [B] } });
+                expect(unreadWarnings()[0]).toStartWith(`${WARNING}A mutant of a file that the tests load, and`);
+            });
+
+            it('three runs: a file that stood in for an unread one in the discarded run, and that the next run imports, is no longer credited; a found file that no run imports stays', async () => {
+                scanReturns({ ...scanResult('static', [A], [], [], [{ file: C, ids: ['18'] }]), handOffProblem: PROBLEM });
+                launches.push(
+                    { kind: 'inspected', record: { observed: [seen(B, 'later', `${ALPHA}@@test-1`)] } },
+                    { kind: 'discovery', record: { observed: [seen(A, 'later'), seen(B, 'later')] } },
+                    { kind: 'inspected' }
+                );
+
+                const result = await dryRun(await runner());
+
+                expect(plans[2]).toMatchObject({ eager: [A, B] });
+                expect(coverageOf(result)).toEqual({ ...COVERAGE, 'static': { '1': 1, '18': 1 } });
+                expect(registry()).toMatchObject({ campaign: { handed: [C] } });
+            });
+
+            it('reads many files a bounded number at a time, credits all of them, and lists those past the first ten at debug', async () => {
+                const many = Array.from({ length: 130 }, (_, index) => path.join(CWD, `fx/m${String(index).padStart(3, '0')}.ts`));
+                eagerSpy.mockResolvedValue(many);
+                let open = 0;
+                let most = 0;
+                read.mockImplementation(async (file: string) => {
+                    most = Math.max(most, ++open);
+                    await Promise.resolve();
+                    open--;
+                    return `${HELPERS}x = stryMutAct_9fa48("${1000 + many.indexOf(file)}") ? 0 : 1;`;
+                });
+                scanReturns({ ...scanResult('static', [many[0]]), handOffProblem: PROBLEM });
+                launches.push({ kind: 'inspected' });
+
+                await dryRun(await runner());
+
+                expect(most).toBe(64);
+                expect(registry()).toMatchObject({ campaign: { handed: many.slice(1) } });
+                expect(unreadWarnings()[0]).toContain('No test was seen to load 129 of the 130 files');
+                expect(unreadWarnings()[0]).toContain('Stryker runs the whole suite for each');
+                expect(logger.debug).toHaveBeenCalledWith('The rest of %s: %s', 'the files whose mutants every test is credited with', many.slice(11).map(file => path.relative(CWD, file)).join(', '));
+            });
+
+            it('leaves what Stryker does with the mutants to the other warning when they are too many to credit to each test', async () => {
+                const credit = handedCoverage.creditHandedCoverage;
+                const spy = spyOn(handedCoverage, 'creditHandedCoverage').mockImplementation((result, credits, display, ignoreStatic) => credit(result, credits, display, ignoreStatic, 1));
+                scanReturns({ ...scanResult('static', [A]), handOffProblem: PROBLEM });
+                launches.push({ kind: 'inspected' });
+
+                await dryRun(await runner({ ignoreStatic: true }));
+                spy.mockRestore();
+
+                expect(logged('warn').filter(line => line.includes('run without ignoreStatic'))).toHaveLength(1);
+                expect(unreadWarnings()[0]).toContain('are reported as covered by every test. A mutant of a file');
+            });
+
+            it('two runs, after a scan without an answer: only the files the plain run did not load are credited, and nothing warns that no mutant is covered', async () => {
+                scanSpy.mockResolvedValue({ result: importScanRunner.failedScanResult('it hung'), failure: 'it hung', wallMs: 5 });
+                launches.push({ kind: 'discovery', record: { observed: [seen(A, 'later')] } }, { kind: 'inspected', coverage: { 'static': {}, perTest: {} } });
+
+                const result = await dryRun(await runner());
+
+                expect(coverageOf(result)).toEqual({ 'static': { '17': 1 }, perTest: {} });
+                expect(noneCoveredWarnings()).toEqual([]);
+                expect(unreadWarnings()).toHaveLength(1);
+                expect(unreadWarnings()[0]).toContain('child process: it hung. No test was seen to load 1 of the 3 files');
+            });
+
+            it('full: every file is imported, so nothing is credited or read, and the warning says only what may be wrong', async () => {
+                scanReturns({ ...scanResult('full', E), handOffProblem: PROBLEM });
+                launches.push({ kind: 'inspected' });
+
+                const result = await dryRun(await runner());
+
+                expect(coverageOf(result)).toEqual(COVERAGE);
+                expect(unreadWarnings()[0]).toStartWith(`${WARNING}A mutant of a file that the tests load, and`);
+            });
+
+            it('a dry run with failing tests does not warn: Stryker stops on it', async () => {
+                scanReturns({ ...scanResult('static', [A]), handOffProblem: PROBLEM });
+                launches.push({ kind: 'inspected', exitCode: 1, stdout: FAIL_OUT, tests: failingTests() });
+
+                await dryRun(await runner());
+
+                expect(unreadWarnings()).toEqual([]);
+            });
+
+            it('a scan that was not started, or that read them, credits nothing and does not warn', async () => {
+                launches.push({ kind: 'discovery', record: { observed: [seen(A, 'later')] } }, { kind: 'inspected' }, { kind: 'inspected' });
+
+                const notStarted = await dryRun(await runner({ bun: { env: { BUN_OPTIONS: '--preload ./x.ts' } } }));
+                scanReturns(scanResult('static', [A]));
+                const answered = await dryRun(await runner());
+
+                expect(coverageOf(notStarted)).toEqual(COVERAGE);
+                expect(coverageOf(answered)).toEqual(COVERAGE);
+                expect(unreadWarnings()).toEqual([]);
+            });
         });
 
         it('all: the mutants are added to static after the reached ones are summed', async () => {

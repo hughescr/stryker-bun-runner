@@ -50,6 +50,7 @@ import {
     displayName,
     discoveryFailedMessage,
     eagerFailureMessage,
+    handOffProblemMessage,
     importListOneRunMessage,
     importListTwoRunMessage,
     lateLoadEntries,
@@ -110,7 +111,7 @@ import {
     type RecordRead,
     type ScanDecision
 } from './coverage/dry-run-plan.js';
-import { creditHandedCoverage, handedCredits, holdsAnyId, testsByFile, type HandedCredit } from './coverage/handed-coverage.js';
+import { creditHandedCoverage, handedCredits, holdsAnyId, testsByFile, unreadHandedFiles, type HandedCredit } from './coverage/handed-coverage.js';
 import { failedScanResult, HAND_OFF_BUDGET, runImportScan } from './coverage/import-scan-runner.js';
 import {
     generatePreloadScript,
@@ -401,6 +402,9 @@ interface RegistryFileV2 {
 /** The registry's file name in the run's private directory. */
 const REGISTRY_FILE = 'registry.json';
 
+/** How many mutated files are read at once for their mutant ids (see unreadHandOffs). */
+const SOURCE_READ_BATCH = 64;
+
 /** Union of the per-test result shapes the runner produces for Stryker. */
 type RunnerTestResult = SuccessTestResult | FailedTestResult | SkippedTestResult;
 
@@ -438,8 +442,13 @@ interface LaunchContext {
     handed:                    readonly HandedFile[]
     /** The scan's test files (its input's `tests`), which the launchers of H name; set with H. */
     handOffTests?:             readonly string[]
-    /** Whether the import scan was not started or gave no usable answer, so that H was not read (M1 then says so); set when the dry run decides its shape. */
-    handOffsUnread?:           boolean
+    /** Whether the import scan was not started, so that H was not read (M1 then says so); set when the dry run decides its shape. */
+    scanNotStarted?:           boolean
+    /**
+     * Why a scan that was started did not read all of H (a limit, or a failure); set once it has ended. {@link handed}
+     * then also holds the other files the published run does not import, each credited to every test (see unreadHandedFiles).
+     */
+    handOffProblem?:           string
 }
 
 /** A dry run's {@link LaunchContext} with K, for every coverageAnalysis but 'off'. */
@@ -2433,7 +2442,8 @@ export class BunTestRunner implements TestRunner {
     /** The files of H among `notLoaded` that hold a mutant id, by how publication credits them (M1 names them), as the messages show them. */
     private handedSummary(ctx: DryRunContext, credits: readonly HandedCredit[], notLoaded: readonly string[]): HandedSummary {
         const left = new Set(notLoaded);
-        const named = credits.filter(credit => credit.ids.length > 0 && left.has(credit.file));
+        // A file credited because H could not be read is not one the tests are known to hand on: handOffProblemMessage names it.
+        const named = credits.filter(credit => credit.ids.length > 0 && credit.unread !== true && left.has(credit.file));
         const started = named.filter(credit => credit.startedBy !== undefined && credit.every === undefined);
         const every = named.filter(credit => credit.startedBy === undefined || credit.every === true);
         return {
@@ -2441,6 +2451,48 @@ export class BunTestRunner implements TestRunner {
             testFiles: new Set(started.flatMap(credit => credit.startedBy!.testFiles)).size,
             every:     this.projectPathsOf(ctx, every.map(credit => credit.file)),
         };
+    }
+
+    /** Why no hand-off was read, as M1 needs it; undefined when they were. */
+    private handOffsUnread(ctx: DryRunContext): 'notStarted' | 'failed' | undefined {
+        if(ctx.scanNotStarted === true) {
+            return 'notStarted';
+        }
+        return ctx.handOffProblem === undefined ? undefined : 'failed';
+    }
+
+    /**
+     * What stands for the files of H that the scan could not find: `files` (those of E that no test was seen to load), as
+     * files a worker or a child may run, so that publication credits their mutants to every test (issue #18). Without
+     * them, those a worker or a child does run would be NoCoverage because of a time limit. A file that cannot be read
+     * has no mutant. They are read a batch at a time, so that many of them cannot use up the process's file descriptors.
+     */
+    private async unreadHandOffs(files: readonly string[]): Promise<HandedFile[]> {
+        const unread: HandedFile[] = [];
+        // Stryker disable next-line EqualityOperator: equivalent — `<=` only adds an empty batch when the last one is full
+        for(let start = 0; start < files.length; start += SOURCE_READ_BATCH) {
+            // eslint-disable-next-line no-await-in-loop -- one batch after the other is the bound
+            const sources = await Promise.all(files.slice(start, start + SOURCE_READ_BATCH).map(async (file) => {
+                try {
+                    return { file, code: await fsPromises.readFile(file, 'utf8') };
+                } catch (error) {
+                    this.logger.debug('Could not read %s for its mutant ids (%s); its mutants are not credited to any test', file, errorText(error));
+                    // Stryker disable next-line StringLiteral: equivalent — the stand-in text of an unreadable file holds no mutant id, whatever it says
+                    return { file, code: '' };
+                }
+            }));
+            unread.push(...unreadHandedFiles(sources));
+        }
+        return unread;
+    }
+
+    /** M-unread: warn that the scan could not read all of H, and name the files whose mutants every test is credited with for it. */
+    private warnUnreadHandOffs(ctx: LaunchContext, overLimit: boolean): void {
+        if(ctx.handOffProblem !== undefined) {
+            const credited = ctx.handed.filter(entry => entry.unread === true).map(entry => shownPath(entry.file, ctx.cwd));
+            const message = handOffProblemMessage(ctx.handOffProblem, { credited, matched: ctx.eager.length, overLimit }, this.incremental);
+            this.logListed('warn', message, [['the files whose mutants every test is credited with', credited]]);
+        }
     }
 
     /** Log `message` at `level`, and at debug, for each list it shortened, the entries it left out (see listText). */
@@ -2462,8 +2514,8 @@ export class BunTestRunner implements TestRunner {
      */
     private async decideShape(ctx: DryRunContext): Promise<{ readonly decision: ShapeDecision, readonly roots: readonly string[] }> {
         const started = performance.now();
-        // Until the scan has answered, no hand-off is read.
-        ctx.handOffsUnread = true;
+        // Until the scan is started.
+        ctx.scanNotStarted = true;
         try {
             const input = await this.importScanInput(ctx);
             if('problem' in input) {
@@ -2477,7 +2529,8 @@ export class BunTestRunner implements TestRunner {
             // H changes nothing about the decision: only publication reads it (see handedCredits).
             ctx.handed = report.result.handed;
             ctx.handOffTests = input.input.tests;
-            ctx.handOffsUnread = report.failure !== null;
+            ctx.scanNotStarted = false;
+            ctx.handOffProblem = report.failure ?? report.result.handOffProblem;
             if(report.failure === null) {
                 this.logger.debug('%s', scanMessage({
                     answer:       report.result.answer,
@@ -2584,6 +2637,15 @@ export class BunTestRunner implements TestRunner {
      * run, and read its record back.
      */
     private async runPublished(ctx: DryRunContext, list: readonly string[]): Promise<PublishedLaunch> {
+        if(ctx.handOffProblem !== undefined) {
+            // Before the run: its check of the coverage needs to know whether publication will credit any mutant.
+            // What the scan did find stays; what stood in for the rest in an earlier run of this dry run does not.
+            const found = ctx.handed.filter(entry => entry.unread !== true);
+            const known = new Set([...list, ...found.map(entry => entry.file)]);
+            const unread = await this.unreadHandOffs(ctx.eager.filter(file => !known.has(file)));
+            // eslint-disable-next-line eslint-core/require-atomic-updates -- a dry run's launches follow one another, so nothing else writes ctx meanwhile
+            ctx.handed = [...found, ...unread];
+        }
         this.beforeLaunch(ctx);
         const started = performance.now();
         const files = this.launchFiles(ctx);
@@ -2710,7 +2772,7 @@ export class BunTestRunner implements TestRunner {
             // A launch to publish is green, and a green launch has its publication.
             const handed = this.handedSummary(ctx, this.handedCreditsOf(ctx, launch.publication!.tests), notImported);
             this.logListed('info', importListOneRunMessage(
-                { matched: ctx.eager.length, left, handed, incremental: this.incremental },
+                { matched: ctx.eager.length, left, handed, handOffsUnread: this.handOffsUnread(ctx), incremental: this.incremental },
                 { statically: decision.sources.statically.length, named: decision.sources.named.length, always: decision.sources.always.length }
             ), [['the files the runner does not import', left]]);
         }
@@ -2823,7 +2885,7 @@ export class BunTestRunner implements TestRunner {
             const handed = this.handedSummary(ctx, run.credits, notImported);
             const fromObservation = run.list.filter(file => run.observed.has(file)).length;
             this.logListed('info', importListTwoRunMessage(
-                { matched: ctx.eager.length, left, handed, handOffsUnread: ctx.handOffsUnread, incremental: this.incremental },
+                { matched: ctx.eager.length, left, handed, handOffsUnread: this.handOffsUnread(ctx), incremental: this.incremental },
                 { observed: fromObservation, always: run.list.length - fromObservation },
                 publishedOrdinal,
                 discoveryOrdinal
@@ -3008,6 +3070,9 @@ export class BunTestRunner implements TestRunner {
         }
         this.warnOnUnidentifiedDryRunFailure(processResult, parsed, tests);
         this.warnOnTightDryRunTimeout(totalElapsedMs);
+        if(isGreen(launch.result)) {
+            this.warnUnreadHandOffs(ctx, handed.warning !== undefined);
+        }
         for(const line of handed.debug) {
             this.logger.debug('%s', line);
         }

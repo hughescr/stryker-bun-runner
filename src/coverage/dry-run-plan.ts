@@ -174,6 +174,11 @@ export interface HandedFile {
     readonly launchers?: readonly string[]
     /** Beside {@link launchers} only: a root that is not a test file can reach such a hand-off too, so every test may start one as well. */
     readonly every?:     true
+    /**
+     * Set by the runner, never by the scan: H could not be read, and no test was seen to load this file, so a worker or
+     * a child may run it for all the runner knows. It has no {@link launchers}: every test is credited with it.
+     */
+    readonly unread?:    true
 }
 
 /**
@@ -186,11 +191,11 @@ export type ImportScanAnswer = 'full' | 'static' | 'dynamic';
 
 /** The import scan's result. Lists of files are E strings in E's order. */
 export interface ImportScanResult {
-    readonly answer:       ImportScanAnswer
+    readonly answer:          ImportScanAnswer
     /** M0: files of E in the static import closure of the roots. */
-    readonly mandatory:    readonly string[]
+    readonly mandatory:       readonly string[]
     /** B: files of E reached only through a string-literal `import()` or `require()` written in a root file (and what those import statically). */
-    readonly named:        readonly string[]
+    readonly named:           readonly string[]
     /**
      * H: files of E that a root, or project code the roots reach, hands to a worker or a
      * child process by a literal path, and what those import statically or load with a
@@ -198,17 +203,19 @@ export interface ImportScanResult {
      * can start it, in E's order. It changes neither the answer nor the list: at
      * publication, the mutants of a file of H are credited to the tests of those test
      * files, or to every test (see handedCredits). Empty when the hand-off work went over
-     * its budget or failed (a note says why).
+     * its budget or failed ({@link handOffProblem} and a note say why).
      */
-    readonly handed:       readonly HandedFile[]
+    readonly handed:          readonly HandedFile[]
+    /** Why the hand-off work was cut short or failed before all of H was found, so that a file's absence from {@link handed} says nothing; absent when H was read. */
+    readonly handOffProblem?: string
     /** Why the answer is `dynamic`: the first decisive reason. Empty otherwise. */
-    readonly reasons:      readonly string[]
+    readonly reasons:         readonly string[]
     /** Facts worth logging at debug that do not change the answer. */
-    readonly notes:        readonly string[]
+    readonly notes:           readonly string[]
     /** How many files the scan read for its answer (the hand-off work's own files not counted). */
-    readonly scannedFiles: number
+    readonly scannedFiles:    number
     /** Time spent inside the helper on the answer, in milliseconds (the hand-off work not counted; the parent measures the whole launch itself). */
-    readonly elapsedMs:    number
+    readonly elapsedMs:       number
 }
 
 /** Why the dry run needs neither a scan nor a shortened list: E is empty, or K covers E. */

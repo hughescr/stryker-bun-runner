@@ -53,8 +53,8 @@ function answerLine(result: ImportScanResult = RESULT): string {
     return `${JSON.stringify(answer)}\n`;
 }
 
-/** `result` without H, with a note saying why. */
-const withoutHandOffs = (why: string, result: ImportScanResult = RESULT): ImportScanResult => ({ ...result, handed: [], notes: [...result.notes, `hand-offs not read: ${why}`] });
+/** `result` without H, with the reason, and a note giving it. */
+const withoutHandOffs = (why: string, result: ImportScanResult = RESULT): ImportScanResult => ({ ...result, handed: [], notes: [...result.notes, `hand-offs not read: ${why}`], handOffProblem: why });
 
 describe('resolveImportScanScript', () => {
     it('is the bundled helper in dist/templates for code running from dist', () => {
@@ -130,6 +130,14 @@ describe('parseImportScanOutput', () => {
         expect('result' in notJson && notJson.result.notes.at(-1)).toMatch(/^hand-offs not read: the scan helper's hand-off line cannot be used: its hand-off line is not JSON \(.+\)$/);
         expect('result' in notJson && notJson.result.handed).toEqual([]);
         expect(parseImportScanOutput(`${answerLine()}[]\n`, INPUT)).toEqual({ result: unusable('its hand-off line is not a JSON object') });
+    });
+
+    it('reads why the helper discarded H, and takes a reason that is not a string for a line that cannot be used', () => {
+        const line = (handOffProblem: unknown): string => `${answerLine()}${JSON.stringify({ handed: [], notes: ['hand-offs not read: why'], handOffProblem, elapsedMs: 0.5 })}\n`;
+        expect(parseImportScanOutput(line('why'), INPUT)).toEqual({ result: withoutHandOffs('why') });
+        expect(parseImportScanOutput(line(null), INPUT)).toEqual({ result: withoutHandOffs('the scan helper\'s hand-off line cannot be used: its handOffProblem is not a string') });
+        const read = parseImportScanOutput(helperOutput(), INPUT);
+        expect('result' in read && 'handOffProblem' in read.result).toBe(false);
     });
 
     it('reads the launchers of each file as the test files their indices name, none for a file only every test is known to start, and every beside them', () => {
@@ -286,7 +294,7 @@ describe('runImportScan', () => {
         expect(options.cwd).toBe(workDir);
         expect(options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
         // The input, with the default hand-off budget.
-        expect(JSON.parse(await readFile(inputFile, 'utf8'))).toEqual({ ...input, handOffBudget: { wallMs: 250, files: 1000, ids: 100_000 } });
+        expect(JSON.parse(await readFile(inputFile, 'utf8'))).toEqual({ ...input, handOffBudget: { wallMs: 5000, files: 1000, ids: 100_000 } });
         expect(await readFile(configFile, 'utf8')).toBe('');
 
         const text = helperOutput({ ...RESULT, mandatory: [C, A] });
@@ -313,7 +321,9 @@ describe('runImportScan', () => {
 
     it('keeps the runner\'s hand-off budget and the longest id equal to the helper\'s own', () => {
         expect(HAND_OFF_BUDGET).toEqual(HELPER_HAND_OFF_BUDGET);
-        expect(HAND_OFF_BUDGET).toEqual({ wallMs: 250, files: 1000, ids: 100_000 });
+        expect(HAND_OFF_BUDGET).toEqual({ wallMs: 5000, files: 1000, ids: 100_000 });
+        // The whole run's limit leaves room for the hand-off work after an answer that took long.
+        expect(IMPORT_SCAN_TIMEOUT_MS).toBeGreaterThan(2 * (HAND_OFF_BUDGET.wallMs + HAND_OFF_GRACE_MS));
         expect(HAND_OFF_GRACE_MS).toBe(250);
         expect(MAX_MUTANT_ID_LENGTH).toBe(32);
         expect(MAX_LAUNCHERS).toBe(HELPER_MAX_LAUNCHERS);
@@ -767,7 +777,7 @@ describe('runImportScan', () => {
         expect(await failureOf(report)).toBe('the scan helper\'s answer cannot be used: its mandatory list is not a list of files of the eager list');
     });
 
-    it('kills the helper with SIGKILL at the time limit, 5 s by default, and is dynamic', async () => {
+    it('kills the helper with SIGKILL at the time limit, 30 s by default, and is dynamic', async () => {
         jest.useFakeTimers();
         const report = runImportScan(input, { bunPath: 'bun', workDir, scriptPath: '/x.js' });
         await spawned;
@@ -778,8 +788,8 @@ describe('runImportScan', () => {
         expect(child.kill.mock.calls).toEqual([['SIGKILL']]);
         child.finish({ code: null, signal: 'SIGKILL' });
 
-        expect(IMPORT_SCAN_TIMEOUT_MS).toBe(5000);
-        expect(await failureOf(report)).toBe('the scan helper did not finish within 5000 ms');
+        expect(IMPORT_SCAN_TIMEOUT_MS).toBe(30_000);
+        expect(await failureOf(report)).toBe('the scan helper did not finish within 30000 ms');
     });
 
     it('answers at the time limit without waiting for the helper to close, and stops reading its output', async () => {

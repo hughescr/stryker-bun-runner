@@ -11,7 +11,7 @@ import type { MutantCoverage } from '@stryker-mutator/api/core';
 import { DryRunStatus, TestStatus, type DryRunResult, type TestResult } from '@stryker-mutator/api/test-runner';
 import { describe, expect, it } from 'bun:test';
 import type { HandedFile } from '../../src/coverage/dry-run-plan.js';
-import { creditHandedCoverage, EVERY_TEST_ENTRY_LIMIT, handedCredits, holdsAnyId, testsByFile, type HandedCredit, type TestsByFile } from '../../src/coverage/handed-coverage.js';
+import { creditHandedCoverage, EVERY_TEST_ENTRY_LIMIT, handedCredits, holdsAnyId, testsByFile, unreadHandedFiles, type HandedCredit, type TestsByFile } from '../../src/coverage/handed-coverage.js';
 
 /** A test of the results: its id, the file bun ran it in (project-relative, as fileName holds it; none when undefined), and its status. */
 const test = (id: string, fileName: string | undefined, status = TestStatus.Success): TestResult => ({ id, name: id, status, timeSpentMs: 1, ...fileName === undefined ? {} : { fileName } } as unknown as TestResult);
@@ -45,6 +45,16 @@ describe('holdsAnyId', () => {
         expect(holdsAnyId([])).toBe(false);
         expect(holdsAnyId([h('/p/a'), h('/p/b')])).toBe(false);
         expect(holdsAnyId([h('/p/a'), h('/p/b', '3')])).toBe(true);
+    });
+});
+
+describe('unreadHandedFiles', () => {
+    it('takes each instrumented file with its mutant ids, credited to every test whatever tests are known, and leaves out a file without any', () => {
+        const code = 'function stryCov_9fa48() {}\nfunction stryMutAct_9fa48(id) {}\nx = stryMutAct_9fa48("17") ? 0 : (stryCov_9fa48("17", "18"), 1);';
+        const files = unreadHandedFiles([{ file: '/p/w.js', code }, { file: '/p/plain.js', code: 'export const a = 1;' }]);
+
+        expect(files).toEqual([{ file: '/p/w.js', ids: ['17', '18'], unread: true }]);
+        expect(handedCredits(files, { byFile: new Map([['/p/a.test.js', ['t1']]]), complete: true })).toEqual([{ file: '/p/w.js', ids: ['17', '18'], unread: true }]);
     });
 });
 
@@ -199,7 +209,7 @@ describe('creditHandedCoverage', () => {
         expect(over.result).toEqual(complete({ 'static': { '7': 1, '8': 1, '9': 1 }, perTest: { t1: { '1': 2, '9': 1 } } }, tests));
         expect(over.files).toEqual(['/p/w.js', '/p/c.js']);
         expect(over.debug).toEqual([
-            'Dry run: of the mutants of 2 files the tests hand to a worker or a child process, 1 credited to the tests of the test files that start them and 3 reported as static (run against every test), '
+            'Dry run: of the mutants of 2 files the tests hand to a worker or a child process, 1 credited to the tests of the test files that start them and 3 reported as static, '
             + 'and none credited to each of the 2 tests that ran (3 would take more than 5 per-test entries)',
         ]);
         expect(over.warning).toBe(
@@ -265,6 +275,22 @@ describe('creditHandedCoverage', () => {
         ]);
         const idless = creditHandedCoverage(complete({ 'static': {}, perTest: {} }), [every('/p/plain.js'), started(['/p/a.test.js'], ['t9'], '/p/none.js')], display, true);
         expect(coverageOf(idless.result)).toEqual({ 'static': {}, perTest: {} });
+    });
+
+    it('names the files of a dry run whose hand-offs could not be read as what they are, and gives no advice on how to write a launch', () => {
+        const credits: HandedCredit[] = [{ file: '/p/w.js', ids: ['1', '2'], unread: true }];
+        const published = creditHandedCoverage(complete({ 'static': {}, perTest: {} }), credits, display, true);
+        const over = creditHandedCoverage(complete({ 'static': {}, perTest: {} }), credits, display, true, 1);
+
+        expect(coverageOf(published.result)).toEqual({ 'static': { '1': 1, '2': 1 }, perTest: { t1: { '1': 1, '2': 1 } } });
+        expect(published.files).toEqual(['/p/w.js']);
+        expect(published.debug).toEqual([
+            'Dry run: of the mutants of 1 files that a worker or a child process may run, 0 credited to the tests of the test files that start them and 2 reported as static (run against every test), and 2 credited to each of the 1 tests that ran',
+        ]);
+        expect(over.warning).toStartWith('Dry run: 2 mutants of files that a worker or a child process may run are covered by every test, but ');
+        expect(over.warning).toEndWith(' To test them, run without ignoreStatic.');
+        // Beside a file the scan did find, too.
+        expect(creditHandedCoverage(complete({ 'static': {}, perTest: {} }), [every('/p/c.js', '3'), ...credits], display, false).debug[0]).toContain('of 2 files that a worker or a child process may run, ');
     });
 
     it('publishes the ids of a file with more of them than a call can have arguments, both ways', () => {

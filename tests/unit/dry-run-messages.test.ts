@@ -11,6 +11,7 @@ import {
     displayError,
     displayName,
     eagerFailureMessage,
+    handOffProblemMessage,
     importListOneRunMessage,
     importListTwoRunMessage,
     HANDED_INCREMENTAL_ADVICE,
@@ -202,14 +203,46 @@ describe('importListTwoRunMessage (M1, two runs)', () => {
         );
     });
 
-    it('keeps bun.alwaysImport for a package\'s loads when the scan did not answer, and says that it does not cover a worker or a child', () => {
-        expect(importListTwoRunMessage({ matched: 2, left: ['a.ts'], handOffsUnread: true, incremental: true }, { observed: 1, always: 0 }, 'second', 'first')).toBe(
+    it('keeps bun.alwaysImport for a package\'s loads when the scan was not started, and says that it does not cover a worker or a child', () => {
+        expect(importListTwoRunMessage({ matched: 2, left: ['a.ts'], handOffsUnread: 'notStarted', incremental: true }, { observed: 1, always: 0 }, 'second', 'first')).toBe(
             'Dry run: of the 2 files matched by mutate, the runner imports 1 before the tests of the second run: the 1 that a first run of the tests was seen to load. '
             + 'It does not import the other 1 itself: a.ts. If the tests do load one of those in a way the runner cannot see (through a package), add it to bun.alwaysImport. '
             + `${WORKER_CHILD}${ADVICE}`
         );
+        // A scan that started but read no hand-off has a warning of its own for a file only a worker or a child runs.
+        expect(importListTwoRunMessage({ matched: 2, left: ['a.ts'], handOffsUnread: 'failed', incremental: false }, { observed: 1, always: 0 }, 'second', 'first')).toEndWith(
+            ' a.ts. If the tests do load one of those in a way the runner cannot see (through a package), add it to bun.alwaysImport.'
+        );
         // When the scan answered, the advice is that of earlier versions.
-        expect(importListTwoRunMessage({ matched: 2, left: ['a.ts'], handOffsUnread: false, incremental: false }, { observed: 1, always: 0 }, 'second', 'first')).toEndWith(` a.ts. ${SEEN}`);
+        expect(importListTwoRunMessage({ matched: 2, left: ['a.ts'], incremental: false }, { observed: 1, always: 0 }, 'second', 'first')).toEndWith(` a.ts. ${SEEN}`);
+    });
+});
+
+describe('handOffProblemMessage (M-unread)', () => {
+    const files = (...credited: string[]): Parameters<typeof handOffProblemMessage>[1] => ({ credited, matched: 5, overLimit: false });
+    const HEAD = 'The import scan could not fully read which mutated files the tests run in a worker or a child process: it was slow.';
+    const TAIL = ' A mutant of a file that the tests load, and that a worker or a child process runs too, may be reported as NoCoverage or Survived although a test would kill it. '
+      + 'If the machine was busy, run again when it is not; if this recurs, please report it at https://github.com/hughescr/stryker-bun-runner/issues.';
+
+    it('names the limit and the files whose mutants every test is credited with, and what that costs', () => {
+        expect(handOffProblemMessage('it was slow', files('a.ts', 'b.ts'), false)).toBe(
+            `${HEAD} No test was seen to load 2 of the 5 files matched by mutate (a.ts, b.ts), and a worker or a child process may run them, `
+            + `so their mutants are reported as covered by every test: Stryker runs the whole suite for each, also in a file that no test runs.${TAIL}`
+        );
+        expect(handOffProblemMessage('it was slow', files('a.ts'), false)).toContain('load 1 of the 5 files matched by mutate (a.ts), and a worker or a child process may run it, so its mutants are');
+    });
+
+    it('says with incremental that saved results are reused, and leaves what Stryker does to the other warning when the mutants are too many to credit to each test', () => {
+        expect(handOffProblemMessage('it was slow', files('a.ts'), true)).toContain(`in a file that no test runs.${HANDED_INCREMENTAL_ADVICE} A mutant of a file`);
+        expect(handOffProblemMessage('it was slow', files(), true)).toBe(`${HEAD}${TAIL}`);
+        expect(handOffProblemMessage('it was slow', { ...files('a.ts'), overLimit: true }, false)).toBe(
+            `${HEAD} No test was seen to load 1 of the 5 files matched by mutate (a.ts), and a worker or a child process may run it, so its mutants are reported as covered by every test.${TAIL}`
+        );
+    });
+
+    it('says only what may be wrong when there is no such file, with the control characters of the reason escaped', () => {
+        expect(handOffProblemMessage('it was slow', files(), false)).toBe(`${HEAD}${TAIL}`);
+        expect(handOffProblemMessage('a\u001Bb', files(), false)).not.toContain('\u001B');
     });
 });
 

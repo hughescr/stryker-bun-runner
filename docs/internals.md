@@ -803,7 +803,7 @@ private directory, with `--no-macros`, an empty `--config` (so no bunfig of the 
 preload in it, applies), and without `BUN_OPTIONS` and `NODE_OPTIONS`; a file with a macro import is
 not transpiled. It prints its answer, sets, reasons and statistics on a first line as soon as they
 are settled, then does the hand-off work (H, below) and prints it on a second line. It is killed
-after 5 s, and a failure or a timeout before the first line is `dynamic`. For each project file it
+after 30 s, and a failure or a timeout before the first line is `dynamic`. For each project file it
 reaches, it takes bun's own transpiled output (types and comments removed, imports used only as
 types removed as bun removes them at run time, and in TypeScript unused imports too) and reads:
 
@@ -1148,18 +1148,20 @@ without hand-offs does none of the attribution.
 
 **The hand-off work's budget.** All of H's work (reading the hand-offs of the files the answer
 reads, the walk over H's closure, reading H's ids, and naming its launchers) has its own budget
-inside the helper: 250 ms of wall time and 1,000 files visited by the walk, and at most 100,000 ids
+inside the helper: 5 s of wall time and 1,000 files visited by the walk, and at most 100,000 ids
 in all. Over any of them before H's first walk is settled, or on any error there (a handed file
-whose ids cannot be read, say), H is empty and the result notes `hand-offs not read: <reason>`; the
-answer, its sets, reasons and statistics are those printed before it. Over any of them while H grows
+whose ids cannot be read, say), H is empty, the result notes `hand-offs not read: <reason>` and
+gives the reason in `handOffProblem` (see [When H cannot be read](#files-handed-to-a-worker-or-a-child-process));
+the answer, its sets, reasons and statistics are those printed before it. Over any of them while H grows
 from the files the test process loads through a literal call, or while the launchers are named, H
 stays as the first walk settled it (or as grown) and every file of it is credited to every test
-(above). The time is checked before each file of the walk and between the resolutions of a
+(above); while H grows, files of it may be missing, so `handOffProblem` gives the reason then too.
+The time is checked before each file of the walk and between the resolutions of a
 file's imports; reading hand-offs while the answer is read is timed against the same budget, and
-once it is spent no file's hand-offs are read. The budget was chosen by measurement: this
-repository's whole scan takes about 120 ms over 150 files, of which reading hand-offs takes about
-10 ms, and H's walk costs about a millisecond for a file of ordinary size; a few hundred handed
-files fit. The runner, for its part, gives the hand-off line the budget's wall time and 250 ms of
+once it is spent no file's hand-offs are read. This repository's whole scan takes about 120 ms over
+150 files, of which reading hand-offs takes about 10 ms, and H's walk costs about a millisecond for a
+file of ordinary size. The wall time is far above that because it also passes while other processes
+hold the CPU, and running out of it costs whole-suite runs. The runner, for its part, gives the hand-off line the budget's wall time and 250 ms of
 grace after the answer's line, and then kills the helper and uses the answer without H, so that
 not even one file of the closure that is slow to transpile can delay the dry run by more. It takes
 the output as soon as the hand-off line's newline is in, without waiting for the pipes to close (a
@@ -1182,16 +1184,16 @@ or anything but a `const` of the same file; an extensionless executable script w
 a code file); an entry point named through a package `exports`/`imports` map that gives `import`
 and `require` different files (the scan follows the one its resolve gives); a child started with an
 environment that omits the parent's variables (see below); a scan that is not started (the
-command line, the environment or the bunfig can change what it would model) or gives no usable
-answer reads no hand-off at all, which its M-scan line ends by saying (`Files handed to a worker or
-a child process are not read.`); a `bun.alwaysImport` that keeps every file of E (`'all'`, or
+command line, the environment or the bunfig can change what it would model) reads no hand-off at
+all, which its M-scan line ends by saying (`Files handed to a worker or a child process are not
+read.`); a `bun.alwaysImport` that keeps every file of E (`'all'`, or
 patterns that match them all) takes the shortcut of step 1, with no scan, so no hand-off is read
 and what runs only in a worker or a child is NoCoverage (`legacyReason` in `bun-test-runner.ts`).
 Whenever M1 concerns hand-offs (it names handed files, or none
 were read), it gives `bun.alwaysImport` as the remedy for a package's loads only, since importing a
 file in the test process does not cover what runs in a worker or a child, and says in a sentence of
 its own that such a file needs its launch written in a form the scan reads, or `coverageAnalysis:
-'off'`; otherwise M1 is that of earlier versions, byte for byte. The static closure of a handed
+'off'` (not when a scan that was started did not read them: M-unread, below, covers that); otherwise M1 is that of earlier versions, byte for byte. The static closure of a handed
 entry point is resolved with the scan helper's own package conditions, so a child started with
 others (`--conditions`, or `node` in place of bun) may load a different conditional target of a
 package `exports` map; in the same way a child started with `node` resolves a `require("./x")` as
@@ -1255,6 +1257,18 @@ the file in the test process (`src/coverage/handed-coverage.ts`):
   (every reached mutant runs every test there, and Stryker rejects `ignoreStatic`) every file is
   credited to every test, as the `static` hit alone.
 
+**When H cannot be read** by a scan that was started (its own limits, the helper's time limit, or any
+failure), an empty H says nothing, and NoCoverage would claim that no test reaches a file the runner
+knows nothing about; the same goes for a file missing from an H that was cut short while it grew.
+Before the run that publishes, the runner then adds to what was found of H every other file of E that
+this run does not import (no test was seen to load it), with the ids read from its instrumented
+text (`unreadHandOffs`, `unreadHandedFiles`), and credits each to every test. The read is of
+text, not tokens, since the runner may run under Node: an id too many only runs a mutant against more
+tests than it needs. The runs of those mutants have no witness and no hit limit, like those of H. One
+warning (M-unread, `handOffProblemMessage`) gives the reason and names the files. A file of L that a
+worker or a child runs too gets no credit for that: crediting L would run every mutant against every
+test. A scan that was not started changes nothing here, since a setting causes that, not a limit.
+
 An id already measured as static keeps its measured count either way (no hit in `static` is
 added or lowered), and still gets the per-test hits of its launchers' tests, and, with
 `ignoreStatic`, of every test: Stryker runs only those entries of a static mutant, so a mutant at
@@ -1266,7 +1280,7 @@ mutant (3,000 tests and 5,000 ids took 508 ms and 132 MB of JSON). It is bounded
 are reported as static alone, the launchers' tests keep their entries, and one warning names how
 many mutants that leaves to Stryker's `ignoreStatic` filter (Ignored, or run against only the
 tests known to start or reach them), with the remedy: run without `ignoreStatic`, or write the
-worker's or the child's path out in the test file that starts it. The parent reads no handed file: it
+worker's or the child's path out in the test file that starts it. When the scan read H, the parent reads no handed file: it
 may run under Node, without bun's transpiler, and the helper already tokenises exactly these files.
 The ids and the tests are taken one by one, so that no number of them overflows a call's arguments,
 and before the registry is written: the files of H that hold an id are stored with the campaign

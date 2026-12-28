@@ -914,10 +914,10 @@ This works only when the runner can read your tests' imports before the dry run.
 stops it from reading them (a `[loader]` section or `jsx` settings in your bunfig, or flags such as
 `--conditions`, `--loader` or `--define` in `bun.bunArgs`: see
 [If the dry run runs your tests twice](#if-the-dry-run-runs-your-tests-twice)) also stops it from
-reading these calls, and so does a reading that fails. The debug line `The import scan was not
-started: …` or the info line `The import scan gave no usable answer: …` then ends with
+reading these calls. The debug line `The import scan was not started: …` then ends with
 `Files handed to a worker or a child process are not read.` The mutants that run only in the
-worker or the child are then NoCoverage. Listing their files in `bun.alwaysImport` does not help:
+worker or the child are then NoCoverage. (A reading that starts and then fails is
+[another case](#if-the-runner-runs-out-of-time-to-read-these-calls).) Listing their files in `bun.alwaysImport` does not help:
 it imports them in the test process, not where they run. If you cannot drop the setting, use
 Stryker's `coverageAnalysis: 'off'`: Stryker then runs every test against every mutant, those
 mutants included, at the cost of a run of your suite per mutant.
@@ -1075,12 +1075,9 @@ no test reaches in the test process are NoCoverage:
 - **An entry point named through a package's `exports` or `imports` map that gives `import` and
   `require` different files**: the runner follows the file that its own reading resolves to, and
   the worker or the child may load the other one.
-- **A worker or a child whose code is too large to read in the time the runner gives it** (about a
-  quarter of a second, apart from the rest of the dry run): the runner then reads none of the files
-  handed to a worker or a child process, says so at debug (`hand-offs not read: …`), and the dry
-  run goes on as it would without them. When only finding the test files that start them takes
-  too long, their mutants are covered by every test, which the debug line also says
-  (`hand-offs credited to every test: …`).
+- **A file that your tests load and a worker or a child process runs too, when the runner could not
+  read these calls**: see
+  [If the runner runs out of time to read these calls](#if-the-runner-runs-out-of-time-to-read-these-calls).
 - **A launch function taken out of `Bun`, or from `await import('node:child_process')`**: a function
   taken out of the global `Bun` object by destructuring or assignment (`const { spawnSync } = Bun`,
   `const start = globalThis.Bun.spawnSync`), or taken from that import
@@ -1105,6 +1102,30 @@ With Stryker's `incremental`, a result that an earlier run saved for one of thes
 (NoCoverage from a version of the runner that did not recognise the call, or Survived) is reused
 until you run with `--force`, even when the tests change, unless Stryker sees a change in a test
 that it records as covering the mutant.
+
+#### If the runner runs out of time to read these calls
+
+The runner gives itself 5 seconds to find the files that your tests run in a worker or a child
+process, and 30 seconds for the whole reading of your tests' imports. Most projects need a small
+part of a second. A very large one, or a machine that other processes keep busy, can need more, and
+the runner also stops when the workers' and the children's code comes to more than 1,000 files.
+
+When it stops, or the reading fails, the runner cannot tell a file that only a worker or a child
+runs from a file that no test runs. It then reports the mutants of **every mutated file that no test
+was seen to load** as covered by every test, and warns:
+
+> `The import scan could not fully read which mutated files the tests run in a worker or a child process: <reason>.` ...
+
+Stryker then runs your whole suite for each of those mutants, also in a file that has no tests. With
+Stryker's `incremental`, a result that an earlier run saved for one of them (NoCoverage, say) is
+reused: run once with `--force`. With `ignoreStatic` and a very large suite, the mutants can be too
+many to credit to each test (more than 5,000,000 pairs of a test and a mutant); Stryker then ignores
+them, and a second warning says so. (When only finding the test files that start them takes too long, just the mutants of the
+files found are covered by every test, and a debug line says so: `hand-offs credited to every test: …`.)
+
+One gap is left: when your tests load a file and a worker or a child runs it too, only what the tests
+reached in the test process is known. A mutant of such a file may be NoCoverage or Survived although
+a test would kill it. If the machine was busy, run again when it is not.
 
 #### Launches that start none of your files
 
@@ -1493,6 +1514,7 @@ Every log message: [Log output](docs/internals.md#log-output).
 | `bun.alwaysImport pattern "<pattern>" matches none of the <N> files matched by mutate` | A glob in `bun.alwaysImport` keeps no file. It is matched against the project-relative paths of the files that `mutate` matches, and cannot add other files. | Fix the glob, or remove it. |
 | `bun.ignoreUnreadableLaunches entry "<entry>" names no file, so it has no effect.` | The entry is mistyped, or is a directory or a glob. | Give the path of one file, relative to the project directory, or remove the entry. |
 | `The import scan gave no usable answer: <reason>.` (info) | The short `bun` process that reads the tests' imports failed or timed out, so the runner makes a plain run of the tests first, and reads no file handed to a worker or a child process. | Nothing; report it if it recurs. |
+| `The import scan could not fully read which mutated files the tests run in a worker or a child process: <reason>.` ... | The runner ran out of time, or the reading failed. The mutants of the files that no test was seen to load are then reported as covered by every test. | Run again when the machine is less busy; report it if it recurs. See [If the runner runs out of time to read these calls](#if-the-runner-runs-out-of-time-to-read-these-calls). |
 
 Inspector diagnostics such as `Inspector data looks abnormal` need no action unless the dry run
 also fails; see [Inspector diagnostics](docs/internals.md#inspector-diagnostics).

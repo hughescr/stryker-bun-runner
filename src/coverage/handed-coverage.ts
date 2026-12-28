@@ -29,6 +29,7 @@
 import path from 'node:path';
 import type { MutantCoverage } from '@stryker-mutator/api/core';
 import { DryRunStatus, TestStatus, type DryRunResult, type TestResult } from '@stryker-mutator/api/test-runner';
+import { mutantIdsInInstrumentedSource } from '../utils/likely-killer-order.js';
 import type { HandedFile } from './dry-run-plan.js';
 
 /** Whether any of `files` holds a mutant id, which publication could then credit. */
@@ -80,6 +81,20 @@ export interface HandedCredit {
     readonly startedBy?: { readonly testFiles: readonly string[], readonly tests: readonly string[] }
     /** Beside {@link startedBy} only: every test is credited too (static), since some test may start the file that those cannot be told from. */
     readonly every?:     true
+    /** The scan did not say that the tests hand the file on; it could not be read ({@link HandedFile.unread}). Never beside {@link startedBy}. */
+    readonly unread?:    true
+}
+
+/**
+ * The files of `sources` (a file, and its instrumented code) as files that a worker or a child may run for all the
+ * runner knows ({@link HandedFile.unread}), each with the mutant ids its code holds; a file without any is left out.
+ * The ids are read from the text, not from tokens as the scan reads them: an id too many only runs a mutant against
+ * more tests than it needs.
+ */
+export function unreadHandedFiles(sources: readonly { readonly file: string, readonly code: string }[]): HandedFile[] {
+    return sources
+        .map(({ file, code }): HandedFile => ({ file, ids: [...mutantIdsInInstrumentedSource(code)], unread: true }))
+        .filter(({ ids }) => ids.length > 0);
 }
 
 /**
@@ -92,7 +107,10 @@ export interface HandedCredit {
  * every test for any mutant reached) every file is credited to every test alone.
  */
 export function handedCredits(handed: readonly HandedFile[], tests: TestsByFile | undefined): HandedCredit[] {
-    return handed.map(({ file, ids, launchers, every }) => {
+    return handed.map(({ file, ids, launchers, every, unread }) => {
+        if(unread === true) {
+            return { file, ids, unread };
+        }
         const started = tests === undefined || launchers === undefined ? undefined : testsOf(launchers, tests.byFile);
         if(started === undefined || started.tests.length === 0) {
             return { file, ids };
@@ -172,13 +190,20 @@ export interface HandedPublication {
 /** A count as the warning shows it: with thousands separators. */
 const n = (value: number): string => value.toLocaleString('en-US');
 
+/** The files that publication credits, as the messages name them: those of H, or, when H could not be read in full, those that may be in it ({@link HandedFile.unread}) too. */
+const HANDED_FILES = 'files the tests hand to a worker or a child process';
+const UNREAD_FILES = 'files that a worker or a child process may run';
+
 /** The warning when `ids` mutants credited to every test, times `tests` tests that ran, exceed `limit` per-test entries. */
-function overLimitWarning(ids: number, tests: number, limit: number): string {
-    return `Dry run: ${n(ids)} mutants of files the tests hand to a worker or a child process are covered by every test, `
+function overLimitWarning(ids: number, tests: number, limit: number, unread: boolean): string {
+    // Which tests start a file is no remedy when the launches were not read at all.
+    const literal = unread
+        ? ''
+        : ', or write the path of the worker\'s or the child\'s file literally in the test file that starts it, so that the runner can tell which tests start it';
+    return `Dry run: ${n(ids)} mutants of ${unread ? UNREAD_FILES : HANDED_FILES} are covered by every test, `
       + `but crediting each of the ${n(tests)} tests that ran with them would take ${n(ids * tests)} per-test entries, more than the runner adds (${n(limit)}), `
       + 'so they are reported as static only. With ignoreStatic, Stryker ignores them, or runs only the tests known to start their file or seen to reach them. '
-      + 'To test them, run without ignoreStatic, or write the path of the worker\'s or the child\'s file literally in the test file that starts it, '
-      + 'so that the runner can tell which tests start it.';
+      + `To test them, run without ignoreStatic${literal}.`;
 }
 
 /**
@@ -239,8 +264,11 @@ export function creditHandedCoverage(
             }
         }
     }
-    const { text, warning } = perTestForEvery ? creditEachTest(counts, result.tests, toEvery, entryLimit) : { text: '' };
-    debug.push(`Dry run: of the mutants of ${credits.length} files the tests hand to a worker or a child process, ${toTests} credited to the tests of the test files that start them and ${toStatic} reported as static (run against every test)${text}`);
+    const unread = credits.some(credit => credit.unread === true);
+    const { text, warning } = perTestForEvery ? creditEachTest(counts, result.tests, toEvery, entryLimit, unread) : { text: '' };
+    // Past the limit Stryker's ignoreStatic decides, as the warning says.
+    const runs = warning === undefined ? ' (run against every test)' : '';
+    debug.push(`Dry run: of the mutants of ${credits.length} ${unread ? UNREAD_FILES : HANDED_FILES}, ${toTests} credited to the tests of the test files that start them and ${toStatic} reported as static${runs}${text}`);
     return { result: { ...result, mutantCoverage: counts.coverage }, files, debug, ...warning === undefined ? {} : { warning } };
 }
 
@@ -248,12 +276,12 @@ export function creditHandedCoverage(
  * A hit of each of `ids` (those credited to every test) for each of `tests` that ran, into `counts`, unless that takes
  * more than `entryLimit` per-test entries: then none, and a warning. What the debug line adds, and that warning.
  */
-function creditEachTest(counts: CreditedCoverage, tests: readonly TestResult[], ids: readonly string[], entryLimit: number): { readonly text: string, readonly warning?: string } {
+function creditEachTest(counts: CreditedCoverage, tests: readonly TestResult[], ids: readonly string[], entryLimit: number, unread: boolean): { readonly text: string, readonly warning?: string } {
     const ran = tests.filter(test => test.status !== TestStatus.Skipped).map(test => test.id);
     if(ids.length * ran.length > entryLimit) {
         return {
             text:    `, and none credited to each of the ${ran.length} tests that ran (${ids.length} would take more than ${entryLimit} per-test entries)`,
-            warning: overLimitWarning(ids.length, ran.length, entryLimit),
+            warning: overLimitWarning(ids.length, ran.length, entryLimit, unread),
         };
     }
     counts.addToTests(ids, ran);

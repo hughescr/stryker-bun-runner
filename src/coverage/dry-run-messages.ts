@@ -112,8 +112,12 @@ const WORKER_CHILD_ADVICE = 'A file that only a worker or a child process runs i
   + 'the runner reads (the file\'s path written out in the call), or coverageAnalysis: \'off\'.';
 /** The end of M1 when it names some of the files as handed to a worker or a child process: the advice is for the others only. */
 const UNSEEN_LOAD_ADVICE_OTHERS = `If the tests do load one of the others in a way the runner cannot see (through a package), add it to bun.alwaysImport. ${WORKER_CHILD_ADVICE}`;
-/** The end of M1 when the import scan did not run or gave no usable answer, so that no file handed to a worker or a child process was read. */
-const UNSEEN_LOAD_ADVICE_UNREAD = `If the tests do load one of those in a way the runner cannot see (through a package), add it to bun.alwaysImport. ${WORKER_CHILD_ADVICE}`;
+const PACKAGE_LOAD_ADVICE = 'If the tests do load one of those in a way the runner cannot see (through a package), add it to bun.alwaysImport.';
+/**
+ * The end of M1 when no file handed to a worker or a child process was read: the scan was not started, or it was and did
+ * not get to them ({@link handOffProblemMessage} then says what that means for a file only a worker or a child runs).
+ */
+const UNSEEN_LOAD_ADVICES_UNREAD = { notStarted: `${PACKAGE_LOAD_ADVICE} ${WORKER_CHILD_ADVICE}`, failed: PACKAGE_LOAD_ADVICE } as const;
 /** The end of M-scan when the scan did not run or gave no usable answer. */
 const HAND_OFFS_UNREAD = 'Files handed to a worker or a child process are not read.';
 
@@ -138,9 +142,33 @@ export interface ImportListSummary {
     readonly left:            readonly string[]
     /** Those of `left` that the tests hand to a worker or a child process, by how their mutants are credited; none when absent. */
     readonly handed?:         HandedSummary
-    /** Whether the import scan did not run or gave no usable answer, so that no file handed to a worker or a child process was read. */
-    readonly handOffsUnread?: boolean
+    /**
+     * Why no file handed to a worker or a child process was read, when none was: the import scan was not started, or it
+     * was and did not get to them (their mutants are then covered by every test, see {@link handOffProblemMessage}).
+     */
+    readonly handOffsUnread?: 'notStarted' | 'failed'
     readonly incremental:     boolean
+}
+
+/**
+ * M-unread (warn): the import scan started, but a limit or a failure (`problem`) kept it from
+ * reading which files the tests hand to a worker or a child process, so the mutants of the
+ * files no test was seen to load are covered by every test, not by none.
+ *
+ * @param files - Those files that hold a mutant, project-relative (`credited`), how many files `mutate` matched (E), and
+ * whether the mutants were too many to credit to each test (`overLimit`): another warning then says what Stryker does with them
+ */
+export function handOffProblemMessage(problem: string, files: { readonly credited: readonly string[], readonly matched: number, readonly overLimit: boolean }, incremental: boolean): string {
+    const { credited, matched, overLimit } = files;
+    const head = `The import scan could not fully read which mutated files the tests run in a worker or a child process: ${escapeControlCharacters(problem)}.`;
+    const one = credited.length === 1;
+    const cost = overLimit ? '' : ': Stryker runs the whole suite for each, also in a file that no test runs';
+    const every = credited.length === 0
+        ? ''
+        : ` No test was seen to load ${credited.length} of the ${matched} files matched by mutate (${listText(credited)}), and a worker or a child process may run ${one ? 'it' : 'them'}, `
+          + `so ${one ? 'its' : 'their'} mutants are reported as covered by every test${cost}.${incremental ? HANDED_INCREMENTAL_ADVICE : ''}`;
+    return `${head}${every} A mutant of a file that the tests load, and that a worker or a child process runs too, may be reported as NoCoverage or Survived although a test would kill it. `
+      + 'If the machine was busy, run again when it is not; if this recurs, please report it at https://github.com/hughescr/stryker-bun-runner/issues.';
 }
 
 /** "the tests in N test file(s) that start it/them". */
@@ -179,8 +207,8 @@ function leftOutText(summary: ImportListSummary, imported: number): string {
     const handed = summary.handed ?? { started: [], testFiles: 0, every: [] };
     const named = handed.started.length + handed.every.length;
     // No advice for a file M1 has just named as handed: importing it in the test process is what must not happen.
-    // Without the scan, H is empty and unread: bun.alwaysImport is no remedy for a file only a worker or a child runs.
-    const unseen = summary.handOffsUnread === true ? UNSEEN_LOAD_ADVICE_UNREAD : UNSEEN_LOAD_ADVICE;
+    // With H empty and unread, bun.alwaysImport is no remedy for a file only a worker or a child runs.
+    const unseen = summary.handOffsUnread === undefined ? UNSEEN_LOAD_ADVICE : UNSEEN_LOAD_ADVICES_UNREAD[summary.handOffsUnread];
     const others = named === 0 ? ` ${unseen}` : ` ${UNSEEN_LOAD_ADVICE_OTHERS}`;
     const advice = named === summary.left.length ? '' : others;
     return `${verb}: ${listText(summary.left)}.${handedText(handed, summary.incremental)}${advice}${incrementalAdvice(summary.incremental)}`;

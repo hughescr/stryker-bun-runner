@@ -776,7 +776,43 @@ describe('a file the tests run only in a worker or a child process', () => {
         expect(await mutantRunOf(made, result, dir, 'src/plain.ts', ids.plain)).toEqual({ status: MutantRunStatus.Killed, killedBy: [testIdOf(result, 'plain')] });
     }, 120_000);
 
-    it('a never-called hand-off to an entry point whose closure is past the hand-off budget gives the answer, the runs and the scan time of the project without it', async () => {
+    it('issue #18: when the scan has no time to read the hand-offs, the mutants of the files no test was seen to load are run against every test, not reported as NoCoverage, and a warning says why', async () => {
+        /** A runner whose hand-off work is out of time at once, as on a machine whose CPU other processes hold. */
+        class NoTimeRunner extends BunTestRunner {
+            protected override readonly handOffBudget = { wallMs: 0, files: 1000, ids: 100_000 };
+        }
+        const fixture: Fixture = {
+            sources: { ...ISSUE.sources, 'src/a.js': 'export const a = \'a\';\n', 'src/untested.js': 'console.log(\'untested\');\n' },
+            files:   { ...ISSUE.files, 'b.test.js': `${T}import { a } from './src/a.js';\ntest('a', () => { expect(a).toBe('a'); });\n` },
+        };
+        const { dir, instrumented } = await projects.enter('no-time', fixture);
+        const [, workerEvaluated] = literalIds(instrumented, dir, 'src/w.js');
+        const [childUnused, childEvaluated] = literalIds(instrumented, dir, 'src/c.js');
+        const untested = emptied(instrumented, dir, 'src/untested.js');
+
+        const { made, result, logged, diagnosis } = await dryRunOf({ runnerClass: NoTimeRunner });
+
+        expect(scanLine(logged), diagnosis).toContain('notes: hand-offs not read: reading them took more than 0 ms');
+        for(const id of [workerEvaluated, childUnused, childEvaluated, untested]) {
+            expect(ownersOf(result, id), diagnosis).toEqual(['static']);
+        }
+        expect(logged.warn, diagnosis).toHaveLength(1);
+        expect(logged.warn[0]).toStartWith('The import scan could not fully read which mutated files the tests run in a worker or a child process: reading them took more than 0 ms. '
+          + 'No test was seen to load 3 of the 4 files matched by mutate (src/c.js, src/untested.js, src/w.js), and ');
+        expect({
+            worker:      await mutantRunOf(made, result, dir, 'src/w.js', workerEvaluated),
+            child:       await mutantRunOf(made, result, dir, 'src/c.js', childEvaluated),
+            childUnused: await mutantRunOf(made, result, dir, 'src/c.js', childUnused),
+            untested:    await mutantRunOf(made, result, dir, 'src/untested.js', untested),
+        }).toEqual({
+            worker:      { status: MutantRunStatus.Killed, killedBy: [testIdOf(result, 'worker')] },
+            child:       { status: MutantRunStatus.Killed, killedBy: [testIdOf(result, 'child')] },
+            childUnused: { status: MutantRunStatus.Survived, killedBy: [] },
+            untested:    { status: MutantRunStatus.Survived, killedBy: [] },
+        });
+    }, 120_000);
+
+    it('a never-called hand-off to an entry point whose closure is past the hand-off budget gives the answer, the runs and the scan time of the project without it, and the left-out file to every test', async () => {
         /** A runner whose hand-off budget is 20 ms of wall time, which a few megabytes of entry-point closure exceed. */
         class SmallBudgetRunner extends BunTestRunner {
             protected override readonly handOffBudget = { wallMs: 20, files: 1000, ids: 100_000 };
@@ -816,7 +852,7 @@ describe('a file the tests run only in a worker or a child process', () => {
             expect(reports.map(report => report.failure)).toEqual([null, null, null]);
             return { answerMs: Math.min(...reports.map(report => report.answerMs)), afterAnswerMs: Math.max(...reports.map(report => report.wallMs - report.answerMs)) };
         };
-        const outcome = async (name: string, handOff: boolean): Promise<{ facts: unknown, times: Awaited<ReturnType<typeof scanTimes>>, line: string }> => {
+        const outcome = async (name: string, handOff: boolean): Promise<{ facts: unknown, leftOut: unknown, times: Awaited<ReturnType<typeof scanTimes>>, line: string }> => {
             const { dir, instrumented } = await projects.enter(name, files(handOff));
             const { result, logged } = await dryRunOf({ runnerClass: SmallBudgetRunner });
             const line = scanLine(logged) ?? '';
@@ -824,21 +860,25 @@ describe('a file the tests run only in a worker or a child process', () => {
                 answer: scanAnswerOf(logged),
                 runs:   runsOf(logged),
                 status: result.status,
-                // What the dry run publishes for the tested file's mutant and the left-out one's.
-                owners: [ownersOf(result, emptiedIds(instrumented, dir, 'src/a.js')[0]), ownersOf(result, emptied(instrumented, dir, 'src/z.js'))],
+                // What the dry run publishes for the tested file's mutant.
+                owners: ownersOf(result, emptiedIds(instrumented, dir, 'src/a.js')[0]),
                 // Without the note of the hand-off work, and the empty set of handed files that it brings into the line.
                 sets:   line.replace(/ in \d+ ms over /, ' over ').replace(/; notes: .*\. One run/, '. One run').replace('0 handed to a worker or a child process [], ', ''),
-                info:   logged.info,
-                warn:   logged.warn,
+                // Up to the advice on the left-out file, which the hand-off changes.
+                info:   logged.info.map(message => message.replace(/ If the tests do load .*/, '')),
                 error:  logged.error,
             };
-            return { facts, times: await scanTimes(), line };
+            // The left-out file, which the hand-off leads to, had the scan the time to read it.
+            const leftOut = { owners: ownersOf(result, emptied(instrumented, dir, 'src/z.js')), warnings: logged.warn.length };
+            return { facts, leftOut, times: await scanTimes(), line };
         };
 
         const without = await outcome('budget-without', false);
         const withHandOff = await outcome('budget-with', true);
 
         expect(withHandOff.facts).toEqual(without.facts);
+        expect(without.leftOut).toEqual({ owners: [], warnings: 0 });
+        expect(withHandOff.leftOut).toEqual({ owners: ['static'], warnings: 1 });
         expect(without.facts).toMatchObject({ answer: 'static', runs: { plain: 0, inspected: 1 } });
         expect(withHandOff.line).toContain('notes: hand-offs not read: reading them took more than 20 ms');
         // The time to the answer is the same work with and without the hand-off (within the noise of a loaded

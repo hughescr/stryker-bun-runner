@@ -2849,10 +2849,11 @@ function headerTokens(): readonly Token[] {
  * The hand-off work's own budget ({@link HandOffBudget}), apart from the answer's: the
  * answer of this repository's own scan takes about 120 ms over 150 files, of which reading
  * hand-offs takes about 10 ms; H's walk and its ids cost about 1 ms a file of ordinary size.
- * 250 ms is room for a few hundred handed files, and the shortest a reader slower than
- * expected can delay the scan: over it, H is discarded and the answer stands.
+ * The wall time is far more than that needs, because other processes that share the CPU
+ * stretch it (issue #18), and running out of it is costly: H is discarded, the answer
+ * stands, and the mutants of every file no test was seen to load are run against every test.
  */
-export const HAND_OFF_BUDGET: HandOffBudget = { wallMs: 250, files: 1000, ids: 100_000 };
+export const HAND_OFF_BUDGET: HandOffBudget = { wallMs: 5000, files: 1000, ids: 100_000 };
 
 /** H as far as it is settled: the files its walk visited, the candidates among them with their ids, and how many it visited. */
 interface HandOffsFound {
@@ -2867,13 +2868,15 @@ class HandOffStop extends Error {
 }
 
 /** The part of the result that the answer settles (printed first by the helper, see {@link main}). */
-export type PrimaryScanResult = Omit<ImportScanResult, 'handed'>;
+export type PrimaryScanResult = Omit<ImportScanResult, 'handed' | 'handOffProblem'>;
 
 /** The hand-off work's part of the result (printed after the answer's), and the time it took inside the helper. */
 export interface HandOffScanResult {
-    readonly handed:    readonly PrintedHandedFile[]
-    readonly notes:     readonly string[]
-    readonly elapsedMs: number
+    readonly handed:          readonly PrintedHandedFile[]
+    readonly notes:           readonly string[]
+    /** Why H is empty or incomplete ({@link ImportScanResult.handOffProblem}); absent when it was read. */
+    readonly handOffProblem?: string
+    readonly elapsedMs:       number
 }
 
 /** One run of the scan over one input. */
@@ -2984,12 +2987,13 @@ class ImportScan {
             // A file of the walk whose hand-offs were not read leaves H incomplete.
             this.throwIfStopped();
         } catch (error) {
-            return { handed: [], notes: [`hand-offs not read: ${(error as Error).message}`] };
+            const handOffProblem = (error as Error).message;
+            return { handed: [], notes: [`hand-offs not read: ${handOffProblem}`], handOffProblem };
         }
-        const { handed, visited, note } = this.credited(found, deadline);
+        const { handed, visited, note, handOffProblem } = this.credited(found, deadline);
         // Stryker disable next-line ArithmeticOperator: diagnostic timing only
         const read = visited === 0 ? [] : [`hand-offs read in ${Math.round(performance.now() - started + this.handOffMs)} ms over ${visited} files`];
-        return { handed, notes: note === undefined ? read : [...read, note] };
+        return { handed, notes: note === undefined ? read : [...read, note], ...handOffProblem === undefined ? {} : { handOffProblem } };
     }
 
     /** Throw a {@link HandOffStop} when the hand-off work has stopped ({@link stopped}). */
@@ -3010,22 +3014,31 @@ class ImportScan {
      * fails (its time runs out, a file it reads cannot be read for hand-offs, or anything else
      * goes wrong), or the launchers of all the files together number more than
      * {@link MAX_LAUNCHERS}, every file of H as far as it was settled is credited to every
-     * test, and a note says why ("hand-offs credited to every test: …"); a failure before
-     * anything is in H gives no H and no note. No file of H means no attribution.
+     * test, and a note says why ("hand-offs credited to every test: …"). When H could not be
+     * grown, files of it may be missing, which `handOffProblem` says. No file of H means no
+     * attribution.
      */
-    private credited(base: HandOffsFound, deadline: number): { readonly handed: PrintedHandedFile[], readonly visited: number, readonly note?: string } {
+    private credited(base: HandOffsFound, deadline: number): { readonly handed: PrintedHandedFile[], readonly visited: number, readonly note?: string, readonly handOffProblem?: string } {
+        // A project whose first walk found no file of H pays nothing more, even with a launch the reader cannot
+        // read (a `$` shell call, an exec): its lazily loaded files are not read.
+        if(base.handed.length === 0) {
+            return { handed: [], visited: base.visited };
+        }
         let found = base;
-        const everyTest = (why: string): { readonly handed: PrintedHandedFile[], readonly visited: number, readonly note?: string } => (found.handed.length === 0
-            ? { handed: [], visited: found.visited }
-            : { handed: found.handed.map(({ file, ids }) => ({ file, ids })), visited: found.visited, note: `hand-offs credited to every test: ${why}` });
+        const everyTest = (why: string): { readonly handed: PrintedHandedFile[], readonly visited: number, readonly note: string } => ({
+            handed:  found.handed.map(({ file, ids }) => ({ file, ids })),
+            visited: found.visited,
+            note:    `hand-offs credited to every test: ${why}`,
+        });
+        try {
+            found = this.loadedHandOffs(base, deadline);
+        } catch (error) {
+            // Files of H may be missing, not only launchers: the runner has to know (see ImportScanResult.handOffProblem).
+            const handOffProblem = (error as Error).message;
+            return { ...everyTest(handOffProblem), handOffProblem };
+        }
         let printed: PrintedHandedFile[];
         try {
-            // A project whose first walk found no file of H pays nothing more, even with a launch the reader cannot
-            // read (a `$` shell call, an exec): its lazily loaded files are not read.
-            found = base.handed.length > 0 ? this.loadedHandOffs(base, deadline) : base;
-            if(found.handed.length === 0) {
-                return { handed: [], visited: found.visited };
-            }
             const credits = this.attribute(deadline);
             // The attribution walks the edges H's walks do, so every file of H should have a credit; one without is credited to every test.
             printed = found.handed.map(({ file, ids }) => printedCredit(file, ids, credits.get(file)));
@@ -3759,7 +3772,8 @@ export function scanImports(input: ImportScanInput): ImportScanResult {
     });
     const { notes, ...rest } = primary!;
     const handed = handOffs.handed.map(({ launchers, ...entry }) => (launchers === undefined ? entry : { ...entry, launchers: launchers.map(index => input.tests[index]) }));
-    return { ...rest, handed, notes: [...notes, ...handOffs.notes] };
+    const { handOffProblem } = handOffs;
+    return { ...rest, handed, notes: [...notes, ...handOffs.notes], ...handOffProblem === undefined ? {} : { handOffProblem } };
 }
 
 /** Read and check the input file's text; throws on anything that is not an {@link ImportScanInput} of absolute paths. */

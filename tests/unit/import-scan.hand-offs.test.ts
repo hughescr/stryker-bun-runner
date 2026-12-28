@@ -1501,6 +1501,14 @@ describe('scanImports: files handed to a worker or a child process', () => {
         expect(result.handed.map(entry => [path.relative(dir, entry.file), entry.launchers?.map(file => path.relative(dir, file))])).toEqual([
             ['src/o.js', ['a.test.js', 'b.test.js']], ['src/w.js', ['a.test.js']],
         ]);
+        expect(result.handOffProblem).toBeUndefined();
+
+        // Room for the first walk's file only: src/w.js is missing, and the scan says that a file may be.
+        const cut = scanOf(dir, ['src/o.js', 'src/w.js'], ['a.test.js', 'b.test.js'], { handOffBudget: { wallMs: 60_000, files: 1, ids: 100 } });
+        const why = 'the walk over their closure reached more than 1 files';
+        expect(cut.handed).toEqual([{ file: path.join(dir, 'src/o.js'), ids: [] }]);
+        expect(cut.handOffProblem).toBe(why);
+        expect(cut.notes.at(-1)).toBe(`hand-offs credited to every test: ${why}`);
     });
 
     it('takes hand-offs from a file a root names in a literal import(), and from a preload root', async () => {
@@ -1996,7 +2004,7 @@ describe('scanImports: which test files start each handed file', () => {
 describe('scanImports: the mutant ids of the handed files, and the hand-off work\'s own budget', () => {
     /** Everything but H and the notes, which the hand-off work alone may change; and the elapsed time, which varies. */
     const primary = (result: ReturnType<typeof scanImports>): unknown => {
-        const { handed: _handed, notes: _notes, elapsedMs: _elapsed, ...rest } = result;
+        const { handed: _handed, handOffProblem: _problem, notes: _notes, elapsedMs: _elapsed, ...rest } = result;
         return rest;
     };
     const ENTRY_FILES = Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`lib/m${index}.js`, `export const v${index} = ${index};`]));
@@ -2055,6 +2063,8 @@ describe('scanImports: the mutant ids of the handed files, and the hand-off work
             // The walk over the entry point's closure (seven files) is not in the answer's count.
             expect({ name, primary: relative(primary(result), dir) }).toEqual({ name, primary: relative(without, plain) });
             notes[name] = { handed: result.handed.length, notes: result.notes };
+            // The runner is told why there is no H, and nothing when it was read.
+            expect(result.handOffProblem).toBe(result.handed.length > 0 ? undefined : result.notes[0].replace('hand-offs not read: ', ''));
         }
         expect(notes).toEqual({
             ample:         { handed: 1, notes: [expect.stringMatching(/^hand-offs read in \d+ ms over 7 files$/)] },

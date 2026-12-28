@@ -18,9 +18,9 @@
  * prints something that is not a valid answer) gives a `dynamic` result whose reason
  * says what happened: the runner then observes a run instead of trusting a scan it
  * does not have. The helper prints its answer on a line of its own before it starts
- * its hand-off work (H), which has its own budget and its own, short, time limit
- * after the answer: whatever goes wrong with that work leaves H empty and the
- * answer as it is.
+ * its hand-off work (H), which has its own budget and its own time limit after the
+ * answer: whatever goes wrong with that work leaves H empty, with the reason in
+ * `handOffProblem`, and the answer as it is.
  */
 
 import { spawn } from 'node:child_process';
@@ -32,15 +32,19 @@ import { fileURLToPath } from 'node:url';
 import { ensurePrivateDir, writePrivateFile } from '../utils/private-temp-dir.js';
 import type { HandedFile, HandOffBudget, ImportScanInput, ImportScanResult } from './dry-run-plan.js';
 
-/** How long the helper may run before it is killed and the answer is `dynamic` (the design's cap). It takes tens of milliseconds on real projects. */
-export const IMPORT_SCAN_TIMEOUT_MS = 5000;
+/**
+ * How long the helper may run before it is killed and the answer is `dynamic` (the design's cap). It takes tens of
+ * milliseconds on real projects; the rest is room for a very large one, and for a machine whose CPU other processes
+ * share (issue #18). Only a helper that hangs costs all of it.
+ */
+export const IMPORT_SCAN_TIMEOUT_MS = 30_000;
 
 /**
  * The budget of the helper's hand-off work that the runner hands it (the helper's own
  * HAND_OFF_BUDGET in import-scan.ts holds the same values; a unit test keeps them equal).
  * See the helper for how the values were chosen.
  */
-export const HAND_OFF_BUDGET: HandOffBudget = { wallMs: 250, files: 1000, ids: 100_000 };
+export const HAND_OFF_BUDGET: HandOffBudget = { wallMs: 5000, files: 1000, ids: 100_000 };
 
 /**
  * How much longer than the hand-off budget's wall time the runner waits, after the answer's
@@ -231,10 +235,11 @@ function countsProblem(output: Readonly<Record<string, unknown>>, names: readonl
     return undefined;
 }
 
-/** The hand-off line's part of the result: H, and the notes of the hand-off work. */
+/** The hand-off line's part of the result: H, the notes of the hand-off work, and why H is empty or incomplete, if it is. */
 export interface ScanHandOffs {
-    readonly handed: readonly HandedFile[]
-    readonly notes:  readonly string[]
+    readonly handed:          readonly HandedFile[]
+    readonly notes:           readonly string[]
+    readonly handOffProblem?: string
 }
 
 /** Whether `ids` is a list of mutant ids as the helper reads them: strings of 1 to {@link MAX_MUTANT_ID_LENGTH} characters, each once. */
@@ -322,7 +327,17 @@ export function parseScanHandOffs(line: string, eagerList: readonly string[], te
     if(problem !== undefined) {
         return { problem };
     }
-    return { handOffs: { handed: eagerList.filter(file => byFile.has(file)).map(file => byFile.get(file)!), notes: output.notes as string[] } };
+    const { handOffProblem } = output;
+    if(handOffProblem !== undefined && typeof handOffProblem !== 'string') {
+        return { problem: 'its handOffProblem is not a string' };
+    }
+    return {
+        handOffs: {
+            handed: eagerList.filter(file => byFile.has(file)).map(file => byFile.get(file)!),
+            notes:  output.notes as string[],
+            ...handOffProblem === undefined ? {} : { handOffProblem },
+        },
+    };
 }
 
 /** The note that says why H was discarded, as the helper words its own. */
@@ -349,7 +364,7 @@ export function parseImportScanOutput(stdout: string, input: Pick<ImportScanInpu
         return parsed;
     }
     const { answer } = parsed;
-    const withoutHandOffs = (why: string): { readonly result: ImportScanResult } => ({ result: { ...answer, handed: [], notes: [...answer.notes, handOffsNotRead(why)] } });
+    const withoutHandOffs = (why: string): { readonly result: ImportScanResult } => ({ result: { ...answer, handed: [], notes: [...answer.notes, handOffsNotRead(why)], handOffProblem: why } });
     if(handOffFailure !== undefined) {
         return withoutHandOffs(handOffFailure);
     }
@@ -360,7 +375,7 @@ export function parseImportScanOutput(stdout: string, input: Pick<ImportScanInpu
     if('problem' in handOffs) {
         return withoutHandOffs(`the scan helper's hand-off line cannot be used: ${handOffs.problem}`);
     }
-    return { result: { ...answer, handed: handOffs.handOffs.handed, notes: [...answer.notes, ...handOffs.handOffs.notes] } };
+    return { result: { ...answer, ...handOffs.handOffs, notes: [...answer.notes, ...handOffs.handOffs.notes] } };
 }
 
 /** How the helper process ended. */
