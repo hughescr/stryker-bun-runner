@@ -131,6 +131,11 @@ export interface ImportScanInput {
     readonly tests:          readonly string[]
     /** K, as E strings. */
     readonly always:         readonly string[]
+    /**
+     * The files of `bun.ignoreUnreadableLaunches`: a launch the scan recognises in one of them but whose script it
+     * cannot read starts no file of H. Absent when the option is not set.
+     */
+    readonly ignoredFiles?:  readonly string[]
     /** The project's applicable tsconfig, or null when it has none. */
     readonly tsconfig:       string | null
     /** The project directory: a file whose real path is inside it and has no `node_modules` segment below it is project code. */

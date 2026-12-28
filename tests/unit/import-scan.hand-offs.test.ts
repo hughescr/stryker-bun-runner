@@ -1001,14 +1001,17 @@ describe('readLaunches: a launch whose script the reader cannot read', () => {
         ]);
     });
 
-    it('marks a file whose reader fails, and nothing else of it changes', () => {
+    it('marks a file whose reader fails, as one whose launches it read none of, and nothing else of it changes', () => {
         const output = 'import "./a.js";\nnew Worker("./w.js");\n';
         const scanned = new Bun.Transpiler({ loader: 'js' }).scan(output).imports;
         expect(analyseOutput(output, scanned, () => {
             throw new Error('misread');
-        })).toEqual({ records: [{ kind: 'static', specifier: './a.js' }], unknown: undefined, unreadableLaunch: true });
+        })).toEqual({ records: [{ kind: 'static', specifier: './a.js' }], unknown: undefined, unreadableLaunch: true, launchesUnread: true });
         expect(analyseOutput(output, scanned)).toEqual({ records: [{ kind: 'static', specifier: './a.js' }, { kind: 'handed', ...path_('./w.js') }], unknown: undefined });
         expect('unreadableLaunch' in analyseOutput(output, scanned)).toBe(false);
+        // A launch the reader read and could not read is not a failure of the reader.
+        const unreadable = 'Bun.spawnSync([process.execPath, process.env.SCRIPT]);\n';
+        expect(analyseOutput(unreadable, new Bun.Transpiler({ loader: 'js' }).scan(unreadable).imports)).toEqual({ records: [], unknown: undefined, unreadableLaunch: true });
     });
 });
 
@@ -1735,6 +1738,45 @@ describe('scanImports: which test files start each handed file', () => {
         expect(starts(dir, scanOf(dir, ['src/cli.js'], tests))).toEqual({ files: { 'src/cli.js': ['a.test.js'] }, notes: [] });
         // Unreadable launches alone hand nothing off.
         expect(scanOf(dir, ['src/cli.js'], ['b.test.js', 'pre.js'], { tests: [path.join(dir, 'b.test.js')] }).handed).toEqual([]);
+    });
+
+    it('takes a launch it cannot read in a file of bun.ignoreUnreadableLaunches for one that starts nothing, while a launch it reads there still counts, and a file not listed is as before (issue #12)', async () => {
+        const dir = await project('ignored-launches', {
+            'src/cli.js':  'console.log(1);',
+            'src/w.js':    'postMessage(1);',
+            // A preload helper that runs whatever argv its caller names, which no test calls.
+            'pre.js':      'globalThis.start = argv => Bun.spawnSync(argv);',
+            // A helper with a launch it cannot read and one it reads.
+            'lib/run.js':  'export const run = argv => Bun.spawnSync(argv);\nexport const help = () => Bun.spawnSync([process.execPath, "./src/cli.js", "--help"]);',
+            // A helper whose launch names no file that exists, which is as unreadable.
+            'lib/gone.js': 'export const gone = () => Bun.spawnSync([process.execPath, "./src/missing.js"]);',
+            'a.test.js':   'test("a", () => { Bun.spawnSync([process.execPath, "./src/cli.js"]); });',
+            'b.test.js':   'import { help } from "./lib/run.js";\ntest("b", () => help());',
+            'c.test.js':   'import { gone } from "./lib/gone.js";\ntest("c", () => gone());',
+            'd.test.js':   'test("d", () => { new Worker("./src/w.js"); });',
+        });
+        const tests = ['a.test.js', 'b.test.js', 'c.test.js', 'd.test.js'];
+        const scanListing = (listed: string[] | undefined): ReturnType<typeof starts> => starts(dir, scanOf(dir, ['src/cli.js', 'src/w.js'], [...tests, 'pre.js'], {
+            tests: tests.map(rel => path.join(dir, rel)),
+            ...listed === undefined ? {} : { ignoredFiles: listed.map(rel => path.join(dir, rel)) },
+        }));
+
+        // Not set: the preload's launch makes both files every test's, and the test files that reach lib/run.js or lib/gone.js start both.
+        expect(scanListing(undefined)).toEqual({ files: { 'src/cli.js': ['every', 'a.test.js', 'b.test.js', 'c.test.js'], 'src/w.js': ['every', 'b.test.js', 'c.test.js', 'd.test.js'] }, notes: [] });
+        expect(scanListing([])).toEqual(scanListing(undefined));
+        // The preload listed: no file is every test's any more.
+        expect(scanListing(['pre.js'])).toEqual({ files: { 'src/cli.js': ['a.test.js', 'b.test.js', 'c.test.js'], 'src/w.js': ['b.test.js', 'c.test.js', 'd.test.js'] }, notes: [] });
+        // All three listed: each file is credited only to the test files whose launches name it; lib/run.js's help() still counts.
+        expect(scanListing(['pre.js', 'lib/run.js', 'lib/gone.js'])).toEqual({ files: { 'src/cli.js': ['a.test.js', 'b.test.js'], 'src/w.js': ['d.test.js'] }, notes: [] });
+        // A wrong entry: listing a helper whose launch does start a file of H drops the test files that call it.
+        const wrong = await project('ignored-launches-wrong', {
+            'src/cli.js': 'console.log(1);',
+            'lib/run.js': 'export const run = script => Bun.spawnSync([process.execPath, script]);',
+            'a.test.js':  'import { run } from "./lib/run.js";\ntest("a", () => run("./src/cli.js"));',
+            'b.test.js':  'test("b", () => { Bun.spawnSync([process.execPath, "./src/cli.js"]); });',
+        });
+        expect(starts(wrong, scanOf(wrong, ['src/cli.js'], ['a.test.js', 'b.test.js']))).toEqual({ files: { 'src/cli.js': ['a.test.js', 'b.test.js'] }, notes: [] });
+        expect(starts(wrong, scanOf(wrong, ['src/cli.js'], ['a.test.js', 'b.test.js'], { ignoredFiles: [path.join(wrong, 'lib/run.js')] }))).toEqual({ files: { 'src/cli.js': ['b.test.js'] }, notes: [] });
     });
 
     it('takes a launch whose script names no file that exists for an unreadable one, whose test file starts every handed file (the reviewer\'s task and node-ext)', async () => {

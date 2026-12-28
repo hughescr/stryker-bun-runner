@@ -1038,6 +1038,8 @@ export class BunTestRunner implements TestRunner {
     private readonly alwaysImport?:       AlwaysImportOption;
     /** `bun.importDiscovery` as given (undefined is the default, 'scan'). */
     private readonly importDiscovery?:    ImportDiscoveryOption;
+    /** `bun.ignoreUnreadableLaunches` as given: project-relative files whose launches the runner cannot read start no mutated file. */
+    private readonly ignoredLaunchFiles?: readonly string[];
     /** Stryker's `incremental` option: the messages that name a remedy then add the --force advice. */
     private readonly incremental:         boolean;
     /** Stryker's `inPlace` option: campaigns of one process then share the run directory (see dry-run-files.ts). */
@@ -1137,6 +1139,7 @@ export class BunTestRunner implements TestRunner {
         this.inPlace = (options as { inPlace?: boolean }).inPlace === true;
         this.alwaysImport = bunOptions.alwaysImport;
         this.importDiscovery = bunOptions.importDiscovery;
+        this.ignoredLaunchFiles = bunOptions.ignoreUnreadableLaunches;
         this.mutantWarnings = new MutantWarnAggregator(logger);
         this.profiler = createWorkerProfiler(logger);
 
@@ -2304,6 +2307,7 @@ export class BunTestRunner implements TestRunner {
         const tests = matched.length === 0 ? NO_TEST_FILES : await this.dryRunTestFiles(cwd);
         const { eager, removed } = await this.withoutTestFilesRun(launchContext, tests);
         const always = this.selectAlwaysImported(eager, removed, cwd);
+        await this.warnMissingLaunchFiles(cwd);
         const ctx: DryRunContext = { ...launchContext, eager, always, tests };
         const legacy = legacyReason(eager, always);
         if(legacy !== null) {
@@ -2398,6 +2402,17 @@ export class BunTestRunner implements TestRunner {
         return selection.files;
     }
 
+    /** Warns about each entry of bun.ignoreUnreadableLaunches that names no file (a mistyped path, a directory, a glob): the scan ignores no launch for it. */
+    private async warnMissingLaunchFiles(cwd: string): Promise<void> {
+        const entries = this.ignoredLaunchFiles ?? [];
+        const stats = await Promise.all(entries.map(entry => fsPromises.stat(path.resolve(cwd, entry)).catch(() => undefined))); // ast-grep-ignore: no-silent-catch-undefined -- a probe: no file is an answer
+        for(const [index, entry] of entries.entries()) {
+            if(stats[index]?.isFile() !== true) {
+                this.logger.warn('bun.ignoreUnreadableLaunches entry %s names no file, so it has no effect. Each entry is the path of one file, relative to the project directory', JSON.stringify(entry));
+            }
+        }
+    }
+
     /** `file` relative to the dry run's project directory, as the messages show it (quoted when it must be, see displayName). */
     private projectPathsOf(ctx: DryRunContext, files: readonly string[]): string[] {
         return files.map(file => shownPath(file, ctx.cwd));
@@ -2488,7 +2503,8 @@ export class BunTestRunner implements TestRunner {
     }
 
     /**
-     * The import scan's input: E, K, the tsconfig, and the roots (the test files bun will
+     * The import scan's input: E, K, the tsconfig, the files of bun.ignoreUnreadableLaunches (against
+     * the project directory, as the roots are), and the roots (the test files bun will
      * run, the project's `[test].preload` files and the user's `--preload` files); or why the
      * runner cannot name them exactly, or why its command line, its environment or its bunfig
      * (see bunfigScanProblem) can change what the tests load in a way the scan does not model.
@@ -2526,6 +2542,7 @@ export class BunTestRunner implements TestRunner {
                 tsconfig:      await this.applicableTsconfig(ctx.cwd),
                 projectDir:    ctx.cwd,
                 handOffBudget: this.handOffBudget,
+                ...this.ignoredLaunchFiles === undefined ? {} : { ignoredFiles: this.ignoredLaunchFiles.map(file => path.resolve(ctx.cwd, file)) },
             },
         };
     }

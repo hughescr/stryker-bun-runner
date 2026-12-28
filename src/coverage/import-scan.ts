@@ -424,6 +424,8 @@ export interface CodeFacts {
     readonly unknown:           string | undefined
     /** Present when a launch the reader recognises has a script it cannot read ({@link readLaunches}): never a reason, and it adds no `handed` record. */
     readonly unreadableLaunch?: true
+    /** Present beside {@link unreadableLaunch} when the reader failed, so that it read none of the file's launches, not even those it can read. */
+    readonly launchesUnread?:   true
     /**
      * Present when some `require` of the file is not the plain one (so `unknown` is set) and it has literal
      * `require("…")` calls: their specifiers, which give no record (they prove nothing of what the test process
@@ -2487,14 +2489,7 @@ export function analyseOutput(output: string, scanned: readonly ScannedImport[],
     } catch (error) {
         return { records, unknown: `bun's output could not be read (${(error as Error).message})` };
     }
-    // Apart, so that a hand-off the reader cannot read is only missed: it is never a reason. A reader that fails
-    // read none of the file's launches, so it counts as an unreadable one.
-    let read: Launches = { handOffs: [], unreadable: false };
-    try {
-        read = mayHandOff(output) ? launches(tokens, !calls.requireAliased) : read;
-    } catch{
-        read = { handOffs: [], unreadable: true };
-    }
+    const read = launchesOf(output, () => launches(tokens, !calls.requireAliased));
     const wordProblem = wordReason(output, calls);
     if(wordProblem !== undefined) {
         calls.flag(wordProblem);
@@ -2521,8 +2516,22 @@ export function analyseOutput(output: string, scanned: readonly ScannedImport[],
     for(const handOff of read.handOffs) {
         records.push({ kind: 'handed', ...handOff });
     }
-    const facts = { records, unknown: calls.unknown, ...unprovenOf(calls) };
-    return read.unreadable ? { ...facts, unreadableLaunch: true } : facts;
+    return { records, unknown: calls.unknown, ...unprovenOf(calls), ...read.mark };
+}
+
+/**
+ * The hand-offs of a file's launches ({@link analyseOutput}'s `launches`, when the output has a word that can start a
+ * worker or a child process), and what they mark in its facts. Apart, so that a hand-off the reader cannot read is
+ * only missed: it is never a reason. A reader that fails read none of the file's launches, so it counts as an
+ * unreadable one, and as one whose launches it read none of ({@link CodeFacts.launchesUnread}).
+ */
+function launchesOf(output: string, read: () => Launches): { readonly handOffs: readonly HandOff[], readonly mark: Pick<CodeFacts, 'unreadableLaunch' | 'launchesUnread'> } {
+    try {
+        const { handOffs, unreadable } = mayHandOff(output) ? read() : { handOffs: [], unreadable: false };
+        return { handOffs, mark: unreadable ? { unreadableLaunch: true } : {} };
+    } catch{
+        return { handOffs: [], mark: { unreadableLaunch: true, launchesUnread: true } };
+    }
 }
 
 /**
@@ -2873,6 +2882,8 @@ class ImportScan {
     /** Every spelling of a candidate (its E string and its realpath), mapped to every E string that shares it. */
     private readonly candidatesAt = new Map<string, string[]>();
     private readonly always:      ReadonlySet<string>;
+    /** The files of `bun.ignoreUnreadableLaunches` ({@link ImportScanInput.ignoredFiles}), by real path. */
+    private readonly ignored:     ReadonlySet<string>;
     private readonly roots:       readonly string[];
     private readonly rootSet:     ReadonlySet<string>;
     private readonly reasons:     string[] = [];
@@ -2913,6 +2924,7 @@ class ImportScan {
             }
         }
         this.always = new Set(input.always);
+        this.ignored = new Set((input.ignoredFiles ?? []).map(file => real(file)));
         this.roots = input.roots.map(root => real(root));
         this.rootSet = new Set(this.roots);
         if(input.tsconfig !== null) {
@@ -3468,7 +3480,17 @@ class ImportScan {
                 this.importers.set(edge.target, file);
             }
         }
-        return ImportScan.fileInfo({ edges, unknown }, unreadableLaunch, facts.unprovenCalls);
+        return ImportScan.fileInfo({ edges, unknown }, this.keepsUnreadableLaunch(file, facts, unreadableLaunch), facts.unprovenCalls);
+    }
+
+    /**
+     * Whether `file` keeps the unreadable launch it has (`unreadable`) in what the scan knows of it: always, but in a file
+     * of `bun.ignoreUnreadableLaunches`, where a launch the reader cannot read starts no file of H. A launch it reads
+     * there still adds its edges, and a file whose launches the reader failed to read at all keeps it, since the reader
+     * read none of them ({@link CodeFacts.launchesUnread}).
+     */
+    private keepsUnreadableLaunch(file: string, facts: CodeFacts, unreadable: boolean): boolean {
+        return unreadable && (facts.launchesUnread === true || !this.ignored.has(file));
     }
 
     /** `info` with {@link FileInfo.unreadableLaunch} when `unreadableLaunch`, and the unproven calls when there are some. */
@@ -3746,7 +3768,7 @@ export function parseScanInput(text: string): ImportScanInput {
     if(!isPlainObject(value)) {
         throw new Error('the input is not a JSON object');
     }
-    const paths = (field: 'eager' | 'roots' | 'tests' | 'always'): string[] => {
+    const paths = (field: 'eager' | 'roots' | 'tests' | 'always' | 'ignoredFiles'): string[] => {
         const list = value[field];
         if(!Array.isArray(list) || !list.every(entry => typeof entry === 'string' && path.isAbsolute(entry))) {
             throw new Error(`${field} must be an array of absolute paths`);
@@ -3766,7 +3788,10 @@ export function parseScanInput(text: string): ImportScanInput {
     if(!tests.every(file => rootSet.has(file))) {
         throw new Error('tests must be roots');
     }
-    const input = { eager: paths('eager'), roots, tests, always: paths('always'), tsconfig, projectDir };
+    const input = {
+        eager: paths('eager'), roots, tests, always: paths('always'), tsconfig, projectDir,
+        ...value.ignoredFiles === undefined ? {} : { ignoredFiles: paths('ignoredFiles') },
+    };
     return handOffBudget === undefined ? input : { ...input, handOffBudget: parseHandOffBudget(handOffBudget) };
 }
 

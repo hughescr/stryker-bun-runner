@@ -474,6 +474,11 @@ describe('parseScanInput', () => {
         expect(parseScanInput(text({ tsconfig: '/p/tsconfig.json' }))).toEqual({ ...valid, tsconfig: '/p/tsconfig.json' });
     });
 
+    it('reads the files of bun.ignoreUnreadableLaunches when the input has them, and leaves them out when it has none', () => {
+        expect(parseScanInput(text({ ignoredFiles: ['/p/setup.ts'] }))).toEqual({ ...valid, ignoredFiles: ['/p/setup.ts'] });
+        expect('ignoredFiles' in parseScanInput(text({}))).toBe(false);
+    });
+
     it('refuses anything else', () => {
         expect(() => parseScanInput('[]')).toThrow('the input is not a JSON object');
         expect(() => parseScanInput(text({ eager: 'a' }))).toThrow('eager must be an array of absolute paths');
@@ -482,6 +487,8 @@ describe('parseScanInput', () => {
         expect(() => parseScanInput(text({ tests: ['a.test.ts'] }))).toThrow('tests must be an array of absolute paths');
         expect(() => parseScanInput(text({ tests: ['/p/a.test.ts', '/p/b.test.ts'] }))).toThrow('tests must be roots');
         expect(() => parseScanInput(text({ always: [1] }))).toThrow('always must be an array of absolute paths');
+        expect(() => parseScanInput(text({ ignoredFiles: ['setup.ts'] }))).toThrow('ignoredFiles must be an array of absolute paths');
+        expect(() => parseScanInput(text({ ignoredFiles: null }))).toThrow('ignoredFiles must be an array of absolute paths');
         expect(() => parseScanInput(text({ tsconfig: 'tsconfig.json' }))).toThrow('tsconfig must be an absolute path or null');
         expect(() => parseScanInput(text({ tsconfig: undefined }))).toThrow('tsconfig must be an absolute path or null');
         expect(() => parseScanInput(text({ projectDir: 'p' }))).toThrow('projectDir must be an absolute path');
